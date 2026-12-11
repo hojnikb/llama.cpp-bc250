@@ -43,9 +43,35 @@ which gets the same speed as the pinned clock (rev 26).
 The KL divergence column is how far each preset's answers drift from the full model's.
 Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.
 
-Inkling-2-Mini also gets fused Vulkan ops: 61 tok/s decode, of which the fused depth mix
-alone gives +8%. Qwen3.8-27B runs at stock speed (~23 tok/s), because some things are
-already fine. Both were measured on revisions built on b13019.
+### The smaller models
+
+Two models that fit in memory, compared with mainline llama.cpp b13019 on the same board
+(GSQ-RCO-IQ3_S quants, Vulkan, `llama-bench` decode `tg128` and prompt `pp512`):
+
+| model | mainline b13019 | llama.cpp-bc250 | difference |
+|---|---|---|---|
+| Inkling-2-Mini, decode | 44.3 tok/s | 61.2 tok/s | **+38%** |
+| Inkling-2-Mini, prompt | 392 tok/s | 430 tok/s | +10% |
+| Qwen3.8-27B, decode | ~23 tok/s | 22.8–23.2 tok/s | none |
+| Qwen3.8-27B, prompt | ~175 tok/s | 168–180 tok/s | none |
+
+**Inkling-2-Mini** gains come from fusing its many small ops into a few larger Vulkan ops:
+- the SITU GLU;
+- the short convolution;
+- the l2-norm clip;
+- above all, the depth mix (+8% by itself).
+
+On this GPU every dependent dispatch costs a few microseconds of barrier. Stock llama.cpp
+issued close to 4,000 dispatches per token; the fused graph issues 2,082. It also holds
+up with a long context: 56.5 tok/s at a depth of 4096.
+
+**Qwen3.8-27B** is a plain dense model, and the patches leave it alone. A sweep of the
+mat-vec kernel settings found nothing better than the defaults: it already reads its
+weights at about 250 GB/s, and moving 10.9 GB per token at that rate is a physics problem
+rather than a software one. It is in the table so nobody has to wonder.
+
+All the figures in this section come from revisions built on b13019. The 27B and Inkling
+don't care about the GPU governor: they keep the GPU busy enough on their own.
 
 ## Quick start
 
