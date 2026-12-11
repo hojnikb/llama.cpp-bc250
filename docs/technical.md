@@ -1,7 +1,7 @@
 # llama.cpp-bc250 — technical notes
 
 The full reference for the options, how each part works, and the board measurements of
-every revision. The project page is [index](index.md) (the repository README).
+every revision. The project page is [https://hojnikb.github.io/llama.cpp-bc250/](https://hojnikb.github.io/llama.cpp-bc250/); the sources are at [https://github.com/hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250).
 
 Since rev 27 the patches apply to llama.cpp **b13190** (e43fe3b); revisions 1–26 were
 built on b13019 (7f6ead1). The build is called *flashnext* in the logs.
@@ -25,6 +25,7 @@ Built for Vulkan (RADV, gfx1013), Zen 2 (AVX2/FMA, `-mtune=znver2`). Needs glibc
 
 ## Install in Unsloth Studio
 
+    git clone https://github.com/hojnikb/llama.cpp-bc250 && cd llama.cpp-bc250
     ./build.sh                       # or unpack a release: tar xzf llama.cpp-bc250-*.tar.gz -C ~/
     # Studio → Settings → llama.cpp → custom folder: ~/…/dist/llama.cpp-bc250
     # or: export UNSLOTH_LLAMA_CPP_PATH=~/…/dist/llama.cpp-bc250

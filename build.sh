@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # build.sh - fetch llama.cpp, apply the llama.cpp-bc250 patches and build a ready-to-use folder
+# https://github.com/hojnikb/llama.cpp-bc250
 #
 #   ./build.sh                    # the llama.cpp release the patches were tested on (see patches/BASE)
 #   ./build.sh --ref latest       # the newest llama.cpp release (the patches may not apply; then use the tested one)

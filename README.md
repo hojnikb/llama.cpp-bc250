@@ -2,6 +2,8 @@
 
 *Running a 70 GiB model on a 16 GB crypto-mining board, because nobody said we couldn't.*
 
+[Project page](https://hojnikb.github.io/llama.cpp-bc250/) · [Technical notes](docs/technical.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/hojnikb/llama.cpp-bc250/issues)
+
 The **AMD BC-250** is a mining board built around a cut-down PlayStation 5 APU: an RDNA1
 GPU (gfx1013), a 6-core Zen 2, and 16 GB of memory that CPU and GPU share, often not very
 politely. It was designed to mine cryptocurrency, retired from that line of work, and can
@@ -48,7 +50,7 @@ already fine. Both were measured on revisions built on b13019.
 ## Quick start
 
 ```sh
-git clone https://github.com/<you>/llama.cpp-bc250
+git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
 ./build.sh                      # clones llama.cpp b13190, applies the patches, builds
 ```
@@ -154,7 +156,8 @@ built folder.
 
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
-board.
+board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the output of
+`./fn-rev27-test.sh` attached: board results are how defaults get changed around here.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

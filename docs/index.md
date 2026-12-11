@@ -5,6 +5,8 @@ title: llama.cpp-bc250
 
 *Running a 70 GiB model on a 16 GB crypto-mining board, because nobody said we couldn't.*
 
+[Source on GitHub](https://github.com/hojnikb/llama.cpp-bc250) · [Technical notes](technical.md) · [Changelog](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md) · [Issues](https://github.com/hojnikb/llama.cpp-bc250/issues)
+
 The **AMD BC-250** is a mining board built around a cut-down PlayStation 5 APU: an RDNA1
 GPU (gfx1013), a 6-core Zen 2, and 16 GB of memory that CPU and GPU share, often not very
 politely. It was designed to mine cryptocurrency, retired from that line of work, and can
@@ -51,7 +53,7 @@ already fine. Both were measured on revisions built on b13019.
 ## Quick start
 
 ```sh
-git clone https://github.com/<you>/llama.cpp-bc250
+git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
 ./build.sh                      # clones llama.cpp b13190, applies the patches, builds
 ```
@@ -122,7 +124,7 @@ cd dist/llama.cpp-bc250
   convolution and the l2-norm clip, each as a single Vulkan op.
 
 Every option, its default and the measurements behind it are in
-[docs/technical.md](technical.md). The full saga is in [CHANGELOG.md](https://github.com/<you>/llama.cpp-bc250/blob/main/CHANGELOG.md).
+[docs/technical.md](technical.md). The full saga is in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md).
 
 ## Applying the patches yourself
 
@@ -157,11 +159,12 @@ built folder.
 
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
-board.
+board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the output of
+`./fn-rev27-test.sh` attached: board results are how defaults get changed around here.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
 
 ## License
 
-MIT, the same as llama.cpp. See [LICENSE](https://github.com/<you>/llama.cpp-bc250/blob/main/LICENSE).
+MIT, the same as llama.cpp. See [LICENSE](https://github.com/hojnikb/llama.cpp-bc250/blob/main/LICENSE).

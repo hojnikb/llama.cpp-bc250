@@ -1,5 +1,7 @@
 # Changelog
 
+[llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) · [project page](https://hojnikb.github.io/llama.cpp-bc250/)
+
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
