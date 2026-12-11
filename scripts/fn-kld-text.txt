@@ -1,0 +1,645 @@
+# flashnext — llama.cpp b13019 for the BC-250, with NVMe expert streaming
+
+A llama.cpp build (upstream b13019, 7f6ead1) with three additions, made to sit in
+Unsloth Studio's custom llama.cpp folder:
+
+1. **NVMe mode** for MoE models that do not fit the GPU: every layer runs on the
+   GPU, the routed experts stay in the GGUF on disk and stream through a GPU
+   expert cache (upstream's `llama_moe_cache`, fed by a new I/O engine).
+2. **Speed/quality presets** `fast`, `balanced`, `quality` for Qwen3.8
+   Flash-Next (and any other MoE model in NVMe mode).
+3. **Dynamic K**: per token, the experts are kept until their router weight
+   reaches a share of the model's own top-K weight.
+
+For every other model it is a regular llama.cpp build: Studio's own offload,
+context, batch and speculative settings are used as given.
+
+Built for Vulkan (RADV, gfx1013), Zen 2 (AVX2/FMA, `-mtune=znver2`). Needs glibc
+2.38 or later (CachyOS, Arch, Fedora 39+, Ubuntu 24.04+).
+
+## Install in Unsloth Studio
+
+    tar xzf flashnext-llama.cpp-bc250.tar.gz -C ~/
+    # Studio → Settings → llama.cpp → custom folder: ~/flashnext-llama.cpp-bc250
+    # or: export UNSLOTH_LLAMA_CPP_PATH=~/flashnext-llama.cpp-bc250
+
+Studio reads the build number (13019) and the flags from `--help`, and shows live
+prefill/decode speed as with stock llama.cpp.
+
+## Choosing the mode and preset from Studio
+
+Put the flags in the model's extra llama-server arguments, each flag and value as
+separate entries (Studio refuses `--flag=value`):
+
+| extra args | effect |
+|---|---|
+| *(none)* | `--nvme-mode auto` + `balanced`: Flash-Next (too big for VRAM) streams from NVMe, everything else runs normally |
+| `--moe-preset fast` | Flash-Next: 3 experts/token, 32k context, thinking capped at 512 tokens |
+| `--moe-preset balanced` | 3..6 experts/token until 60% of the router mass, the 4th to 6th only if already in the GPU cache (rev 22), 32k context, thinking cap 1024 |
+| `--moe-preset quality` | 4..8 experts/token until 80% of the router mass, 64k context, no thinking cap |
+| `--nvme-mode off` | stock llama.cpp behaviour, even for a model that does not fit |
+| `--nvme-mode on` | NVMe mode even for a MoE model that would fit (useful to keep VRAM free) |
+
+The same settings work as environment variables (`LLAMA_ARG_NVME_MODE`,
+`LLAMA_ARG_MOE_PRESET`, `LLAMA_ARG_MOE_DYNAMIC_K`, ...), which apply to every
+model Studio launches.
+
+### Fine-tuning flags
+
+| flag | default | meaning |
+|---|---|---|
+| `--moe-dynamic-k MIN:MAX[:MASS]` | from preset | experts/token, overrides the preset. `3:3` = fixed 3. `off` = the model's own K. Works in regular mode too |
+| `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
+| `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
+| `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
+| `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap |
+| `--nvme-ubatch N` | 2048 (quality: 1024) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Quality keeps 1024: its 64k KV cache leaves no room for the bigger compute buffer |
+| `--moe-io-mode mmap\|pread\|direct` | direct in NVMe mode | how missed experts are read: `O_DIRECT` through a bounce buffer (default since rev 6: measured 730 MiB/s vs 537 for the mapping, +12% decode and +30–45% prompt; bypasses the page cache, which on the BC-250 shares the same 16 GB with the GPU), copied from the mapped file, or `pread` (466 MiB/s). If a direct read fails, that read falls back to the mapping. `FLASHNEXT_IO_CHUNK_KIB` (default 256) sets the read size per thread |
+
+Thinking cap: the preset's cap applies only when Studio did not set a reasoning
+budget; a per-chat thinking budget in Studio still wins.
+
+## What NVMe mode sets
+
+Studio plans an oversized model with partial offload (`-ngl`, `--fit`, `-ot`,
+`--n-cpu-moe`). In NVMe mode the build replaces that plan:
+
+- all layers on the GPU, routed experts (`ffn_*_exps`) in the memory-mapped GGUF
+- `--load-mode mmap` and no read-ahead of the whole file at load (a 65 GiB file
+  would otherwise be read through once before the first token)
+- `--fit off`, expert cache sized from the free VRAM. The input embeddings
+  (`token_embd`, and Flash-Next's 30 GiB per-layer embedding table) stay in the
+  mapped file and are read on the CPU, so they do not count against VRAM
+- prompt batch 2048 tokens, 1024 for quality (`--nvme-ubatch` to change it)
+- no warm-up run, no speculative decoding (a draft would stream the experts of
+  more tokens per step)
+- context capped by the preset
+
+The log says what was decided, for example:
+
+    flashnext: NVMe mode for Qwen3.8 Flash Next (qwen35moe): 64.9 GiB weights, 62.0 GiB routed experts streamed from disk, <free> GiB free on 1 device(s)
+    flashnext: preset balanced: experts/token 3..6 @ 0.60 (model 10), batch 2048/16, ctx 32768, expert cache <auto> MiB, thinking cap 1024
+
+## How it works
+
+**Dynamic K** (`src/llama-graph.cpp`, `build_moe_ffn`): after the router picks
+the model's top-K, the experts are kept in order while the router weight in front
+of them is below MASS × (weight of the top-K), at least MIN, at most MAX. Slots
+past MAX are not computed at all; dropped slots in between point at the token's
+top-1 expert with weight 0, so they need no extra expert data, and the weights are
+renormalized. All in the graph (cumsum/step), on any backend. Checked: `1:8:0.0`
+equals `1:1`, `1:8:1.0` equals the full model.
+
+**I/O engine** (`src/llama-moe-cache.cpp`): upstream uploads each missed expert
+straight from the mapped file. On Vulkan an upload from unpinned memory is a
+submit-and-wait with a single-threaded copy that page-faults the file in 4 KiB
+steps. flashnext instead collects a layer's misses, issues `madvise(WILLNEED)`
+over all of them at once (deep NVMe queue), copies them with a thread pool into
+a pinned staging buffer, and queues the uploads from there in one go. Results are
+bit-identical to the upstream path.
+
+Prompt batches above 32 tokens skip the cache's LRU and upload every used
+expert once per batch; those uploads go through the same staged path.
+
+**Next-layer expert prediction** (rev 12, `src/llama-graph.cpp` and
+`src/llama-moe-cache.cpp`): while decoding, each MoE layer also applies the
+router of the *next* layer to its own expert input and takes the top 8. The
+cache reads those ids together with the layer's own selection (same GPU sync), and
+for the predicted experts it does not hold it asks the kernel to read their file
+ranges into the page cache (`posix_fadvise(WILLNEED)`, asynchronous). That read
+runs while the GPU finishes this layer and the next layer's attention; when the
+next layer misses one of them, it is copied from memory instead of read from
+disk, and the range is dropped from the page cache again. A wrong guess costs one
+read-ahead. Decode time was half disk reads (~2.3–3.5 ms per layer) and half CPU
+work per layer, and this overlaps the two. Same output with and without.
+
+Measured in rev 12 with 8 predicted experts per layer: balanced decode fell from
+5.0 to 2.6–2.75 tok/s. The board's NVMe reads ~700 MiB/s and is already the
+limit, and each predicted expert that is not in the cache is one more 1.6 MiB
+read, most of them for experts the next layer does not pick. So since rev 13 it
+is **off by default**; `FLASHNEXT_PREFETCH_K=N` turns it on with the top N
+predictions.
+
+Rev 13 measured 1 and 3 guesses (balanced, three requests each): 3.75 / 4.44 /
+3.71 and 3.61 / 4.32 / 3.65 tok/s against 3.81 / 4.88 / 3.99 without. One guess
+was right for a third of the misses, three for half, and still each was slower:
+the disk time per layer went *up* (2.38 → 2.50 → 2.64 ms) although those misses
+came from memory, and computing the guesses cost ~9 ms per token. The page-cache
+route did not overlap the reads with the GPU work the way it should have.
+
+So rev 14 reads the guesses itself: two threads read the predicted experts with
+O_DIRECT into their own 32 MiB buffer right after a layer's uploads, the next
+layer takes the ones it misses from there (waiting if a read is still running)
+and cancels the rest. Between two layers' copies the disk is otherwise idle
+(about half of each token in rev 13's logs), so a wrong guess costs disk time
+nobody was using. Same output with and without (bit-identical logits on a test
+model, every staged expert checked against the file). `FLASHNEXT_PREFETCH_THREADS`
+(2) and `FLASHNEXT_PREFETCH_MIB` (32) tune it.
+
+Rev 14 measured it (balanced, three requests each):
+
+| guesses per layer | decode tok/s | ms per token | expert I/O per layer |
+|---|---|---|---|
+| 0 | 3.81 / 4.58 / 3.82 | 245 | 2.39 ms |
+| 1 | 3.78 / 4.60 / 3.74 | 247 | 2.32 ms |
+| 2 | 3.99 / 4.94 / 3.98 | 233 | 2.16 ms |
+
+Two guesses took 42% of the misses of the layers they covered (22% of all decode
+misses) from the read-ahead, 58% of what was read ahead was used. One guess saves
+less disk time than the guess itself costs to compute. So since rev 15 the
+**balanced preset reads 2 guesses ahead by default** (log: `read-ahead 2 predicted
+experts/layer`). `FLASHNEXT_PREFETCH_K=N` overrides any preset.
+
+Rev 15 measured it again, ms per decode token without → with 2 guesses: balanced
+237 → 237 (3.82 / 4.85 / 4.02 vs 3.99 / 4.68 / 3.94 tok/s), quality 293 → 285
+(3.33 / 3.47 / 3.34 vs 3.39 / 3.69 / 3.36), fast 175 → 185. 3 guesses on balanced:
+3.14–4.98, no better. The read-ahead does save disk time (balanced 114 → 103 ms per
+token), but computing the guesses adds ~10 ms per token of graph work, so it is a
+small gain at best. Rev 16: balanced 238 → 234, quality 295 → 315. So since rev 17
+only balanced reads 2 ahead; fast and quality read none.
+
+The log now splits each decode token (also every 2048 decode layer calls):
+
+    flashnext decode per token: X ms = expert I/O + waiting for the GPU + between layers + between tokens
+
+where *between layers* is the graph work (CPU and GPU) from one expert layer's
+copy to the next, and *between tokens* is the output layer, sampling and the next
+graph. Rev 14 measured, per token: balanced 245 ms = 113 expert I/O + 5 waiting
+in the copy + **115 between layers** + 11 between tokens; fast 182 = 69 + 5 + 97 +
+11; quality 299 = 158 + 6 + 124 + 11. So about half of every token is the graph
+work between two expert layers (~2.0–2.6 ms per layer, growing with the experts
+per token), not the disk. Rev 15 splits that further: with `GGML_SCHED_TIMING=N`
+the scheduler logs every N graphs how long each graph spends copying activations,
+waiting for the GPU before the expert copy (the previous layer's GPU work),
+in the expert copy, recording and submitting the GPU work, and running CPU ops
+(`fn-bench.sh flashnext` sets it). Its last row also runs the Vulkan perf logger
+over a whole server run for the GPU time per op. (In rev 15 both came out empty:
+the timing interval was 4096 graphs, more than a bench server runs, and the perf
+logger tripped an assertion on the uploads the expert cache leaves in flight.
+Rev 16 logs every 128 graphs and lets the perf logger finish those uploads first.)
+
+Rev 16 measured both. Of the ~115 ms between expert layers per token, ~28 ms is
+recording and submitting the GPU work and ~5 ms copying activations; **~80 ms is
+waiting for the GPU**. And the GPU ops of a Flash-Next token ran 3–4× slower than
+the same kinds of op in Inkling: the LM head (q5_K, 437 MB) took 4.85 ms, about 90
+GB/s, where Inkling's (318 MB) takes 0.92 ms, ~350 GB/s; small ops (add, mul,
+rms_norm) 8–26 µs instead of 2.5–7. The likely cause is the GPU clock:
+cyan-skillfish-governor lowers the clock when the GPU is less than ~80% busy
+(its default load target), and during Flash-Next decoding the GPU waits for the
+disk about half of the time. Inkling keeps the GPU busy, so it runs at full clock.
+
+Rev 17 checks this: every bench row logs the GPU clock and load from sysfs while
+the requests run, and `fn-bench.sh clock` (~6 min) runs balanced under the
+governor and then with the clock fixed through the governor's D-Bus interface
+(`FN_GPU_FIXED_MHZ`, default 2000; needs `dbus.enabled = true` in the governor's
+config.toml; the clock goes back to the governor afterwards, also if the script is
+interrupted). `FN_GPU_FIXED_MHZ=2000 ./fn-all.sh` adds that row to the full run.
+
+**Measured with the GPU pinned at 2000 MHz** (rev 18 build, 2026-12-09), against
+the same build under the governor:
+
+| | under the governor | pinned 2000 MHz |
+|---|---|---|
+| Flash-Next balanced, tok/s (warm / 1 / 2) | 3.98 / 5.00 / 4.12 | 5.16 / 6.41 / 5.16 |
+| ms per token (expert I/O + between layers + rest) | 229 (105 + 108 + 16) | 179 (114 + 55 + 11) |
+| Flash-Next fast | 5.96 / 5.92 / 5.48 | 7.69 / 8.43 / 8.03 |
+| Flash-Next quality | 3.34 / 3.58 / 3.31 | 4.31 / 4.57 / 4.07 |
+| Flash-Next prompt (balanced, tok/s) | 17–25 | 18–26 |
+| Inkling tg128 (rev 17 graph) | 61.2 | 61.2 |
+| 27B tg128 | 23.17 | 22.94 |
+
+So the governor costs Flash-Next a quarter of its speed and costs the others
+nothing (they keep the GPU busy, so it already runs them at full clock). At 2000 MHz
+the GPU is busy only ~13% of a Flash-Next token, and the disk reads are two thirds
+of it. With the clock pinned, reading 2 guessed experts ahead made no difference
+(179.4 vs 179.9 ms).
+
+What to do about it is a governor setting, not an engine change: either pin the
+clock while serving Flash-Next, or lower the governor's load target so that a GPU
+that is ~13–30% busy counts as busy enough to stay up (in its config.toml, under
+the load target; check the key names in your version). The governor's D-Bus fixed
+clock did not take in the rev 18 run; since rev 19.1, `fn-bench.sh clock` prints
+busctl's error and whether the service is on the system bus.
+
+Rev 17 confirmed the low clock: during Flash-Next balanced decoding the GPU ran at
+**585 MHz on average (91% of samples below 1500 MHz), 34% busy**; fast 741 MHz,
+quality 566 MHz. `./fn-all.sh clock` (~15 min) now runs the A/B for all three
+models: Inkling and the 27B with llama-bench, Flash-Next balanced with the server,
+each under the governor and then at `FN_GPU_FIXED_MHZ` (2000), with the clock
+logged.
+The scheduler timing now averages only graphs under a second (decode tokens), so
+the prompt batches no longer skew it, and `GGML_VK_PERF_LOGGER_SHAPES=1` adds
+output shapes to the perf logger's op names (the gpu-ops row sets it).
+
+### Rev 20: expert cache
+
+With the clock pinned, expert reads are ~114 of the 179 ms of a balanced token
+(~78% of the selected experts are already in the cache). Rev 20 adds two things for
+that part:
+
+**Cache-aware routing** (opt-in, `FLASHNEXT_CACHE_AWARE_RANK=N`, default 0 = off).
+While decoding (ubatch of 8 tokens or fewer), an expert that a token ranks N+1 or
+later and that is not in the GPU cache is not read from disk: it adds nothing to that
+token's output, the same as an expert dropped by Dynamic K. Experts ranked 1..N
+are always loaded, and experts already in the cache are always used, whatever their
+rank. Prompt batches are not affected. Balanced keeps 3 to 6 experts per token, so
+`=3` only touches the 4th to 6th (the lowest router weights); quality's minimum is 4.
+The server log prints how many selected experts were not loaded, per layer call.
+It changes the output, so it stays off until its KL divergence and speed are
+measured: `fn-bench.sh flashnext` has the rows `balanced-aware3` and
+`quality-aware4`, and a KL divergence run (llama-perplexity, 2 × 256 tokens decoded
+one at a time, balanced vs balanced with rank 3 and 4).
+
+**Routing traces and a cache simulator.** The `balanced-default` and `quality`
+rows record the expert routing of every layer call (`LLAMA_MOE_CACHE_TRACE`, about
+4 bytes per expert per layer per token, a few MB per row), and `fn-cache-sim.py`
+replays it through copies of the cache to show what other policies would have read:
+
+    python3 fn-cache-sim.py results/<run>.balanced-default.trace --log results/<run>.balanced-default.log
+
+| row | what it is |
+|---|---|
+| engine: ClassLRU | the engine's policy (recency × frequency classes, CRF half-life 128 tokens) |
+| cache ×0.9 … ×1.5 | the same policy with a smaller or larger cache |
+| half-life 32 … 8192 | the same policy, weighing old uses more or less |
+| plain LRU | least recently used only |
+| cache-aware, keeps the first N | cache-aware routing, and how many experts per token it does not load |
+| Belady | optimal replacement (needs the future): no policy can miss less at this size |
+
+The gap between the engine and Belady is what any better replacement policy could
+still gain; the ×1.25 and ×1.5 rows are what memory would buy instead. Only a
+measured gain on the board changes the defaults (simulator: `moe-cache-tune.py`
+from llama.cpp's scripts, next to it in this folder).
+
+**Rev 20 board results** (GPU pinned at 2000 MHz):
+
+| row | tok/s (warm / 1 / 2) | ms per token | decode hit rate |
+|---|---|---|---|
+| balanced | 5.11 / 6.41 / 5.25 | 179 | 77.5% |
+| balanced, cache-aware keeps 3 | 6.91 / 8.77 / 4.23 | 128 (before a disk slowdown in request 3) | 86.0% |
+| fast | 7.65 / 8.50 / 8.22 | 122 | 79.1% |
+| quality | 4.34 / 4.67 / 4.15 | 226 | 80.6% |
+| quality, cache-aware keeps 4 | 6.00 / 5.70 / 8.32 | 153 | 86.3% |
+
+KL divergence against balanced (2 × 256 tokens): keeps 3 0.55 (same top token 67%),
+keeps 4 0.47 (68%): far too much for a default. The simulator matched the server's
+hit rates (77.5% vs 77.54%, 80.5% vs 80.55%) and showed that the replacement policy
+is as good as it gets without knowing the future (other half-lives ≤ 1%, LRU +9–13%,
+moving cache between expert groups ±0.3%; Belady −36 to −39%), while a 25% bigger
+cache would miss 18–25% less.
+
+### Rev 21: cache-aware routing keeps the router weight
+
+Flash-Next normalizes its router weights. A Dynamic K drop therefore gives the
+dropped expert's weight to the kept ones (they are renormalized to sum 1), but rev 20's
+cache-aware routing left the skipped expert's weight in place and only zeroed its
+output, so each skip shrank that token's expert output by the skipped share. Rev 21
+renormalizes over the experts the cache actually loaded (the mask comes from the
+cache's slot lookup on the GPU, after the copy callback, so it sees the plan of the
+same token): a skip is now exactly a Dynamic K drop. `FLASHNEXT_CACHE_AWARE_RENORM=0`
+gives rev 20's behaviour. Checked on the test model: with nothing skipped the output
+is identical (KL divergence 0); with a nearly empty cache, keeping 1 expert came out
+much closer to Dynamic K 1:1 (KL divergence 0.35, rev 20 weighting 0.80). Cache-aware
+routing stays off by default until the board says otherwise.
+
+**`./fn-cache-test.sh`** (~60 min) finds Flash-Next like `fn-all.sh`, runs
+`fn-bench.sh cache` and packs everything into `fn-cache-test-<date>.tar.gz`:
+
+- server rows: balanced, balanced keeping 3, fast, quality, quality keeping 4, and
+  balanced with the expert cache 512 and 1024 MiB bigger (`FN_CACHE_EXTRA_MIB`);
+  every row now also logs the lowest MemAvailable during its requests;
+- KL divergence against the full model (all 10 experts per token, `--moe-dynamic-k off`)
+  for fast, balanced, quality, balanced keeping 3 (rev 21 and rev 20 weighting) and
+  quality keeping 4 and 5, plus the full model against itself (noise floor); 2 × 512
+  tokens of this README decoded one token at a time (`FN_KLD_CTX`, `FN_KLD_CHUNKS`).
+  The cache-aware runs use the cache size of their server row;
+- the recorded routing replayed through `fn-cache-sim.py`.
+
+`fn-bench.sh flashnext` (in `fn-all.sh`) keeps only the presets and the simulator.
+
+**Rev 21.1 (scripts only):** rev 21's first board run hung at `balanced-cache+1024`. The
+server gave an empty answer (killed or crashed). The curl/python pipeline failed under
+`set -e`, so `fn-bench.sh` exited on the spot. Its GPU sampler was left running in the
+background, still holding the output pipe open, and `fn-cache-test.sh` waited on it
+forever. Now:
+
+- every request has a time limit (`FN_REQ_TIMEOUT_S`, 600 s), a failed request ends
+  its row, and the row goes on to the next;
+- a server that does not stop is killed (SIGKILL after 20 s); one that survives even
+  that (stuck in the GPU driver) ends the run with a note to check
+  `journalctl -k` and reboot;
+- the sampler no longer holds the output and ends with its script;
+- the bigger-cache rows run only while the previous row's lowest MemAvailable leaves
+  room for the next step: the extra MiB, plus the watchdog's 700 MiB, plus a margin
+  (`FN_CACHE_MARGIN_MIB`, 400);
+- Ctrl+C still packs the archive, and kernel messages about memory or amdgpu during
+  the run are added to the log;
+- `FN_CACHE_PARTS="kld sim" ./fn-cache-test.sh` skips the server rows. It reuses the
+  cache sizes and routing traces of the newest earlier run in the folder, and packs
+  that run's files too.
+
+**Rev 21 board results** (`fn-cache-test.sh`, GPU at 2000 MHz). KL divergence to the
+full model (all 10 experts), 2 × 512 tokens decoded one at a time; the full model
+against itself gave 0.000:
+
+| config | KL divergence | same top token | ms per token |
+|---|---|---|---|
+| fast | 0.80 | 62% | 121 |
+| balanced | 0.41 | 73% | 179 |
+| quality | 0.15 | 83% | 223 |
+| balanced, keeps 3, skipped weight to the others (rev 21) | 0.49 | 73% | 137 |
+| balanced, keeps 3, skipped weight left out (rev 20) | 0.42 | 72% | 137 |
+| quality, keeps 4 (rev 21 weighting) | 0.30 | 78% | 182 |
+| quality, keeps 5 (rev 21 weighting) | 0.22 | 80% | – |
+
+Rev 21's renormalization was a step back. A bigger cache does not fit: during
+balanced the lowest MemAvailable was 1,308 MiB, so +512 MiB would leave less than the
+watchdog's 700 (the rev 21 +1024 row was most likely killed by it).
+
+### Rev 22: balanced uses cache-aware routing
+
+- **Balanced keeps 3 experts per token and uses its 4th to 6th only if they are in
+  the GPU cache** (`--moe-cache-aware 3` in the preset; `--moe-cache-aware 0` or
+  `FLASHNEXT_CACHE_AWARE_RANK=0` turns it off). Measured twice at about 128–137 vs
+  179 ms per token (+31% tok/s) for a KL divergence of 0.42 vs 0.41. Fast and quality
+  keep it off. `--moe-cache-aware N` works with any preset.
+- **A skipped expert's output is left out** again (rev 20's weighting);
+  `FLASHNEXT_CACHE_AWARE_RENORM=1` gives rev 21's.
+- **`FLASHNEXT_DYN_K_RENORM=0` (test option):** Dynamic K normally scales the kept
+  experts' weights up so they sum to 1, which is what made rev 21 worse. With this
+  option they keep the weights they have in the full model (normalized over its own
+  top 10), and a dropped expert just leaves its share out. Keeping all experts gives
+  the same output either way (checked: KL divergence 0.000006). On the random test
+  model it lowered the KL divergence of fixed K=4 from 0.17 to 0.15 and of balanced
+  from 0.23 to 0.06; the board decides.
+- `fn-cache-test.sh` (~55 min) measures: speed of balanced (new default), balanced
+  without cache-aware routing, fast, quality, quality keeping 4 and 5; the KL
+  divergence of each preset and variant, each also with `FLASHNEXT_DYN_K_RENORM=0`
+  ("-keepw"); and the simulator. Every row saves its generated text and prints how
+  much of it repeats (the decode speed depends on the text). The bigger-cache rows
+  are off (`FN_CACHE_EXTRA_MIB="512"` to try).
+
+**Mode decision** (`common/flashnext.cpp`): reads the GGUF header (all shards),
+sums the routed-expert tensors, estimates the KV cache, and compares with the
+GPU's free memory before the model is loaded.
+
+## Inkling-2-Mini
+
+Regular mode, plus one change from PreonStar's playbook: the SITU activation of
+Inkling-2's experts is one fused op (`ggml_situ`, CPU and Vulkan) instead of
+nine separate element-wise ops per layer, which saves ~430 GPU dispatches per
+decoded token. `LLAMA_ARG_SITU_FUSED=0` brings back the unfused graph for A/B
+(measured: +2% decode, +4% prompt).
+
+The rev 5 profile showed that decoding is limited by the number of GPU dispatches
+(4,799 per token, ~100 per layer; the MoE mat-vecs are only 20% of the GPU time),
+so rev 6 cuts about 1,050 of them:
+
+- each short convolution (4 per layer) with its per-token taps, residual and
+  scale is one op (`ggml_ssm_conv_res`, CPU and Vulkan): 3 dispatches down to 1,
+  and 15 down to 1 on the K and V convolutions of the full-attention layers.
+  `LLAMA_ARG_CONV_FUSED=0` turns it off.
+- the depth-attention mixes write their result as rows, so the Q/K/V inputs and
+  the loop messages are views instead of copies (~240 copies per token).
+  `LLAMA_ARG_MIX_DIRECT=0` turns it off. Since rev 7 only for decoding: for
+  prompt batches the swapped matmul was 5% slower, so prompts use the old path.
+
+Measured in rev 6: decode 46.0 → 49.2 tok/s (+7%; the convolutions +6%, the
+mixes +1%), dispatches per token 4,799 → 4,040, about 1.9 µs saved per removed
+dispatch.
+
+Rev 7 also fuses the tail of each loop controller (4 per looped layer): tanh,
+tanh, mul, sub, mul and add become one op (`ggml_loop_gate`), ~480 fewer
+dispatches per token. `LLAMA_ARG_GATE_FUSED=0` turns it off.
+
+Measured in rev 7: decode 45.8 → 49.9 tok/s against the rev 5 graph (+9.1%),
+46.9 vs 43.3 at depth 4096, prompt 421 vs 416; 3,560 dispatches per token.
+
+Rev 8 submits up to 1,000 graph nodes per Vulkan submit on gfx1013 instead of
+upstream's 100 (rev 7 measured +0.9% and +1.2% decode; matmul-heavy graphs still
+split on their FLOP count). `GGML_VK_MAX_NODES_PER_SUBMIT=100` restores upstream's.
+
+Rev 9 measured on the board (2026-12-07, tg128, two passes each):
+
+| graph | decode tok/s | at depth 4096 |
+|---|---|---|
+| rev 9 (all on) | 54.34 / 54.35 | 50.84 |
+| compute-only barriers off | 54.31 / 54.43 | |
+| decode convolution split off | 52.01 / 52.15 | |
+| rev 8 graph (both off; controllers fused) | 52.05 / 52.07 | 48.78 |
+
+- **Decode convolutions without the concat and the state copy** (+4.4%): the op
+  reads the saved state and the new input directly and writes the shifted state
+  itself, 3 dispatches down to 1 (192 per token). Bit-identical to the rev 7 op on
+  the board (same KL divergence to every digit). `LLAMA_ARG_CONV_SPLIT=0` turns it off.
+- **Loop controllers as 2 ops instead of 6** for decoding (96 per token): the two
+  norms and the down-projection in one, the two up-projections and the gate in the
+  other. Not yet measured on its own (rev 8's row above already had it); rev 10's
+  profile has a `ctrl-off` row. `LLAMA_ARG_CTRL_FUSED=0` turns it off.
+- **Compute-only barriers** made no difference on this Mesa (54.3 either way), so
+  since rev 10 they are opt-in: `GGML_VK_NARROW_BARRIERS=1`.
+
+Rev 10 measured the controllers on their own (tg128, two passes): all on 54.36 /
+54.41, controllers off 52.97 / 52.99 (+2.6%), convolution split off 52.08 / 52.11
+(+4.4%), both off (rev 8 graph) 50.99 / 50.95; at depth 4096 50.68 vs 47.80.
+Rev 7 → rev 10: 49.9 → 54.4 tok/s decode (+9%), prompt unchanged (423). 2,792
+GPU dispatches and 1,881 barriers per token. The controllers' KL divergence alone
+is 0.00015.
+
+The same run timed 1-thread decoding at 15.6 ms per token, against 18.4 ms
+(54.4 tok/s) with llama-bench's default thread count. The BC-250's CPU and GPU
+share one power budget, so spinning CPU threads may cost GPU clock; rev 11's
+`fn-profile.sh` measures `-t 1` and `--poll 0` directly before anything changes.
+
+
+Rev 11 measured the CPU thread settings: 1 thread, no polling and both together
+all decode at 53.9–54.4 tok/s, the same as the default, so nothing changes there.
+
+Rev 12 (measured: decode 55.68 / 56.58 vs 53.62 / 54.48 tok/s with it off, +3.8%;
+prompt 428–432 vs 423; at depth 4096 52.71 vs 50.88; 2,536 dispatches and 1,718
+barriers per token; KL divergence alone 0.00003) fuses the clip of Q, K and the
+relative-position projection (multiply by
+the clip weight, L2 norm, scale, and on the full-attention layers the log-length
+factor tau): about 400 dispatches per token become 144 (`ggml_l2_norm_clip`, CPU
+and Vulkan; `LLAMA_ARG_CLIP_FUSED=0` turns it off). Matches the unfused graph to
+float rounding on random test models (CPU bit-identical for prompt batches).
+
+Rev 13 measured the same (55.98 / 56.55 vs 54.29 / 54.30 tok/s clip off; KL
+divergence of everything together 0.00226, the rounding control 0.0022).
+
+Rev 14 fuses the depth mixes for decoding (`ggml_depth_mix`, CPU and Vulkan):
+each of the ~120 mixes per token was rms_norm, concat, a scores mat-vec,
+soft_max, a transpose copy and the weighted-sum mat-vec, six dependent
+dispatches; now it is one, which normalizes the current state, scores every
+state against the queries, takes the softmax and writes the weighted sums. About
+600 fewer dispatches and barriers per token (expected ~1,950 dispatches).
+
+Measured in rev 14: dispatches 2,536 → 1,962 and barriers 1,718 → 1,356 as planned,
+but decode **7% slower** (52.46 / 52.52 vs 56.61 / 56.61 tok/s; at depth 4096 49.30
+vs 52.94). The op ran one workgroup per query, so 1–3 workgroups on a 24-CU GPU did
+all the reading serially: ~60 µs per mix in the perf logger, more than the six ops
+and their barriers together. So since rev 15 the mix is split into two well-spread
+ops (`ggml_depth_mix_scores`: one workgroup per state and query;
+`ggml_depth_mix_apply`: one thread per output, each taking the softmax of its
+query's scores itself), 6 dispatches down to 2. Op tests: within float rounding
+(≤ 6e-7) of the unfused ops on CPU and Vulkan, 1 to 41 states.
+
+Rev 15 measured it: **61.15 / 61.20 vs 56.58 / 56.52 tok/s (+8%)**, at depth 4096
+56.50 vs 52.76 (+7%), prompt unchanged (432); 2,082 dispatches per token. KL
+divergence against the unfused graph 0.00271 vs 0.00226 for the default, same top
+token 97.9% vs 98.2%, perplexity ratio 1.0043 vs 1.0047: within this model's
+rounding sensitivity. So since rev 16 it is **on by default**;
+`LLAMA_ARG_MIX_FUSED=0` turns it off. Since rev 7 that is 49.9 → 61.2 tok/s.
+
+Rev 18 added two more for Inkling decoding (below). Measured on the board, both
+together **lost 4%**: 58.9 tok/s against 61.2 for the rev 17 graph. The batched
+mat-vec for the relative bias alone: 57.6, because the mat-vec shader took 26 µs for
+its 24 tiny mat-vecs where the general matmul took 12.4. The norm fusion alone:
+61.0, neutral; its shader had every thread recompute all the softmax weights and
+the mean square. So since rev 19 both are **off by default**
+(`LLAMA_ARG_REL_BIAS_MV=1`, `LLAMA_ARG_MIX_NORM_FUSED=1` turn them on), and the
+norm fusion's shader takes those once per workgroup; `fn-profile.sh` measures it
+against the default. Its output difference was slightly lower than without (KL
+divergence 0.00233 vs 0.00260), so it stays a candidate.
+
+Rev 18's two changes:
+
+- **The norm after a mix is done by the mix.** Every mix in a layer without loop
+  messages is followed by an rms_norm with a weight (Q/K/V input norms, the SWA
+  attention norm, the FFN norm, the output norm), one dispatch and one barrier
+  each. `ggml_depth_mix_norm` folds it into the mix: the scores op also takes the
+  dot products between the states (a few extra workgroups), so the mix op knows
+  each mixed row's mean square from the softmax weights before it writes the row,
+  and writes it normalized and scaled. `LLAMA_ARG_MIX_NORM_FUSED=0` turns it off.
+- **The relative-position bias as a batched mat-vec.** Each full-attention layer
+  multiplied its 24 heads' R vectors by the shared bias weight as one 24-column
+  matmul, which went through the general matmul shader (48 × 12.4 µs per token)
+  and its f16 staging; as 24 batched f32 mat-vecs it is exact to f32 (6e-8 against
+  a double reference, the old path 3e-4). `LLAMA_ARG_REL_BIAS_MV=0` turns it off.
+- The depth-mix scores op uses subgroup reductions where the device runs full
+  subgroups, as llama.cpp's own rms_norm does.
+
+Op tests: the normed mix against mix + rms_norm + mul within 5e-7 on CPU and
+Vulkan (1–41 states, 1–3 queries). `fn-profile.sh` compares rev 18 with the rev 17
+graph and each change alone. The single-row rms_norm itself (7 µs for 2,304
+values) is not worth tuning: it already uses subgroup reductions and picks its
+workgroup size by row length; what costs is one workgroup making two passes, a
+latency floor that only removing the op avoids, as above.
+
+Rev 12 also has knobs for the mat-vec kernels, for tuning on the BC-250 (they
+affect every model, Qwen3.8-27B and Inkling's dense layers alike):
+`GGML_VK_RM_KQ`, `GGML_VK_RM_IQ`, `GGML_VK_RM_STDQ` (rows per workgroup for
+K-quants, i-quants and legacy quants; defaults 2, 4, 1) and `GGML_VK_DMMV_WG=large`
+(four subgroups per workgroup instead of one). `fn-bench.sh dmmv MODEL` sweeps
+them. Measured in rev 12 on the 27B (tg128, two passes): the defaults are best
+(22.98 / 22.90 tok/s); 4 K-quant rows, 8 i-quant rows or 2 legacy-quant rows tie
+(22.8–22.9), 1 K-quant row 22.6, 2 i-quant rows 20.0, the large workgroup 18.9.
+Inkling is within its noise for all but the large workgroup (41 vs 54–56). So the
+defaults stay: on this GPU the generic mat-vec shaders are at their best layout,
+and more would take new kernels.
+
+### Same output?
+
+On random test models (CPU and Vulkan) the fused convolution, SITU and gate ops
+match the unfused graph to float rounding (1e-7). The direct mix is more exact
+than the old path: that ran through Vulkan's matmul shader, which stages f32
+inputs as f16 on GPUs with fp16 support (3.5e-4–7e-4 relative error, measured),
+while the new one is an f32 mat-vec.
+
+On the real model the fused ops measure a mean KL divergence of ~0.002 against
+the unfused graph (top token the same ~98% of the time). Rev 9 settled where that
+comes from: the unfused graph with only upstream's own Vulkan fusions turned off
+(`GGML_VK_DISABLE_FUSION=1`, nothing of ours involved) moves the output by the same
+amount (0.0022). Any change of rounding order does; this model (a looped MoE, where
+a tiny difference can flip a routed expert) amplifies it. The fused ops are not
+less accurate: in op tests they are as close to the CPU reference as the unfused
+GPU graph or closer.
+
+`llama-fn-dump` (in this folder) decodes 24 tokens one at a time and writes each
+layer's convolution output, routed experts, SITU output and layer output;
+`fn-dump-compare.py` shows where two runs first differ. `FN_PROFILE_DUMPS=1
+./fn-profile.sh ...` runs it on the GPU and the CPU.
+
+## Measuring on the board
+
+Everything in one go (about 45–60 minutes), from this folder:
+
+    ./fn-all.sh
+
+It finds Inkling-2-Mini, Qwen3.8 Flash-Next and Qwen3.8-27B under
+`~/.cache/huggingface`, `~/models` and `~/Models` (or set `INKLING=`, `FLASHNEXT=`,
+`DENSE=` to the `.gguf` paths; `SKIP="dense"` leaves a step out), runs
+`fn-profile.sh` on Inkling, `fn-bench.sh flashnext` and `fn-bench.sh dense-quick`
+on the 27B, logs
+the free memory every 5 s, and packs all results into `fn-all-<date>.tar.gz`.
+
+### Memory on the BC-250
+
+The GPU allocates from the same 16 GB as Linux, and that memory is not counted in
+a process's RSS. When it runs out, the kernel's OOM killer sees a llama process
+of a few MB and kills the desktop instead (it did on 2026-12-06: plasmashell,
+kwin, Xwayland, ...). So:
+
+- llama-server keeps a prompt cache in system RAM (default up to 8 GiB, ~240 MiB
+  per Flash-Next prompt) and context checkpoints (~110 MiB each). Rev 11's server
+  ran out of memory after two requests because of it, and rev 12's 512 MiB limit
+  still did. Since rev 13, on a GPU that shares the system RAM, NVMe mode has no
+  prompt cache and 2 checkpoints (the slot keeps its own state, so continuing a
+  chat is not affected; switching between chats reprocesses the prompt), and the
+  expert cache leaves 768 MiB plus any `--cache-ram` you set for the process.
+  Other models get 1 GiB of prompt cache and 8 checkpoints. `--cache-ram` /
+  `--ctx-checkpoints` override;
+- the kernel cannot see which process holds that memory (on 2026-12-07 it killed
+  the scripts' own shells and then the desktop while the llama process kept its
+  memory), so the fn-*.sh scripts run a watchdog that kills this folder's llama
+  processes when free memory drops below 700 MiB (`FN_MIN_FREE_MIB`), and log it;
+- they also mark their processes as the first to be killed (`oom_score_adj`
+  1000) and wait before each run until the previous run's GPU memory is back;
+- CPU runs (`-ngl 0`) of a model need `-dev none --no-host --no-repack` on this
+  board: otherwise llama.cpp puts the CPU weights in the GPU's pinned host memory
+  (10.6 GiB for Inkling that Linux cannot reclaim), which is what ran out on
+  2026-12-07;
+- the NVMe-mode server was OOM-killed twice while loading (rev 7 fast, rev 10
+  quality), both times with ~3.2 GiB of the dense weights' pages still mapped after
+  their upload to the GPU. Since rev 11 the loader releases those pages right after
+  each upload on shared-memory GPUs (log: `released ... MiB of uploaded weights`;
+  `FLASHNEXT_DROP_UPLOADED=0|1` overrides). Rev 8.1–10 instead kept 1 GiB more free,
+  which shrank the expert cache from ~6.6 to ~5.1 GiB and cost ~25% of balanced
+  decode (3.0–3.5 vs 4.2–5.0 tok/s), so that extra margin is 0 again
+  (`FLASHNEXT_HOST_RESERVE_MIB` to set one). The cache is still capped by what Linux
+  reports as available (`MemAvailable`), and `FLASHNEXT_SHARED_MEM=0|1` overrides the
+  shared-memory detection;
+- rev 13's quality preset (64k context) went down to 741 MiB free, 560 MiB less
+  than balanced: the cache sizing did not count the attention indexer's keys
+  (192 MiB per 32k tokens on Flash-Next) and other buffers that grow with the
+  context. Since rev 14, above 32k tokens it keeps those free too (quality's
+  expert cache 5.0 instead of 5.6 GiB, lowest free memory measured 1.2 GiB);
+  fast and balanced are unchanged;
+- close the browser and Unsloth Studio's loaded model before benchmarking, or
+  run from a text console (Ctrl+Alt+F3).
+
+### Single steps
+
+
+`fn-bench.sh` (in this folder):
+
+    ./fn-bench.sh flashnext ~/models/Qwen3.8-Flash-Next-...-00001-of-0000N.gguf
+    ./fn-bench.sh quality   ~/models/Qwen3.8-Flash-Next-...gguf wiki.test.raw
+    ./fn-bench.sh dense     ~/models/Qwen3.8-27B-...gguf
+    ./fn-bench.sh dmmv      ~/models/Qwen3.8-27B-...gguf    # mat-vec tuning sweep
+
+`flashnext` mode runs the defaults (O_DIRECT, prompt batch 2048): balanced, with
+1 and 3 predicted experts, a ~1500-token prompt, and the fast and quality presets. A server that exits during
+loading is recorded as a FAILED row with its exit code (137: killed, e.g. out of memory). Logs are written with `-lv 4` so they include the
+cache hit rate, the I/O throughput, and for decode the time per layer spent
+waiting for the GPU vs. reading experts.
+
+The preset numbers come from n3komata's measurements on the BC-250 (fixed K 3
+≈ 11 tok/s, 3..6 @ 0.60 ≈ 8 tok/s, 4..8 @ 0.80 ≈ 5 tok/s on IQ3_XXS) and are
+meant to be re-measured with this build.
+
+## Source
+
+`flashnext-b13019.patch` applies to llama.cpp b13019 (7f6ead1):
+
+    git checkout 7f6ead1 && git apply flashnext-b13019.patch

@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+# fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
+#
+#   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev27 MODEL.gguf         # rev 27 on the new llama.cpp base: the presets with the new defaults, KL divergence (~45 min)
+#   ./fn-bench.sh rev26 MODEL.gguf         # rev 26: speed under the GPU governor (--gpu-boost, load target), elastic growth (~45 min)
+#   ./fn-bench.sh rev25 MODEL.gguf         # rev 25: --moe-overlap, speculative decoding in NVMe mode, the elastic fixes (~50 min)
+#   ./fn-bench.sh elastic MODEL.gguf       # Flash-Next elastic expert cache: speed, growth, memory pressure, output (~35 min)
+#   ./fn-bench.sh cache MODEL.gguf         # Flash-Next expert cache: cache-aware routing, cache size, KL divergence (~60 min)
+#   ./fn-bench.sh dense MODEL.gguf         # VRAM-resident model (Qwen3.8-27B, Inkling-2-Mini): llama-bench sweep
+#   ./fn-bench.sh dense-quick MODEL.gguf   # the same model with the defaults only (regression check)
+#   ./fn-bench.sh dmmv MODEL.gguf          # mat-vec tuning sweep (rows per workgroup, workgroup size), decode tok/s
+#   ./fn-bench.sh quality MODEL.gguf TEXT  # perplexity of each preset on TEXT (wikitext-2 raw works)
+#   ./fn-bench.sh clock MODEL.gguf         # Flash-Next balanced under the GPU governor, then at a fixed clock
+#   ./fn-bench.sh clock-dense MODEL.gguf   # the same for a VRAM-resident model (llama-bench pp512 / tg128)
+#
+# Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+model=${2:?model path}
+out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
+port=${FN_BENCH_PORT:-8399}
+n_gen=${FN_BENCH_NGEN:-128}
+. "$here/fn-common.sh"
+fn_protect
+fn_watchdog "$here" "$out.watchdog"
+
+# varied text (repeated text would make the expert cache look better than it is)
+make_prompt() {
+    python3 - "$1" "${2:-7}" <<'PY'
+import random, sys
+random.seed(int(sys.argv[2]))
+subj = ["the gearbox", "a heat pump", "the battery pack", "an old diesel engine", "the solar inverter", "a bicycle hub",
+        "the water turbine", "a CPU cache", "the suspension", "an electric scooter", "the furnace", "a relay board"]
+verb = ["transfers", "stores", "converts", "regulates", "measures", "limits", "balances", "distributes", "wastes", "recovers"]
+obj  = ["torque between the shafts", "heat from the outside air", "charge across the cells", "fuel into motion",
+        "direct current into alternating current", "pedal force", "the flow of water", "recently used data",
+        "shocks from the road", "power to the motor", "energy into the radiators", "current to the coil"]
+tail = ["when the load changes quickly", "in cold weather", "after many years of use", "at high speed",
+        "under a partial load", "while idling", "during a fault", "with very little loss", "at night", "in summer"]
+n = int(sys.argv[1])
+out = ["Explain each of the following statements in detail, with examples and numbers where you can."]
+for _ in range(n):
+    out.append(f"{random.choice(subj).capitalize()} {random.choice(verb)} {random.choice(obj)} {random.choice(tail)}.")
+print(" ".join(out))
+PY
+}
+
+server_pid=
+fixed_gpu=
+sampler_pid=
+# on any exit: no sampler may keep the output pipe open (rev 21: an orphaned sampler kept fn-cache-test.sh's tee waiting
+# forever after this script had stopped), and no server may keep its memory
+on_exit() {
+    [ -n "$sampler_pid" ] && kill "$sampler_pid" 2>/dev/null
+    if [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null; sleep 2; kill -9 "$server_pid" 2>/dev/null
+    fi
+    [ -n "$fixed_gpu" ] && fn_gpu_unfix
+    return 0
+}
+lt_restore= # rev 26: the governor's load target to put back if the run stops inside the load-target row
+restore_gov() { if [ -n "$lt_restore" ]; then fn_gov_load_target $lt_restore > /dev/null || true; lt_restore=; fi; }
+trap 'restore_gov; on_exit' EXIT
+
+# one row with the GPU clock fixed through the governor's D-Bus interface, then back to the governor
+gpu_fixed_row() { # label, MHz, server args...
+    local label=$1 mhz=$2; shift 2
+    if fn_gpu_fix "$mhz"; then
+        fixed_gpu=1
+        echo "# $label: GPU clock fixed at $mhz MHz through cyan-skillfish-governor (D-Bus)"
+        server_run "$label" "$@"
+        fn_gpu_unfix
+        fixed_gpu=
+        echo "# $label: GPU clock back to the governor"
+    else
+        echo "# $label: skipped: could not fix the GPU clock (needs cyan-skillfish-governor-smu with dbus.enabled = true in its config.toml, and permission to call it)"
+    fi
+}
+# stop a process and wait for it, at most ~60 s (a process stuck in the GPU driver ignores even SIGKILL)
+stop_pid() { # pid -> 0 once it is gone
+    local pid=$1 i
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 60); do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null || true; return 0; }
+        [ "$i" = 20 ] && kill -9 "$pid" 2>/dev/null
+        sleep 1
+    done
+    return 1
+}
+
+# the lowest MemAvailable (MiB) logged during a row's requests
+lowest_mem_of() { # label
+    awk '$3 ~ /^[0-9]+$/ { if (m == "" || $3 < m) m = $3 } END { print m }' "$out.$1.gpu" 2>/dev/null
+}
+
+# $out.SUFFIX of this run, else the newest one of an earlier `cache` run in this folder (FN_CACHE_PARTS without rows)
+latest() { # suffix
+    if [ -s "$out.$1" ]; then echo "$out.$1"; return; fi
+    ls -t "$here"/fn-bench-"$mode"-*.tsv."$1" 2>/dev/null | head -n 1 || true
+}
+
+server_run() { # label, server args... -> one TSV row
+    local label=$1; shift
+    echo "# $label: $(fn_wait_mem) MiB available before start" | tee -a "$out.mem"
+    # a server left over from an interrupted run would answer instead of ours
+    while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
+    "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
+    local pid=$!
+    server_pid=$pid
+    for _ in $(seq 1 600); do
+        curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && break
+        kill -0 $pid 2>/dev/null || {
+            local rc=0; wait $pid || rc=$?
+            echo -e "$label\tFAILED\texit $rc (137 = killed, e.g. out of memory: check 'journalctl -k | grep -i oom')\t$(tail -n 2 "$out.$label.log" | tr '\n\t' '  ')" | tee -a "$out"
+            return; }
+        sleep 1
+    done
+    local prompt seed=0 gpu_pid
+    rm -f "$out.$label.gpu"
+    fn_gpu_sample "$out.$label.gpu" > /dev/null 2>&1 &
+    gpu_pid=$!
+    sampler_pid=$gpu_pid
+    # FN_ROW_HOOK: a command run alongside this row's requests (e.g. fn-memhog.py), stopped after them
+    local hook_pid=
+    if [ -n "${FN_ROW_HOOK:-}" ]; then
+        bash -c "$FN_ROW_HOOK" > "$out.$label.hook" 2>&1 &
+        hook_pid=$!
+    fi
+    local res stuck=
+    for run in warm 1 2; do
+        seed=$((seed + 1))
+        prompt=$(make_prompt "${FN_PROMPT_SENTENCES:-24}" "$seed")
+        # a hung server must not stall the whole run (rev 21: balanced-cache+1024 waited forever)
+        # rev 23: through the chat endpoint (chat template), so the model answers instead of continuing the list of
+        # sentences (rev 22: quality's replies looped, 44-72% distinct 4-word sequences)
+        res=$(python3 -c "
+import json, sys
+print(json.dumps({'messages': [{'role': 'user', 'content': sys.argv[1]}], 'max_tokens': int(sys.argv[2]), 'temperature': 0,
+                  'cache_prompt': False, 'ignore_eos': True}))
+" "$prompt" "$n_gen" |
+        curl -s --max-time "${FN_REQ_TIMEOUT_S:-600}" "localhost:$port/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
+        python3 -c "
+import sys, json
+try:
+    r = json.load(sys.stdin); t = r['timings']
+    m = r['choices'][0]['message']
+    txt = ((m.get('reasoning_content') or '') + '\\n' + (m.get('content') or '')).strip()
+    open(sys.argv[3], 'w').write(txt)
+    d = ('\tdraft %d/%d' % (t['draft_n_accepted'], t['draft_n'])) if t.get('draft_n') else ''
+    print('%s\t%s\t%.2f\t%d\t%.2f\t%d%s' % (sys.argv[1], sys.argv[2], t['prompt_per_second'], t['prompt_n'], t['predicted_per_second'], t['predicted_n'], d))
+except Exception as e:
+    print('%s\t%s\tFAILED\t%s' % (sys.argv[1], sys.argv[2], str(r.get('error', e) if 'r' in dir() and isinstance(r, dict) else e)[:200]))
+" "$label" "$run" "$out.$label.$run.txt") || true
+        echo "$res" | tee -a "$out"
+        if [[ $res == *FAILED* ]]; then
+            if kill -0 $pid 2>/dev/null; then
+                echo "# $label: no answer within ${FN_REQ_TIMEOUT_S:-600} s or an empty answer; the server is still running, stopping this row"
+            else
+                echo "# $label: the server exited during the request; stopping this row"
+            fi
+            echo "#   last lines of its log:"; tail -n 4 "$out.$label.log" | cut -c1-240 | sed 's/^/#     /'
+            break
+        fi
+    done
+    kill $gpu_pid 2>/dev/null || true; wait $gpu_pid 2>/dev/null || true; sampler_pid=
+    if [ -n "$hook_pid" ]; then
+        wait $hook_pid 2>/dev/null || true
+        sed 's/^/    /' "$out.$label.hook"
+    fi
+    # the decode speed depends on the text (its routing): a reply stuck in a loop hits the cache more often
+    python3 - "$out.$label" <<'PY' || true
+import sys, os
+res = []
+for run in ("warm", "1", "2"):
+    f = f"{sys.argv[1]}.{run}.txt"
+    if not os.path.exists(f):
+        continue
+    w = open(f, errors="replace").read().split()
+    g = [tuple(w[i:i + 4]) for i in range(len(w) - 3)]
+    res.append(f"{run} {100.0 * len(set(g)) / len(g):.0f}%" if g else f"{run} -")
+if res:
+    print("    generated text, distinct 4-word sequences (low = repeating): " + ", ".join(res))
+PY
+    if ! stop_pid $pid; then
+        echo "# $label: the server does not exit even after SIGKILL (state $(ps -o stat= -p $pid 2>/dev/null)): it is most likely stuck"
+        echo "#   in the GPU driver. Check 'journalctl -k -b | grep -iE \"amdgpu|ring|timeout|reset\" | tail'; a reboot frees it."
+        echo "#   Stopping the run here; the results so far are kept."
+        server_pid=
+        exit 3
+    fi
+    server_pid=
+    # rev 26: the GPU boost's state
+    { grep -hE "flashnext GPU boost" "$out.$label.log" 2>/dev/null || true; } | sed 's/^[0-9. ]*I llama_moe_cache: /    /' | tail -n 3 || true
+    # the elastic cache's resizes, and its summary (written when the server exits)
+    if grep -q "flashnext elastic cache" "$out.$label.log" 2>/dev/null; then
+        { grep -E "flashnext elastic cache: (MemAvailable|before|[0-9]+ shrinks)" "$out.$label.log" || true; } |
+            sed 's/^[0-9. ]*I llama_moe_cache: /    /' | tail -n 12 || true
+    fi
+    echo "    $(fn_gpu_summary "$out.$label.gpu")"
+    grep -E "flashnext|llama_moe_cache|MoE cache|ggml_sched timing" "$out.$label.log" | sed "s/^/    /" || true
+}
+
+# replay the recorded routing of rows through other expert cache policies and sizes (fn-cache-sim.py)
+run_sim() { # row labels...
+    local t tr
+    for t in "$@"; do
+        tr=$(latest "$t.trace")
+        if [ -n "$tr" ]; then
+            echo "# $t: the recorded routing replayed through other expert cache policies (fn-cache-sim.py, $(basename "$tr"))"
+            python3 "$here/fn-cache-sim.py" "$tr" --log "${tr%.trace}.log" 2>&1 | sed "s/^/    /" || true
+        fi
+    done
+}
+
+# expert cache size a server row ended up with ("preset ...: ..., expert cache N MiB")
+cache_mib_of() { # label
+    local f; f=$(latest "$1.log")
+    if [ -n "$f" ]; then
+        sed -n 's/.*flashnext: preset .*expert cache \([0-9]*\) MiB.*/\1/p' "$f" 2>/dev/null | head -n 1
+    fi
+}
+
+# KL divergence: decodes fn-kld-text.txt one token at a time (as in generation, so cache-aware routing applies) and
+# compares each run's next-token distributions with the reference run's
+kld_run() { # label, env and llama-perplexity args... (env as VAR=value before the args)
+    local label=$1; shift
+    local envs=()
+    while [ $# -gt 0 ] && [[ $1 == *=* ]] && [[ $1 != -* ]]; do envs+=("$1"); shift; done
+    fn_wait_mem > /dev/null
+    local t0=$SECONDS
+    env "${envs[@]}" timeout -k 30 "${FN_KLD_TIMEOUT_S:-2400}" "$here/llama-perplexity" -m "$model" --nvme-mode on --nvme-ubatch 1 -f "$here/fn-kld-text.txt" \
+        -c "${FN_KLD_CTX:-512}" --chunks "${FN_KLD_CHUNKS:-2}" -lv 4 "$@" > "$out.kld-$label.log" 2>&1 || true
+    echo "    $label: $(( SECONDS - t0 )) s, ${envs[*]:-} $*" | sed "s|$out|OUT|g"
+}
+
+kld_table() { # labels...
+    python3 - "$out" "$@" <<'PY'
+import re, sys
+out, labels = sys.argv[1], sys.argv[2:]
+num = r"([-+\w.]+)"
+pat = {"kld": r"Mean\s+KLD:\s+" + num + r"\s+±\s+" + num, "k99": r"99\.0%\s+KLD:\s+" + num,
+       "top": r"Same top p:\s+" + num + r"\s+±\s+" + num, "ppl": r"Mean PPL\(Q\)/PPL\(base\)\s+:\s+" + num + r"\s+±\s+" + num,
+       "aware": r"cache-aware routing: \d+ of \d+ selected experts \(([\d.]+)%\) not loaded"}
+print("    %-24s %16s %9s %16s %18s %11s" % ("vs the full model", "mean KLD", "99% KLD", "same top token", "PPL ratio", "not loaded"))
+for l in labels:
+    try:
+        t = open(f"{out}.kld-{l}.log", errors="replace").read()
+    except OSError:
+        continue
+    m = {k: re.findall(v, t) for k, v in pat.items()}
+    if not m["kld"]:
+        print("    %-24s failed, see %s.kld-%s.log" % (l, out.rsplit("/", 1)[-1], l)); continue
+    def last(k, n):
+        v = m[k][-1] if m[k] else ("?",) * n
+        return (v,) if isinstance(v, str) else v
+    kld, top, ppl, k99 = last("kld", 2), last("top", 2), last("ppl", 2), last("k99", 1)[0]
+    aware = (m["aware"][-1] + "%") if m["aware"] else "-"
+    print("    %-24s %8s ± %5s %9s %8s ± %5s%% %9s ± %6s %11s" % (l, kld[0], kld[1], k99, top[0], top[1], ppl[0], ppl[1], aware))
+PY
+}
+
+case "$mode" in
+flashnext)
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    # rev 7 defaults: O_DIRECT reads, prompt batch 2048 for fast and balanced (rev 6: +42% on a ~1400-token prompt)
+    # where each decode graph spends its time (scheduler phases), logged every 128 graphs (a graph is one decode token or prompt batch)
+    export GGML_SCHED_TIMING=128
+    # balanced reads 2 predicted experts per layer ahead by default (ms per token without -> with: rev 14 245 -> 233,
+    # rev 15 237 -> 237, rev 16 238 -> 234); quality (293 -> 285, then 295 -> 315) and fast (175 -> 185) do not
+    # the balanced and quality rows record their expert routing (LLAMA_MOE_CACHE_TRACE) for fn-cache-sim.py;
+    # cache-aware routing and the KL divergence of the presets: ./fn-cache-test.sh (fn-bench.sh cache)
+    LLAMA_MOE_CACHE_TRACE="$out.balanced-default.trace" server_run "balanced-default" --nvme-mode on --moe-preset balanced
+    FN_PROMPT_SENTENCES=110 n_gen=32 server_run "long-default" --nvme-mode on --moe-preset balanced
+    # the other presets (quality keeps prompt batch 1024 for its 64k context)
+    server_run "fast" --nvme-mode on --moe-preset fast
+    LLAMA_MOE_CACHE_TRACE="$out.quality.trace" server_run "quality" --nvme-mode on --moe-preset quality
+    # replay the recorded routing through other cache policies and sizes
+    run_sim balanced-default quality
+    # opt-in: FN_GPU_FIXED_MHZ=2000 adds balanced with the GPU clock fixed through the governor's D-Bus interface
+    if [ -n "${FN_GPU_FIXED_MHZ:-}" ]; then
+        gpu_fixed_row "balanced-gpu-fixed" "$FN_GPU_FIXED_MHZ" --nvme-mode on --moe-preset balanced
+    fi
+    # opt-in: FN_GPU_OPS=1 adds the Vulkan perf logger row (GPU time per op over a whole server run)
+    if [ -n "${FN_GPU_OPS:-}" ]; then
+    GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_SHAPES=1 GGML_VK_PERF_LOGGER_FREQUENCY=1000000000 server_run "balanced-gpu-ops" --nvme-mode on --moe-preset balanced
+    if grep -q "^Vulkan Timings:" "$out.balanced-gpu-ops.log"; then
+        echo "# balanced-gpu-ops: GPU time per op over the whole server run (3 prompts + 384 decode tokens), per token, top 30"
+        awk '/^Vulkan Timings:/{blk=""} {blk=blk $0 "\n"} END{printf "%s", blk}' "$out.balanced-gpu-ops.log" |
+        python3 -c '
+import re, sys
+rows = []
+for l in sys.stdin:
+    m = re.match(r"(.*?): (\d+) x ([\d.e+]+) us = ([\d.e+]+) us", l.strip())
+    if m:
+        rows.append((float(m.group(4)), int(m.group(2)), float(m.group(3)), m.group(1)))
+rows.sort(reverse=True)
+tok = 387.0
+print("    total %.1f ms GPU per token (%d ops per token)" % (sum(r[0] for r in rows)/1e3/tok, sum(r[1] for r in rows)/tok))
+for t, n, per, name in rows[:30]:
+    print("    %7.2f ms/token %7.1f x %8.2f us  %s" % (t/1e3/tok, n/tok, per, name[:150]))
+' || true
+    fi
+    fi
+    ;;
+rev27)
+    # rev 27: rebased on a newer llama.cpp (b13190), with the new defaults (GPU boost 2000 in NVMe mode, overlap, elastic cache
+    # without extra growth). A regression check against rev 26 under the governor: the presets, a long prompt, memory pressure,
+    # and the KL divergence (rev 22-25: balanced-noaware 0.264825, balanced aware3 ~0.31-0.32 depending on the cache size).
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# governor: $(fn_gov_status)"
+    server_run "balanced" --nvme-mode on --moe-preset balanced
+    server_run "fast" --nvme-mode on --moe-preset fast
+    server_run "quality" --nvme-mode on --moe-preset quality
+    server_run "quality-aware4" --nvme-mode on --moe-preset quality --moe-cache-aware 4
+    server_run "balanced-noboost" --nvme-mode on --moe-preset balanced --gpu-boost 0
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long" --nvme-mode on --moe-preset balanced
+    FN_ROW_HOOK="python3 '$here/fn-memhog.py' --target-free ${FN_HOG_FREE_MIB:-1000} --max 3072 --delay 8 --hold 40" \
+    FLASHNEXT_ELASTIC_LOW_MIB=${FN_ELASTIC_LOW_MIB:-1200} \
+        server_run "balanced-pressure" --nvme-mode on --moe-preset balanced
+    bal_mib=$(cache_mib_of balanced)
+    if [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt decoded one at a time (second half of each chunk scored)"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(--kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run balanced-noaware --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced         --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run fast             --moe-preset fast "${kb[@]}"
+            kld_run quality          --moe-preset quality "${kb[@]}"
+            kld_table balanced-noaware balanced fast quality || true
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# governor at the end: $(fn_gov_status)"
+    ;;
+rev26)
+    # rev 26: Flash-Next under the GPU governor (not pinned). Rev 17-19: the governor holds ~600 MHz during decode (GPU busy
+    # ~13%), ~25% slower than pinned at 2000 MHz. Rows: the governor as configured; --gpu-boost 2000 (performance mode
+    # over D-Bus while computing); the load target lowered for one row (SetLoadTarget, restored after); overlap off for
+    # comparison; quality-aware4 with the boost; the elastic cache growing from what was free while computing; pressure.
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# governor: $(fn_gov_status)"
+    case "$(fn_gov_get Enabled)" in
+        true) echo "# WARNING: performance mode is on (the clock is pinned): the governor rows do not measure the governor."
+              echo "#          Turn it off (busctl ... set-property ... Enabled b false, or restart the governor) and run again." ;;
+    esac
+    server_run "gov-balanced" --nvme-mode on --moe-preset balanced
+    server_run "gov-balanced-boost" --nvme-mode on --moe-preset balanced --gpu-boost ${FN_BOOST_MHZ:-2000}
+    server_run "gov-balanced-boost-nooverlap" --nvme-mode on --moe-preset balanced --gpu-boost ${FN_BOOST_MHZ:-2000} --no-moe-overlap
+    lt_min=$(fn_gov_get LoadTargetMin); lt_max=$(fn_gov_get LoadTargetMax)
+    if [ -n "$lt_min" ] && [ -n "$lt_max" ] && fn_gov_load_target ${FN_LT_MIN:-0.05} ${FN_LT_MAX:-0.20}; then
+        lt_restore="$lt_min $lt_max"
+        echo "# load target ${FN_LT_MIN:-0.05}..${FN_LT_MAX:-0.20} for the next row (was $lt_min..$lt_max)"
+        server_run "gov-balanced-loadtarget" --nvme-mode on --moe-preset balanced || true
+        restore_gov
+        echo "# load target back to $(fn_gov_get LoadTargetMin)..$(fn_gov_get LoadTargetMax)"
+    else
+        echo "# load target not settable over D-Bus: no load-target row"
+    fi
+    server_run "gov-quality-aware4" --nvme-mode on --moe-preset quality --moe-cache-aware 4
+    server_run "gov-quality-aware4-boost" --nvme-mode on --moe-preset quality --moe-cache-aware 4 --gpu-boost ${FN_BOOST_MHZ:-2000}
+    server_run "gov-balanced-boost-elastic-extra512" --nvme-mode on --moe-preset balanced --gpu-boost ${FN_BOOST_MHZ:-2000} --moe-elastic-cache --moe-cache-extra 512
+    FN_ROW_HOOK="python3 '$here/fn-memhog.py' --target-free ${FN_HOG_FREE_MIB:-1000} --max 3072 --delay 8 --hold 40" \
+    FLASHNEXT_ELASTIC_LOW_MIB=${FN_ELASTIC_LOW_MIB:-1200} \
+        server_run "gov-balanced-boost-elastic-pressure" --nvme-mode on --moe-preset balanced --gpu-boost ${FN_BOOST_MHZ:-2000} --moe-elastic-cache --moe-cache-extra 512
+    echo "# governor at the end: $(fn_gov_status)"
+    ;;
+rev25)
+    # rev 25: --moe-overlap (the next split is recorded while its experts are read), speculative decoding kept in NVMe mode
+    # (--nvme-spec: n-gram drafts; the MTP head if the GGUF has one), and the elastic cache fixes (over-shrink while the GPU
+    # is busy, regrowth all at once, grow gap 256). FN_MODEL2=/path/to.gguf adds rows for a second MoE (e.g. Qwen4-35B-A3B).
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    server_run "balanced" --nvme-mode on --moe-preset balanced
+    server_run "balanced-overlap" --nvme-mode on --moe-preset balanced --moe-overlap
+    server_run "quality-aware4" --nvme-mode on --moe-preset quality --moe-cache-aware 4
+    server_run "quality-aware4-overlap" --nvme-mode on --moe-preset quality --moe-cache-aware 4 --moe-overlap
+    server_run "balanced-ngram" --nvme-mode on --moe-preset balanced --nvme-spec --spec-type ngram-mod
+    has_mtp() { # label: the GGUF of that row has an MTP block (log: "x GiB MTP not loaded" with x > 0)
+        local f; f=$(latest "$1.log")
+        [ -n "$f" ] && grep -oE "[0-9.]+ GiB MTP" "$f" 2>/dev/null | head -n 1 | awk '{ exit !($1 > 0) }'
+    }
+    if has_mtp balanced; then
+        server_run "balanced-mtp1" --nvme-mode on --moe-preset balanced --nvme-spec --spec-type draft-mtp --spec-draft-n-max 1
+        server_run "balanced-mtp2" --nvme-mode on --moe-preset balanced --nvme-spec --spec-type draft-mtp --spec-draft-n-max 2
+    else
+        echo "# this GGUF has no MTP head (0.0 GiB MTP): no MTP rows"
+    fi
+    server_run "balanced-elastic-extra512" --nvme-mode on --moe-preset balanced --moe-elastic-cache --moe-cache-extra 512
+    FN_ROW_HOOK="python3 '$here/fn-memhog.py' --target-free ${FN_HOG_FREE_MIB:-1000} --max 3072 --delay 8 --hold 40" \
+    FLASHNEXT_ELASTIC_LOW_MIB=${FN_ELASTIC_LOW_MIB:-1200} \
+        server_run "balanced-elastic-pressure" --nvme-mode on --moe-preset balanced --moe-elastic-cache --moe-cache-extra 512
+    bal_mib=$(cache_mib_of balanced)
+    if [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt decoded one at a time (second half of each chunk scored)"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(--kl-divergence-base "$kl_base" --kl-divergence)
+            # --moe-overlap must not change the output
+            kld_run balanced-noaware          --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-noaware-overlap  --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} --moe-overlap "${kb[@]}"
+            kld_run balanced                  --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-overlap          --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} --moe-overlap "${kb[@]}"
+            kld_table balanced-noaware balanced-noaware-overlap balanced balanced-overlap || true
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    if [ -n "${FN_MODEL2:-}" ] && [ -f "$FN_MODEL2" ]; then
+        echo "# second model: $FN_MODEL2"
+        model_main=$model; model=$FN_MODEL2
+        server_run "m2-balanced" --nvme-mode auto --moe-preset balanced
+        server_run "m2-full" --nvme-mode auto --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0
+        server_run "m2-full-overlap" --nvme-mode auto --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --moe-overlap
+        # NVMe mode logs the MTP size; in regular mode (the model fits) look for the key in the GGUF header
+        if has_mtp m2-balanced || head -c 33554432 "$FN_MODEL2" 2>/dev/null | grep -aq "nextn_predict_layers"; then
+            server_run "m2-full-mtp1" --nvme-mode auto --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --nvme-spec --spec-type draft-mtp --spec-draft-n-max 1
+            server_run "m2-full-mtp2" --nvme-mode auto --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --nvme-spec --spec-type draft-mtp --spec-draft-n-max 2
+        fi
+        model=$model_main
+    fi
+    ;;
+elastic)
+    # rev 24: the elastic expert cache (sparse Vulkan buffers, --moe-elastic-cache). Speed with and without it, growing into
+    # free memory (--moe-cache-extra), and shrinking under memory pressure from fn-memhog.py while it decodes; then whether
+    # the output changes (KL divergence), also with a smaller plain cache. ~35 min.
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    server_run "balanced" --nvme-mode on --moe-preset balanced
+    server_run "balanced-elastic" --nvme-mode on --moe-preset balanced --moe-elastic-cache
+    server_run "balanced-elastic-extra512" --nvme-mode on --moe-preset balanced --moe-elastic-cache --moe-cache-extra 512
+    # memory pressure: the hog takes memory until MemAvailable is down to 1000 MiB and holds it ~40 s; the cache gives memory
+    # back below 1200 MiB (well above the watchdog's FN_MIN_FREE_MIB)
+    FN_ROW_HOOK="python3 '$here/fn-memhog.py' --target-free ${FN_HOG_FREE_MIB:-1000} --max 3072 --delay 8 --hold 40" \
+    FLASHNEXT_ELASTIC_LOW_MIB=${FN_ELASTIC_LOW_MIB:-1200} \
+        server_run "balanced-elastic-pressure" --nvme-mode on --moe-preset balanced --moe-elastic-cache --moe-cache-extra 512
+    bal_mib=$(cache_mib_of balanced)
+    if [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt decoded one at a time (second half of each chunk scored)"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(--kl-divergence-base "$kl_base" --kl-divergence)
+            # without cache-aware routing the cache contents must not change the output: plain, elastic, a smaller cache
+            kld_run balanced-noaware          --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-noaware-elastic  --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} --moe-elastic-cache "${kb[@]}"
+            [ -n "$bal_mib" ] && kld_run balanced-noaware-small --moe-preset balanced --moe-cache-aware 0 --nvme-cache-mib $((bal_mib - 1024)) "${kb[@]}"
+            kld_run balanced                  --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-elastic          --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} --moe-elastic-cache "${kb[@]}"
+            kld_table balanced-noaware balanced-noaware-elastic balanced-noaware-small balanced balanced-elastic || true
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    ;;
+cache)
+    # rev 21-23: the expert cache and cache-aware routing (--moe-cache-aware, balanced keeps 3 since rev 22). Rows: the
+    # presets with their routing recorded and with/without cache-aware routing; then the KL divergence of the presets and
+    # variants against the full model (all 10 experts) on a fixed text, and the routing replayed through other cache
+    # policies. ~45 min.
+    # FN_CACHE_PARTS="rows kld sim" (default): "kld sim" alone reuses the cache sizes and traces of the newest earlier run
+    parts=" ${FN_CACHE_PARTS:-rows kld sim} "
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    if [[ $parts == *" rows "* ]]; then
+        # since rev 22 balanced keeps 3 experts per token and uses its 4th to 6th only if they are cached
+        LLAMA_MOE_CACHE_TRACE="$out.balanced-default.trace" server_run "balanced-default" --nvme-mode on --moe-preset balanced
+        server_run "balanced-noaware" --nvme-mode on --moe-preset balanced --moe-cache-aware 0
+        server_run "fast" --nvme-mode on --moe-preset fast
+        LLAMA_MOE_CACHE_TRACE="$out.quality.trace" server_run "quality" --nvme-mode on --moe-preset quality
+        server_run "quality-aware4" --nvme-mode on --moe-preset quality --moe-cache-aware 4
+        server_run "quality-aware5" --nvme-mode on --moe-preset quality --moe-cache-aware 5
+    fi
+    bal_mib=$(cache_mib_of balanced-default)
+    q_mib=$(cache_mib_of quality)
+    # more cache, only while the previous row left room: each step needs its extra MiB on top of the watchdog's limit
+    # (FN_MIN_FREE_MIB, 700) and a margin (FN_CACHE_MARGIN_MIB, 400) below the previous row's lowest MemAvailable
+    if [[ $parts == *" rows "* ]] && [ -n "$bal_mib" ]; then
+        prev=balanced-default prev_extra=0
+        # rev 21: no room (balanced's lowest MemAvailable 1,308 MiB), so off unless FN_CACHE_EXTRA_MIB="512 ..." is set
+        for extra in ${FN_CACHE_EXTRA_MIB-}; do
+            low=$(lowest_mem_of "$prev")
+            need=$(( extra - prev_extra + ${FN_MIN_FREE_MIB:-700} + ${FN_CACHE_MARGIN_MIB:-400} ))
+            if [ -z "$low" ] || [ "$low" -lt "$need" ]; then
+                echo "# balanced-cache+$extra: skipped: the lowest MemAvailable during $prev was ${low:-unknown} MiB, this step needs $need"
+                break
+            fi
+            server_run "balanced-cache+$extra" --nvme-mode on --moe-preset balanced --nvme-cache-mib $((bal_mib + extra))
+            grep -q "^balanced-cache+$extra.*FAILED" "$out" && break
+            prev=balanced-cache+$extra prev_extra=$extra
+        done
+    fi
+    # KL divergence against the full model; the cache-aware runs use the cache size of their server row, since how
+    # much they skip depends on it (llama-perplexity's small context would otherwise give them a bigger cache)
+    if [[ $parts == *" kld "* ]] && [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt (rev 22's README, frozen) decoded one at a time (second half of each chunk scored)"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(--kl-divergence-base "$kl_base" --kl-divergence)
+            # rev 21: the full model against itself gave 0.000 (same top token 99.8%); FN_KLD_NOISE=1 repeats it
+            [ -n "${FN_KLD_NOISE:-}" ] && kld_run ref-again --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 "${kb[@]}"
+            # since rev 23 the kept experts keep their full-model weights; "-renorm" (FLASHNEXT_DYN_K_RENORM=1) is rev 22's
+            # weighting. The text is rev 22's, so balanced-renorm should repeat rev 22's 0.459 and balanced its 0.295.
+            # Cache-aware runs use the cache size of their server row (how much they skip depends on it)
+            kld_run fast                 --moe-preset fast "${kb[@]}"
+            kld_run balanced-noaware     --moe-preset balanced --moe-cache-aware 0 "${kb[@]}"
+            kld_run balanced             --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-renorm      FLASHNEXT_DYN_K_RENORM=1 --moe-preset balanced ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run quality              --moe-preset quality "${kb[@]}"
+            kld_run quality-aware4       --moe-preset quality --moe-cache-aware 4 ${q_mib:+--nvme-cache-mib $q_mib} "${kb[@]}"
+            kld_run quality-aware5       --moe-preset quality --moe-cache-aware 5 ${q_mib:+--nvme-cache-mib $q_mib} "${kb[@]}"
+            kld_table ref-again fast balanced-noaware balanced balanced-renorm quality quality-aware4 quality-aware5 || true
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    if [[ $parts == *" sim "* ]]; then run_sim balanced-default quality; fi
+    ;;
+dense)
+    # regular mode. a quantized V cache needs flash attention, so the sweep is split
+    fn_wait_mem > /dev/null
+    {
+        "$here/llama-bench" -m "$model" -ngl 999 -p 512 -n "$n_gen" -r 2 -o md -fa 0 -ub 512 -ctk f16 -ctv f16 || true
+        "$here/llama-bench" -m "$model" -ngl 999 -p 2048 -n "$n_gen" -r 2 -o md -fa 1 -ub 512,1024,2048 -ctk f16,q8_0 -ctv f16,q8_0 || true
+    } 2>&1 | tee "$out"
+    ;;
+clock)
+    # quick A/B, ~6 min: Flash-Next balanced under the governor, then with the GPU clock fixed (FN_GPU_FIXED_MHZ, 2000)
+    export GGML_SCHED_TIMING=128
+    server_run "balanced-governor" --nvme-mode on --moe-preset balanced
+    gpu_fixed_row "balanced-gpu-fixed" "${FN_GPU_FIXED_MHZ:-2000}" --nvme-mode on --moe-preset balanced
+    ;;
+clock-dense)
+    # VRAM-resident model (Inkling, 27B) under the governor, then at a fixed clock (FN_GPU_FIXED_MHZ, 2000)
+    bench_clock() { # label
+        local gpu_pid
+        rm -f "$out.$1.gpu"
+        fn_gpu_sample "$out.$1.gpu" > /dev/null 2>&1 &
+        gpu_pid=$!
+        sampler_pid=$gpu_pid
+        fn_wait_mem > /dev/null
+        "$here/llama-bench" -m "$model" -ngl 999 -fa 1 -p 512 -n 128 -r 3 -o md 2>/dev/null | grep -E "pp512|tg128" | sed "s/^/$1  /" | tee -a "$out" || true
+        kill $gpu_pid 2>/dev/null || true; wait $gpu_pid 2>/dev/null || true; sampler_pid=
+        echo "    $(fn_gpu_summary "$out.$1.gpu")" | tee -a "$out"
+    }
+    bench_clock "governor  "
+    mhz=${FN_GPU_FIXED_MHZ:-2000}
+    if fn_gpu_fix "$mhz"; then
+        fixed_gpu=1
+        echo "# GPU clock fixed at $mhz MHz through cyan-skillfish-governor (D-Bus)"
+        bench_clock "fixed-$mhz"
+        fn_gpu_unfix
+        fixed_gpu=
+        echo "# GPU clock back to the governor"
+    else
+        echo "# fixed clock skipped: could not fix the GPU clock (needs cyan-skillfish-governor-smu with dbus.enabled = true)"
+    fi
+    ;;
+dense-quick)
+    # regression check with the defaults only (the ub / flash attention / KV sweep is the "dense" mode)
+    fn_wait_mem > /dev/null
+    "$here/llama-bench" -m "$model" -ngl 999 -p 512 -n "$n_gen" -r 3 -o md 2>&1 | tee "$out"
+    ;;
+dmmv)
+    # rows per mat-vec workgroup and the workgroup size (GGML_VK_RM_*, GGML_VK_DMMV_WG; defaults on RDNA1:
+    # K-quants 2 rows, i-quants 4, legacy quants 1, one subgroup per workgroup). decode only, 3 repetitions
+    dm_row() {
+        local label=$1; shift
+        fn_wait_mem > /dev/null
+        local r
+        r=$(env "$@" "$here/llama-bench" -m "$model" -ngl 999 -fa 1 -p 0 -n "$n_gen" -r 3 -o md 2>/dev/null | grep -E "tg[0-9]+" | awk -F'|' '{print $(NF-1)}')
+        echo -e "$label\t${r:-FAILED}" | tee -a "$out"
+    }
+    echo -e "config\ttg t/s" | tee "$out"
+    for pass in 1 2; do
+        dm_row "default"            X=1
+        dm_row "wg-large"           GGML_VK_DMMV_WG=large
+        dm_row "kq-1"               GGML_VK_RM_KQ=1 GGML_VK_RM_IQ=4
+        dm_row "kq-4"               GGML_VK_RM_KQ=4 GGML_VK_RM_IQ=4
+        dm_row "iq-2"               GGML_VK_RM_IQ=2
+        dm_row "iq-8"               GGML_VK_RM_IQ=8
+        dm_row "stdq-2"             GGML_VK_RM_STDQ=2
+        dm_row "kq-4,iq-8,stdq-2"   GGML_VK_RM_KQ=4 GGML_VK_RM_IQ=8 GGML_VK_RM_STDQ=2
+        dm_row "large,kq-1,iq-2"    GGML_VK_DMMV_WG=large GGML_VK_RM_KQ=1 GGML_VK_RM_IQ=2
+    done
+    ;;
+quality)
+    text=${3:?text file for perplexity}
+    for preset in fast balanced quality; do
+        echo "== $preset" | tee -a "$out"
+        fn_wait_mem > /dev/null
+        "$here/llama-perplexity" -m "$model" -f "$text" -c 2048 --chunks ${FN_BENCH_CHUNKS:-40} \
+            --nvme-mode on --moe-preset "$preset" 2>&1 | grep -E "Final estimate|flashnext" | tee -a "$out"
+    done
+    ;;
+*)  echo "unknown mode $mode"; exit 2 ;;
+esac
+echo "results: $out"

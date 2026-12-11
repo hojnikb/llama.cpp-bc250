@@ -1,0 +1,2981 @@
+From af8d0123985a328ec031f59da063e7104ca04897 Mon Sep 17 00:00:00 2001
+From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:52:47 +0100
+Subject: [PATCH 1/3] ggml: BC-250 Vulkan additions (sparse expert-cache
+ buffers, pre-submit hook, fused ops)
+
+Vulkan sparse-residency buffers with commit/release for the elastic expert cache, a one-shot pre-submit hook and a barrier helper for overlapped expert reads, scheduler timing (GGML_SCHED_TIMING), fused Inkling-2 ops (depth mix, SITU GLU, short conv, l2-norm clip) and mat-vec tuning knobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
+---
+ ggml/include/ggml-vulkan.h                    |  18 +
+ ggml/include/ggml.h                           | 116 +++++
+ ggml/src/ggml-backend.cpp                     |  82 ++++
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   5 +
+ ggml/src/ggml-cpu/ops.cpp                     | 432 ++++++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp  | 200 +++++++-
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp     |   4 +-
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  79 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  37 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 368 ++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/depth_mix.comp | 108 +++++
+ .../vulkan-shaders/depth_score.comp           | 112 +++++
+ .../vulkan-shaders/l2_norm_clip.comp          |  63 +++
+ .../ggml-vulkan/vulkan-shaders/loop_gate.comp |  37 ++
+ .../vulkan-shaders/loop_gate_mv.comp          |  63 +++
+ .../ggml-vulkan/vulkan-shaders/loop_prep.comp |  70 +++
+ ggml/src/ggml-vulkan/vulkan-shaders/situ.comp |  17 +
+ .../vulkan-shaders/ssm_conv_res.comp          |  60 +++
+ .../vulkan-shaders/ssm_conv_split.comp        |  76 +++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  12 +-
+ ggml/src/ggml.c                               | 322 ++++++++++++-
+ 21 files changed, 2255 insertions(+), 26 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/depth_mix.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/depth_score.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/l2_norm_clip.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/loop_gate.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/loop_gate_mv.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/loop_prep.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_res.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_split.comp
+
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f79..4203c29ac 100644
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -24,6 +24,24 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
+ 
++// flashnext: sparse-residency buffers (also through ggml_backend_reg_get_proc_address, with these names).
++// A sparse buffer has the full size in the device's address space but memory only where it was committed, in blocks of
++// *block_size bytes; reading memory that is not committed is undefined (zero with residencyNonResidentStrict).
++// Returns NULL if the device cannot create sparse-residency buffers (sparseBinding, sparseResidencyBuffer, a queue with
++// sparse binding). The buffer starts with nothing committed.
++GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_vk_sparse_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size, size_t * block_size);
++// commit = true: give memory to every block that [offset, offset + size) touches (new memory is undefined);
++// commit = false: release the blocks that lie entirely in the range. The GPU must not be using the buffer meanwhile.
++// Returns false on failure (out of memory: the blocks committed before the failure stay committed).
++GGML_BACKEND_API bool ggml_backend_vk_sparse_buffer_commit(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool commit);
++// bytes committed now
++GGML_BACKEND_API size_t ggml_backend_vk_sparse_buffer_committed(ggml_backend_buffer_t buffer);
++
++// flashnext rev 25: fn(ud) runs once, right before the next submit of work to a Vulkan queue (nullptr clears it)
++GGML_BACKEND_API void ggml_backend_vk_set_pre_submit(void (*fn)(void *), void * ud);
++// flashnext rev 25: record a full barrier on the backend's compute context
++GGML_BACKEND_API void ggml_backend_vk_record_barrier(ggml_backend_t backend);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f1a3b11b1..f7fd771a4 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -473,6 +473,11 @@ extern "C" {
+         GGML_GLU_OP_GEGLU_ERF,
+         GGML_GLU_OP_GEGLU_QUICK,
+         GGML_GLU_OP_SWIGLU_CLAMP,
++        GGML_GLU_OP_SITU,         // flashnext: Inkling-2 SITU, beta*tanh(a/beta)*sigmoid(a) * lb*tanh(b/lb)
++        GGML_GLU_OP_LOOP_GATE,    // flashnext: Inkling-2 loop controller, cur - tanh(f)*cur + tanh(g)*msg
++        GGML_GLU_OP_LOOP_PREP,    // flashnext: Inkling-2 loop controller input, W*[rms_norm(cur); rms_norm(msg)]
++        GGML_GLU_OP_DEPTH_MIX,    // flashnext: Inkling-2 attention over the depth for one token: weighted sum
++        GGML_GLU_OP_DEPTH_SCORE,  // flashnext: ... and its scores
+ 
+         GGML_GLU_OP_COUNT,
+     };
+@@ -1215,6 +1220,83 @@ extern "C" {
+             struct ggml_tensor  * b,
+             float                 limit);
+ 
++    // flashnext: fused SITU gate (Inkling-2): beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
++    GGML_API struct ggml_tensor * ggml_situ(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * b,
++            float                 beta,
++            float                 lb);
++
++    // flashnext: Inkling-2 loop-controller mix, cur - tanh(f)*cur + tanh(g)*msg in one op
++    // f, g, cur, msg: f32 [ne0, ne1] with unit stride inside rows
++    GGML_API struct ggml_tensor * ggml_loop_gate(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * f,
++            struct ggml_tensor  * g,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * msg);
++
++    // flashnext: the two halves of an Inkling-2 loop controller for single tokens, 6 dispatches down to 2
++    // ggml_loop_ctrl_prep: w {2*n, d} times [rms_norm(cur); rms_norm(msg)] -> {d, n_tokens}
++    GGML_API struct ggml_tensor * ggml_loop_ctrl_prep(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * msg,
++            struct ggml_tensor  * w,
++            float                 eps);
++
++    // ggml_loop_gate_mv: ggml_loop_gate with f = wf*g and g = wg*g computed in the op, wf and wg {d, n}, g {d, n_tokens}
++    GGML_API struct ggml_tensor * ggml_loop_gate_mv(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * g,
++            struct ggml_tensor  * wf,
++            struct ggml_tensor  * wg,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * msg);
++
++    // flashnext: Inkling-2 attention over the depth (block outputs) for a single token, two ops in place of
++    // rms_norm + concat + mul_mat + soft_max + transpose copy + mul_mat:
++    //   states = [stack rows..., rms_norm(cur, eps)]   (stack: earlier normalized states {n, n_s, 1}, may be NULL)
++    //   dst[:, q] = sum_s softmax_s(scale * states[s].query[:, q]) * states[s]   -> {n, n_q, 1}
++    // ggml_depth_mix_scores: {n_s + 2, n_q}: the scaled scores of the states, then rsqrt(mean(cur^2) + eps)
++    // ggml_depth_mix_apply:  softmax of those scores and the weighted sum
++    GGML_API struct ggml_tensor * ggml_depth_mix_scores(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * query,
++            struct ggml_tensor  * stack,
++            float                 eps,
++            float                 scale);
++
++    GGML_API struct ggml_tensor * ggml_depth_mix_apply(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * scores,
++            struct ggml_tensor  * stack);
++
++    // flashnext: the same mix followed by rms_norm(row q, eps_norm) * w[q] for each query (n_w == n_q, f32 {n}):
++    // the scores op also takes the dot products between the states, so the norm of each mixed row is known
++    // before it is written, and the norm needs no op of its own
++    GGML_API struct ggml_tensor * ggml_depth_mix_norm(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * query,
++            struct ggml_tensor  * stack,
++            float                 eps,
++            float                 scale,
++            struct ggml_tensor ** w,
++            int                   n_w,
++            float                 eps_norm);
++
++    GGML_API struct ggml_tensor * ggml_depth_mix(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * query,
++            struct ggml_tensor  * stack,
++            float                 eps,
++            float                 scale);
++
+     // normalize along rows
+     GGML_API struct ggml_tensor * ggml_norm(
+             struct ggml_context * ctx,
+@@ -1262,6 +1344,15 @@ extern "C" {
+             struct ggml_tensor  * a,
+             float                 eps);
+ 
++    // flashnext: Inkling-2 clip in one op: t = a*w (w broadcast over the rows, may be NULL),
++    // result = thr*t/max(|t|, thr) per row, times post (one value per row, broadcast, may be NULL)
++    GGML_API struct ggml_tensor * ggml_l2_norm_clip(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * w,
++            float                 thr,
++            struct ggml_tensor  * post);
++
+     // a - x
+     // b - dy
+     GGML_API struct ggml_tensor * ggml_rms_norm_back(
+@@ -2353,6 +2444,31 @@ extern "C" {
+             struct ggml_tensor  * sx,
+             struct ggml_tensor  * c);
+ 
++    // flashnext: short convolution with a residual, optional per-token taps and a scale, in one op
++    // result = scale*(res + conv(sx, c)), and with dyn {d_conv, n_heads, n_t*n_s} the tap dyn[d_conv-1-k] of
++    // each head is added to the weight of input k: the same as adding the products of the lagged windows
++    // res: {d_inner, n_t, n_s}, dyn may be NULL
++    GGML_API struct ggml_tensor * ggml_ssm_conv_res(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * sx,
++            struct ggml_tensor  * c,
++            struct ggml_tensor  * res,
++            struct ggml_tensor  * dyn,
++            float                 scale);
++
++    // flashnext: ggml_ssm_conv_res for one token per sequence without the concat and the state store:
++    // the window is the past state {d_conv-1, d_inner, n_s} followed by x {d_inner, 1, n_s}, x is also the
++    // residual, and the shifted window (the new state) is written to state {(d_conv-1)*d_inner, n_s} as a side
++    // effect, one channel per invocation after its reads (so state may alias past)
++    GGML_API struct ggml_tensor * ggml_ssm_conv_res_split(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * past,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * c,
++            struct ggml_tensor  * dyn,
++            struct ggml_tensor  * state,
++            float                 scale);
++
+     GGML_API struct ggml_tensor * ggml_ssm_scan(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * s,
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 815e64574..037a35653 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2224,6 +2224,35 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+ }
+ 
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
++// flashnext: GGML_SCHED_TIMING=N logs, every N graphs, where compute_splits spends its time per graph
++struct ggml_sched_timing_acc {
++    int64_t n_graphs = 0;
++    int64_t n_splits[2] = {0, 0}; // [0] GPU/other backends, [1] CPU
++    int64_t total_us = 0;
++    int64_t inputs_us = 0; // copying the activations between backends
++    int64_t wait_us  = 0;  // waiting for the split backend before a host weight copy (the previous split's GPU work)
++    int64_t cb_us    = 0;  // the weight copy callback (MoE cache: ids, disk reads, uploads)
++    int64_t rec_us   = 0;  // ggml_backend_graph_compute_async on non-CPU backends (recording and submitting)
++    int64_t cpu_us   = 0;  // ggml_backend_graph_compute_async on the CPU backend (the CPU ops themselves)
++
++    void add(const ggml_sched_timing_acc & o) {
++        n_graphs += o.n_graphs; n_splits[0] += o.n_splits[0]; n_splits[1] += o.n_splits[1]; total_us += o.total_us;
++        inputs_us += o.inputs_us; wait_us += o.wait_us; cb_us += o.cb_us; rec_us += o.rec_us; cpu_us += o.cpu_us;
++    }
++};
++
++// flashnext: GGML_SCHED_TIMING=N logs, every N graphs, where compute_splits spends its time per graph; graphs that
++// take a second or more (prompt batches) are counted apart, so that the averages are those of the decode tokens
++struct ggml_sched_timing {
++    int     every    = -1; // -1: not read yet, 0: off
++    ggml_sched_timing_acc g;    // the graph being computed
++    ggml_sched_timing_acc fast; // graphs under a second
++    int64_t n_slow  = 0;
++    int64_t slow_us = 0;
++    int64_t cur_wait = 0;
++};
++static ggml_sched_timing g_sched_timing;
++
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -2262,11 +2291,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ 
+     // wait for the split backend to finish using the input before overwriting it
++    const int64_t t_w0 = g_sched_timing.every > 0 ? ggml_time_us() : 0;
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+     } else {
+         ggml_backend_synchronize(split_backend);
+     }
++    if (g_sched_timing.every > 0) {
++        g_sched_timing.cur_wait += ggml_time_us() - t_w0;
++    }
+ 
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+@@ -2352,6 +2385,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    ggml_sched_timing & tm = g_sched_timing;
++    if (tm.every < 0) {
++        const char * env = getenv("GGML_SCHED_TIMING");
++        tm.every = env ? std::max(0, atoi(env)) : 0;
++    }
++    const bool timing = tm.every > 0;
++    const int64_t t_graph0 = timing ? ggml_time_us() : 0;
++
+     int prev_backend_id = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+@@ -2371,6 +2412,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
++        int64_t t_ph = timing ? ggml_time_us() : 0;
+         bool host_read_pending = false;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+@@ -2385,12 +2427,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++        if (timing) {
++            const int64_t t = ggml_time_us();
++            tm.g.inputs_us += t - t_ph;
++            t_ph = t;
++            tm.cur_wait = 0;
++        }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, input_id);
+             }
+         }
++        const bool split_cpu = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
++        if (timing) {
++            const int64_t t = ggml_time_us();
++            tm.g.wait_us += tm.cur_wait;
++            tm.g.cb_us   += t - t_ph - tm.cur_wait;
++            t_ph = t;
++            tm.g.n_splits[split_cpu ? 1 : 0]++;
++        }
+ 
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+@@ -2431,6 +2487,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        if (timing) {
++            (split_cpu ? tm.g.cpu_us : tm.g.rec_us) += ggml_time_us() - t_ph;
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+@@ -2439,6 +2499,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (timing) {
++        tm.g.total_us = ggml_time_us() - t_graph0;
++        tm.g.n_graphs = 1;
++        if (tm.g.total_us >= 1000000) {
++            tm.n_slow++;
++            tm.slow_us += tm.g.total_us;
++        } else {
++            tm.fast.add(tm.g);
++        }
++        tm.g = ggml_sched_timing_acc();
++        const ggml_sched_timing_acc & f = tm.fast;
++        if (f.n_graphs > 0 && (f.n_graphs + tm.n_slow) % tm.every == 0) {
++            const double n = (double) f.n_graphs;
++            GGML_LOG_INFO("ggml_sched timing: %lld graphs under 1 s (decode), per graph %.1f ms in compute_splits: %.1f GPU + %.1f CPU splits; "
++                "activations copy %.2f ms, wait for the GPU before host weights %.2f ms, weight copy callback %.2f ms, "
++                "GPU record+submit %.2f ms, CPU ops %.2f ms; %lld longer graphs (prompt) %.1f s\n",
++                (long long) f.n_graphs, f.total_us/1000.0/n, f.n_splits[0]/n, f.n_splits[1]/n,
++                f.inputs_us/1000.0/n, f.wait_us/1000.0/n, f.cb_us/1000.0/n, f.rec_us/1000.0/n, f.cpu_us/1000.0/n,
++                (long long) tm.n_slow, tm.slow_us/1e6);
++        }
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 2dcb345ae..f17f74c30 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2500,6 +2500,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+                 case GGML_GLU_OP_GEGLU_ERF:
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
++                case GGML_GLU_OP_SITU:
++                case GGML_GLU_OP_LOOP_GATE:
++                case GGML_GLU_OP_LOOP_PREP:
++                case GGML_GLU_OP_DEPTH_MIX:
++                case GGML_GLU_OP_DEPTH_SCORE:
+                     {
+                         n_tasks = n_threads;
+                     } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 001c977cb..5e72332c0 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -3522,6 +3522,294 @@ static void ggml_compute_forward_swiglu(
+     }
+ }
+ 
++// ggml_compute_forward_loop_gate (flashnext)
++// the same steps as the unfused graph: tanh(f), tanh(g), mul, sub, mul, add
++
++// flashnext ggml_loop_gate_mv: f and g from the controller's up-projections, then the gate
++static void ggml_compute_forward_loop_gate_mv(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * g   = dst->src[0];
++    const ggml_tensor * wf  = dst->src[1];
++    const ggml_tensor * cur = dst->src[2];
++    const ggml_tensor * msg = dst->src[3];
++    const ggml_tensor * wg  = dst->src[4];
++
++    const int n  = dst->ne[0];
++    const int nt = dst->ne[1];
++    const int d  = g->ne[0];
++
++    const int dr  = (n + params->nth - 1)/params->nth;
++    const int ir0 = dr*params->ith;
++    const int ir1 = MIN(ir0 + dr, n);
++
++    for (int t = 0; t < nt; t++) {
++        const float * gv = (const float *) ((const char *) g->data   + t*g->nb[1]);
++        const float * cr = (const float *) ((const char *) cur->data + t*cur->nb[1]);
++        const float * mr = (const float *) ((const char *) msg->data + t*msg->nb[1]);
++        float       * o  = (float *) ((char *) dst->data + t*dst->nb[1]);
++        for (int i = ir0; i < ir1; i++) {
++            const float * fw = (const float *) ((const char *) wf->data + i*wf->nb[1]);
++            const float * gw = (const float *) ((const char *) wg->data + i*wg->nb[1]);
++            float fs = 0.0f, gs = 0.0f;
++            for (int k = 0; k < d; k++) {
++                fs += fw[k]*gv[k];
++                gs += gw[k]*gv[k];
++            }
++            const float forget = tanhf(fs);
++            const float gain   = tanhf(gs);
++            const float kept   = cr[i] - forget*cr[i];
++            o[i] = kept + gain*mr[i];
++        }
++    }
++}
++
++// flashnext ggml_depth_mix_scores: per query the scaled scores of [stack rows, rms_norm(cur)], then rsqrt(mean(cur^2) + eps)
++static void ggml_compute_forward_depth_score(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * cur   = dst->src[0];
++    const ggml_tensor * query = dst->src[1];
++    const ggml_tensor * stack = dst->src[2];
++    const float eps   = ggml_get_op_params_f32(dst, 2);
++    const float scale = ggml_get_op_params_f32(dst, 3);
++
++    const int n   = cur->ne[0];
++    const int n_q = query->ne[1];
++    const int n_b = stack ? stack->ne[1] : 0;
++    GGML_ASSERT(dst->ne[1] == n_q + (ggml_get_op_params_i32(dst, 1) ? n_b + 1 : 0));
++
++    // as ggml_compute_forward_rms_norm_f32
++    const float * c = (const float *) cur->data;
++    ggml_float sum = 0.0;
++    for (int i = 0; i < n; i++) {
++        sum += (ggml_float)(c[i]*c[i]);
++    }
++    const float r = 1.0f/sqrtf((float) (sum/n) + eps);
++
++    // with the Gram matrix (ggml_depth_mix_norm): column n_q + s, rows t <= s, raw dot products (cur unnormalized)
++    if (ggml_get_op_params_i32(dst, 1)) {
++        auto row = [&](int s) -> const float * {
++            return s < n_b ? (const float *) ((const char *) stack->data + s*stack->nb[1]) : c;
++        };
++        int k = 0;
++        for (int s = 0; s <= n_b; s++) {
++            for (int t = 0; t <= s; t++, k++) {
++                if (k % params->nth != params->ith) {
++                    continue;
++                }
++                float d = 0.0f;
++                ggml_vec_dot_f32(n, &d, 0, row(s), 0, row(t), 0, 1);
++                ((float *) ((char *) dst->data + (n_q + s)*dst->nb[1]))[t] = d;
++            }
++        }
++    }
++
++    for (int q = params->ith; q < n_q; q += params->nth) {
++        const float * qr = (const float *) ((const char *) query->data + q*query->nb[1]);
++        float * o = (float *) ((char *) dst->data + q*dst->nb[1]);
++        for (int s = 0; s < n_b; s++) {
++            float d = 0.0f;
++            ggml_vec_dot_f32(n, &d, 0, (const float *) ((const char *) stack->data + s*stack->nb[1]), 0, qr, 0, 1);
++            o[s] = d*scale;
++        }
++        float d = 0.0f;
++        ggml_vec_dot_f32(n, &d, 0, c, 0, qr, 0, 1);
++        o[n_b]     = d*r*scale;
++        o[n_b + 1] = r;
++    }
++}
++
++// flashnext ggml_depth_mix_apply: softmax of the scores and the weighted sum of [stack rows, rms_norm(cur)]
++static void ggml_compute_forward_depth_mix(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * cur    = dst->src[0];
++    const ggml_tensor * scores = dst->src[1];
++    const ggml_tensor * stack  = dst->src[2];
++
++    const int n   = cur->ne[0];
++    const int n_q = dst->ne[1];
++    const int n_b = stack ? stack->ne[1] : 0;
++    const float * c = (const float *) cur->data;
++    const bool  norm     = ggml_get_op_params_i32(dst, 1) != 0;
++    const float eps_norm = norm ? ggml_get_op_params_f32(dst, 2) : 0.0f;
++
++    std::vector<float> p(n_b + 1);
++    for (int q = params->ith; q < n_q; q += params->nth) {
++        const float * sc = (const float *) ((const char *) scores->data + q*scores->nb[1]);
++        float mx = -INFINITY;
++        for (int s = 0; s <= n_b; s++) {
++            mx = std::max(mx, sc[s]);
++        }
++        float tot = 0.0f;
++        for (int s = 0; s <= n_b; s++) {
++            p[s] = expf(sc[s] - mx);
++            tot += p[s];
++        }
++        float * o = (float *) ((char *) dst->data + q*dst->nb[1]);
++        for (int i = 0; i < n; i++) {
++            o[i] = 0.0f;
++        }
++        for (int s = 0; s < n_b; s++) {
++            ggml_vec_mad_f32(n, o, (const float *) ((const char *) stack->data + s*stack->nb[1]), p[s]/tot);
++        }
++        ggml_vec_mad_f32(n, o, c, p[n_b]/tot*sc[n_b + 1]);
++        if (norm) {
++            // mean of the squares of the mixed row from the Gram matrix of the states
++            const float r = sc[n_b + 1];
++            double ms = 0.0;
++            for (int a = 0; a <= n_b; a++) {
++                for (int b = 0; b <= n_b; b++) {
++                    const int hi = std::max(a, b), lo = std::min(a, b);
++                    double g = ((const float *) ((const char *) scores->data + (n_q + hi)*scores->nb[1]))[lo];
++                    g *= (a == n_b ? r : 1.0f)*(b == n_b ? r : 1.0f);
++                    ms += (double) (p[a]/tot)*(p[b]/tot)*g;
++                }
++            }
++            const float sc_n = 1.0f/sqrtf((float) (ms/n) + eps_norm);
++            const float * w = (const float *) dst->src[3 + q]->data;
++            for (int i = 0; i < n; i++) {
++                o[i] *= sc_n*w[i];
++            }
++        }
++    }
++}
++
++// flashnext ggml_loop_ctrl_prep: w*[rms_norm(cur); rms_norm(msg)]
++static void ggml_compute_forward_loop_ctrl_prep(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * cur = dst->src[0];
++    const ggml_tensor * msg = dst->src[1];
++    const ggml_tensor * w   = dst->src[2];
++    const float eps = ggml_get_op_params_f32(dst, 2);
++
++    const int n  = cur->ne[0];
++    const int d  = dst->ne[0];
++    const int nt = dst->ne[1];
++
++    const int dr  = (d + params->nth - 1)/params->nth;
++    const int ir0 = dr*params->ith;
++    const int ir1 = MIN(ir0 + dr, d);
++
++    std::vector<float> z(2*n);
++    for (int t = 0; t < nt; t++) {
++        const float * rows[2] = {
++            (const float *) ((const char *) cur->data + t*cur->nb[1]),
++            (const float *) ((const char *) msg->data + t*msg->nb[1]),
++        };
++        // as ggml_compute_forward_rms_norm_f32
++        for (int h = 0; h < 2; h++) {
++            ggml_float sum = 0.0;
++            for (int i = 0; i < n; i++) {
++                sum += (ggml_float)(rows[h][i]*rows[h][i]);
++            }
++            const float mean  = sum/n;
++            const float scale = 1.0f/sqrtf(mean + eps);
++            for (int i = 0; i < n; i++) {
++                z[h*n + i] = rows[h][i]*scale;
++            }
++        }
++        float * o = (float *) ((char *) dst->data + t*dst->nb[1]);
++        for (int j = ir0; j < ir1; j++) {
++            float s = 0.0f;
++            ggml_vec_dot_f32(2*n, &s, 0, (const float *) ((const char *) w->data + j*w->nb[1]), 0, z.data(), 0, 1);
++            o[j] = s;
++        }
++    }
++}
++
++static void ggml_compute_forward_loop_gate(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 1) == 1) {
++        ggml_compute_forward_loop_gate_mv(params, dst);
++        return;
++    }
++    const ggml_tensor * f   = dst->src[0];
++    const ggml_tensor * g   = dst->src[1];
++    const ggml_tensor * cur = dst->src[2];
++    const ggml_tensor * msg = dst->src[3];
++
++    const int nc = dst->ne[0];
++    const int nr = dst->ne[1];
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++    const int dr  = (nr + nth - 1)/nth;
++    const int ir0 = dr*ith;
++    const int ir1 = MIN(ir0 + dr, nr);
++
++    for (int i1 = ir0; i1 < ir1; i1++) {
++        const float * fr = (const float *) ((const char *) f->data   + i1*f->nb[1]);
++        const float * gr = (const float *) ((const char *) g->data   + i1*g->nb[1]);
++        const float * cr = (const float *) ((const char *) cur->data + i1*cur->nb[1]);
++        const float * mr = (const float *) ((const char *) msg->data + i1*msg->nb[1]);
++        float       * d  = (float *) ((char *) dst->data + i1*dst->nb[1]);
++        for (int k = 0; k < nc; k++) {
++            const float forget = tanhf(fr[k]);
++            const float gain   = tanhf(gr[k]);
++            const float kept   = cr[k] - forget*cr[k];
++            d[k] = kept + gain*mr[k];
++        }
++    }
++}
++
++// ggml_compute_forward_situ (flashnext)
++// the same steps as the unfused graph: scale, tanh, scale, sigmoid, mul, scale, tanh, scale, mul
++
++static void ggml_compute_forward_situ(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++
++    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous_1(src0));
++    GGML_ASSERT(ggml_is_contiguous_1(dst));
++    if (src1) {
++        GGML_ASSERT(ggml_is_contiguous_1(src1));
++        GGML_ASSERT(src0->type == src1->type);
++    }
++
++    char * src0_d = (char *) src0->data;
++    char * src1_d = (char *) (src1 ? src1->data : src0->data);
++    const size_t src0_o = src0->nb[1];
++    const size_t src1_o = src1 ? src1->nb[1] : src0->nb[1];
++
++    const int nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
++    const int nr = ggml_nrows(src0);
++    GGML_ASSERT(dst->ne[0] == nc);
++
++    const int32_t swapped = ggml_get_op_params_i32(dst, 1);
++    const float beta = ggml_get_op_params_f32(dst, 2);
++    const float lb   = ggml_get_op_params_f32(dst, 3);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++    const int dr  = (nr + nth - 1)/nth;
++    const int ir0 = dr*ith;
++    const int ir1 = MIN(ir0 + dr, nr);
++
++    for (int i1 = ir0; i1 < ir1; i1++) {
++        float * a = (float *) (src0_d + i1*src0_o);
++        float * b = (float *) (src1_d + i1*src1_o);
++        float * d = (float *) ((char *) dst->data + i1*(dst->nb[1]));
++        if (!src1) {
++            a += swapped ? nc : 0;
++            b += swapped ? 0 : nc;
++        }
++        for (int k = 0; k < nc; k++) {
++            const float g   = a[k];
++            const float act = tanhf(g*(1.0f/beta))*beta * (1.0f/(1.0f + expf(-g)));
++            const float u   = lb > 0.0f ? tanhf(b[k]*(1.0f/lb))*lb : b[k];
++            d[k] = act*u;
++        }
++    }
++}
++
+ // ggml_compute_forward_swiglu_oai
+ 
+ static void ggml_compute_forward_swiglu_oai_f32(
+@@ -4654,12 +4942,48 @@ void ggml_compute_forward_group_norm(
+ 
+ // ggml_compute_forward_l2_norm
+ 
++// flashnext ggml_l2_norm_clip: the same steps as mul, l2_norm, scale, mul
++static void ggml_compute_forward_l2_norm_clip_f32(
++    const ggml_compute_params * params,
++    ggml_tensor * dst) {
++    const ggml_tensor * a    = dst->src[0];
++    const ggml_tensor * w    = dst->src[1];
++    const ggml_tensor * post = dst->src[2];
++    const float thr = ggml_get_op_params_f32(dst, 0);
++
++    const int64_t ne0 = a->ne[0], ne1 = a->ne[1], ne2 = a->ne[2];
++    const int64_t nr  = ne1*ne2;
++    std::vector<float> t(ne0);
++    for (int64_t r = params->ith; r < nr; r += params->nth) {
++        const int64_t i1 = r % ne1, i2 = r / ne1;
++        const float * x = (const float *) ((const char *) a->data + i1*a->nb[1] + i2*a->nb[2]);
++        const float * wr = w ? (const float *) ((const char *) w->data + (i1 % w->ne[1])*w->nb[1] + (i2 % w->ne[2])*w->nb[2]) : nullptr;
++        ggml_float sum = 0.0;
++        for (int64_t i0 = 0; i0 < ne0; i0++) {
++            t[i0] = wr ? x[i0]*wr[i0] : x[i0];
++            sum += (ggml_float)(t[i0]*t[i0]);
++        }
++        const float scale = 1.0f/fmaxf(sqrtf(sum), thr);
++        const float pv = post ? *(const float *) ((const char *) post->data + (i1 % post->ne[1])*post->nb[1] + (i2 % post->ne[2])*post->nb[2]) : 1.0f;
++        float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2]);
++        for (int64_t i0 = 0; i0 < ne0; i0++) {
++            const float v = (t[i0]*scale)*thr;
++            y[i0] = post ? v*pv : v;
++        }
++    }
++}
++
+ static void ggml_compute_forward_l2_norm_f32(
+     const ggml_compute_params * params,
+     ggml_tensor * dst) {
+ 
+     const ggml_tensor * src0 = dst->src[0];
+ 
++    if (ggml_get_op_params_i32(dst, 1) == 1) {
++        ggml_compute_forward_l2_norm_clip_f32(params, dst);
++        return;
++    }
++
+     GGML_ASSERT(ggml_are_same_shape(src0, dst));
+ 
+     const int ith = params->ith;
+@@ -10081,12 +10405,72 @@ void ggml_compute_forward_flash_attn_back(
+ 
+ // ggml_compute_forward_ssm_conv
+ 
++// flashnext ggml_ssm_conv_res_split: one token, window = past state + x, new state written in place
++static void ggml_compute_forward_ssm_conv_split_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * past  = dst->src[0];
++    const ggml_tensor * w     = dst->src[1];
++    const ggml_tensor * xin   = dst->src[2];
++    const ggml_tensor * dyn   = dst->src[3];
++    const ggml_tensor * state = dst->src[4];
++    const float scale = ggml_get_op_params_f32(dst, 0);
++
++    const int nc  = w->ne[0];
++    const int nr  = w->ne[1];
++    const int n_s = dst->ne[2];
++    const int n_per_head = dyn ? nr/dyn->ne[1] : 1;
++
++    const int dr  = (nr + params->nth - 1)/params->nth;
++    const int ir0 = dr*params->ith;
++    const int ir1 = MIN(ir0 + dr, nr);
++
++    float win[8];
++    GGML_ASSERT(nc <= 8);
++    for (int i3 = 0; i3 < n_s; ++i3) {
++        const float * x = (const float *) ((const char *) xin->data + i3*xin->nb[2]);
++        float       * y = (float *) ((char *) dst->data + i3*dst->nb[2]);
++        for (int i1 = ir0; i1 < ir1; ++i1) {
++            const float * p = (const float *) ((const char *) past->data + i1*past->nb[1] + i3*past->nb[2]);
++            for (int k = 0; k < nc - 1; ++k) {
++                win[k] = p[k];
++            }
++            win[nc - 1] = x[i1];
++
++            const float * c = (const float *) ((const char *) w->data + i1*w->nb[1]);
++            float sumf = 0.0f;
++            for (int k = 0; k < nc; ++k) {
++                sumf += win[k]*c[k];
++            }
++            if (dyn) {
++                const float * d = (const float *) ((const char *) dyn->data + (i1/n_per_head)*dyn->nb[1] + i3*dyn->nb[2]);
++                for (int l = 0; l < nc; ++l) {
++                    sumf += win[nc - 1 - l]*d[l];
++                }
++            }
++            y[i1] = (x[i1] + sumf)*scale;
++
++            if (state) {
++                float * st = (float *) ((char *) state->data + i3*state->nb[1]) + i1*(nc - 1);
++                for (int k = 0; k < nc - 1; ++k) {
++                    st[k] = win[k + 1];
++                }
++            }
++        }
++    }
++}
++
+ static void ggml_compute_forward_ssm_conv_f32(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0]; // conv_x
+     const ggml_tensor * src1 = dst->src[1]; // conv1d.weight
+ 
++    if (ggml_get_op_params_i32(dst, 1) == 2) {
++        ggml_compute_forward_ssm_conv_split_f32(params, dst);
++        return;
++    }
++
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 
+@@ -10132,6 +10516,34 @@ static void ggml_compute_forward_ssm_conv_f32(
+             }
+         }
+     }
++
++    // flashnext ggml_ssm_conv_res: taps, residual and scale; same order of operations as the unfused graph
++    const ggml_tensor * res = dst->src[2];
++    if (!res) {
++        return;
++    }
++    const ggml_tensor * dyn   = dst->src[3];
++    const float         scale = ggml_get_op_params_f32(dst, 0);
++    const int           n_per_head = dyn ? nr/dyn->ne[1] : 1;
++
++    for (int i3 = 0; i3 < n_s; ++i3) {
++        for (int i2 = 0; i2 < n_t; ++i2) {
++            const float * s = (const float *) ((const char *) src0->data + i2*(src0->nb[0]) + i3*(src0->nb[2]));
++            const float * r = (const float *) ((const char *) res->data  + i2*res->nb[1] + i3*res->nb[2]);
++            float       * x = (float *) ((char *) dst->data + i2*(dst->nb[1]) + i3*(dst->nb[2]));
++            for (int i1 = ir0; i1 < ir1; ++i1) {
++                float sumf = x[i1];
++                if (dyn) {
++                    const float * d = (const float *) ((const char *) dyn->data + (i1/n_per_head)*dyn->nb[1] + (i2 + i3*n_t)*dyn->nb[2]);
++                    // lag l reads the input nc - 1 - l steps into the window
++                    for (int l = 0; l < nc; ++l) {
++                        sumf += s[(nc - 1 - l) + i1*ncs] * d[l];
++                    }
++                }
++                x[i1] = (r[i1] + sumf)*scale;
++            }
++        }
++    }
+ }
+ 
+ void ggml_compute_forward_ssm_conv(
+@@ -10676,6 +11088,26 @@ void ggml_compute_forward_glu(
+             {
+                 ggml_compute_forward_swiglu_clamp(params, dst);
+             } break;
++        case GGML_GLU_OP_SITU:
++            {
++                ggml_compute_forward_situ(params, dst);
++            } break;
++        case GGML_GLU_OP_LOOP_GATE:
++            {
++                ggml_compute_forward_loop_gate(params, dst);
++            } break;
++        case GGML_GLU_OP_LOOP_PREP:
++            {
++                ggml_compute_forward_loop_ctrl_prep(params, dst);
++            } break;
++        case GGML_GLU_OP_DEPTH_MIX:
++            {
++                ggml_compute_forward_depth_mix(params, dst);
++            } break;
++        case GGML_GLU_OP_DEPTH_SCORE:
++            {
++                ggml_compute_forward_depth_score(params, dst);
++            } break;
+         default:
+             {
+                 GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 322b9e743..4efda4248 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -488,7 +488,7 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
+         }
+ 
+         ggml_vk_sync_buffers(ctx, subctx);
+-        subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
++        ggml_vk_xfer(subctx).copyBuffer(buf->buffer, dst->buffer, slices);
+         return;
+     }
+ 
+@@ -552,7 +552,7 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
+         }
+ 
+         ggml_vk_sync_buffers(nullptr, subctx);
+-        subctx->s->buffer->buf.copyBuffer(buf->buffer, dst->buffer, slices);
++        ggml_vk_xfer(subctx).copyBuffer(buf->buffer, dst->buffer, slices);
+         return true;
+     }
+     VK_LOG_DEBUG("STAGING");
+@@ -583,7 +583,7 @@ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t off
+     }
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+-    subctx->s->buffer->buf.copyBuffer(staging_buffer->buffer, dst->buffer, slices);
++    ggml_vk_xfer(subctx).copyBuffer(staging_buffer->buffer, dst->buffer, slices);
+ 
+     if (width == spitch) {
+         deferred_memcpy((uint8_t *)staging_buffer->ptr, src, staging_size, &subctx->in_memcpys);
+@@ -659,7 +659,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
+     if (buf != nullptr) {
+         // Memory is pinned, use as staging buffer
+         ggml_vk_sync_buffers(nullptr, subctx);
+-        subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
++        ggml_vk_xfer(subctx).copyBuffer(src->buffer, buf->buffer, slices);
+ 
+         return true;
+     }
+@@ -691,7 +691,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
+     }
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+-    subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
++    ggml_vk_xfer(subctx).copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
+ 
+     if (width == dpitch) {
+         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
+@@ -796,7 +796,7 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
+     }
+ 
+     // Fall back to GPU fillBuffer for non-UMA or non-host-visible buffers
+-    ctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
++    ggml_vk_xfer(ctx).fillBuffer(dst->buffer, offset, size, c);
+ }
+ 
+ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
+@@ -826,7 +826,7 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
+ 
+     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+     vk_context subctx = ggml_vk_begin_sync_ctx(dst->device, dst->device->transfer_queue->cmd_pool);
+-    subctx->s->buffer->buf.fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
++    ggml_vk_xfer(subctx).fillBuffer(dst->buffer, begin_aligned, end_aligned - begin_aligned, c);
+     ggml_vk_submit_sync(dst->device, subctx);
+ }
+ 
+@@ -860,7 +860,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
+         ggml_vk_host_get(r.buf->device, r.host, pinned, pinned_offset);
+ 
+         if (pinned != nullptr) {
+-            subctx->s->buffer->buf.copyBuffer(pinned->buffer, r.buf->buffer, { vk::BufferCopy{ pinned_offset, r.offset, r.size } });
++            ggml_vk_xfer(subctx).copyBuffer(pinned->buffer, r.buf->buffer, { vk::BufferCopy{ pinned_offset, r.offset, r.size } });
+             continue;
+         }
+ 
+@@ -868,7 +868,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
+             break;
+         }
+ 
+-        subctx->s->buffer->buf.copyBuffer((*staging)->buffer, r.buf->buffer, { vk::BufferCopy{ *staging_offset, r.offset, r.size } });
++        ggml_vk_xfer(subctx).copyBuffer((*staging)->buffer, r.buf->buffer, { vk::BufferCopy{ *staging_offset, r.offset, r.size } });
+         deferred_memcpy((uint8_t *) (*staging)->ptr + *staging_offset, r.host, r.size, &subctx->in_memcpys);
+         *staging_offset += r.size;
+     }
+@@ -889,7 +889,7 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region *
+         ggml_vk_host_get(r.buf->device, r.host, pinned, pinned_offset);
+ 
+         if (pinned != nullptr) {
+-            subctx->s->buffer->buf.copyBuffer(r.buf->buffer, pinned->buffer, { vk::BufferCopy{ r.offset, pinned_offset, r.size } });
++            ggml_vk_xfer(subctx).copyBuffer(r.buf->buffer, pinned->buffer, { vk::BufferCopy{ r.offset, pinned_offset, r.size } });
+             continue;
+         }
+ 
+@@ -897,7 +897,7 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region *
+             break;
+         }
+ 
+-        subctx->s->buffer->buf.copyBuffer(r.buf->buffer, (*staging)->buffer, { vk::BufferCopy{ r.offset, *staging_offset, r.size } });
++        ggml_vk_xfer(subctx).copyBuffer(r.buf->buffer, (*staging)->buffer, { vk::BufferCopy{ r.offset, *staging_offset, r.size } });
+         deferred_memcpy(r.host, (const uint8_t *) (*staging)->ptr + *staging_offset, r.size, &subctx->out_memcpys);
+         *staging_offset += r.size;
+     }
+@@ -911,7 +911,7 @@ void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region
+     for (size_t i = 0; i < n; i++) {
+         const vk_buffer_copy_region & r = regions[i];
+         GGML_ASSERT(r.src->device == r.dst->device);
+-        subctx->s->buffer->buf.copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
++        ggml_vk_xfer(subctx).copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
+     }
+ }
+ 
+@@ -1085,3 +1085,179 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
+     return buf;
+ }
+ 
++
++// flashnext: sparse-residency buffers, the flashnext expert cache grows and shrinks its banks with them
++static size_t ggml_vk_sparse_block_size() {
++    const char * env = getenv("GGML_VK_SPARSE_BLOCK_MIB");
++    const size_t mib = env ? std::max(1, atoi(env)) : 8;
++    return mib << 20;
++}
++
++ggml_backend_buffer_t ggml_backend_vk_sparse_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size, size_t * block_size) {
++    if (buft == nullptr || buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer || size == 0) {
++        return nullptr;
++    }
++    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
++    vk_device device = ctx->device;
++    const vk::PhysicalDeviceFeatures features = device->physical_device.getFeatures();
++    if (!features.sparseBinding || !features.sparseResidencyBuffer) {
++        return nullptr;
++    }
++    const std::vector<vk::QueueFamilyProperties> qf = device->physical_device.getQueueFamilyProperties();
++    if (!(qf[device->compute_queue->queue_family_index].queueFlags & vk::QueueFlagBits::eSparseBinding)) {
++        return nullptr;
++    }
++
++    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
++    if (device->buffer_device_address) {
++        usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
++    }
++    vk::BufferCreateInfo bci{
++        vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
++        size, usage_flags, vk::SharingMode::eExclusive, 0, nullptr,
++    };
++
++    vk_buffer buf = std::make_shared<vk_buffer_struct>();
++    try {
++        buf->buffer = device->device.createBuffer(bci);
++    } catch (const vk::SystemError & e) {
++        GGML_LOG_WARN("ggml_vulkan: sparse buffer of %zu bytes: %s\n", size, e.what());
++        return nullptr;
++    }
++    const vk::MemoryRequirements req = device->device.getBufferMemoryRequirements(buf->buffer);
++    const vk::PhysicalDeviceMemoryProperties props = device->physical_device.getMemoryProperties();
++    // device-local memory that is not host-visible first (like the device buffers without UMA borrowing), then any
++    int32_t type = -1;
++    for (int pass = 0; pass < 3 && type < 0; ++pass) {
++        for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
++            const vk::MemoryPropertyFlags f = props.memoryTypes[i].propertyFlags;
++            if (!(req.memoryTypeBits & (1u << i))) {
++                continue;
++            }
++            const bool local = (bool) (f & vk::MemoryPropertyFlagBits::eDeviceLocal);
++            const bool visible = (bool) (f & vk::MemoryPropertyFlagBits::eHostVisible);
++            if ((pass == 0 && local && !visible) || (pass == 1 && local) || pass == 2) {
++                type = (int32_t) i;
++                break;
++            }
++        }
++    }
++    if (type < 0) {
++        device->device.destroyBuffer(buf->buffer);
++        return nullptr;
++    }
++    const size_t align = std::max<size_t>(req.alignment, 4096);
++    buf->sparse_block = GGML_PAD(ggml_vk_sparse_block_size(), align);
++    buf->sparse_mem_type = (uint32_t) type;
++    buf->sparse_blocks.assign((size + buf->sparse_block - 1)/buf->sparse_block, VK_NULL_HANDLE);
++    buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal; // never mapped: writes go through staging
++    buf->ptr = nullptr;
++    buf->device = device;
++    buf->size = size;
++    if (device->buffer_device_address) {
++        buf->bda_addr = device->device.getBufferAddress(vk::BufferDeviceAddressInfo(buf->buffer));
++    }
++    if (block_size) {
++        *block_size = buf->sparse_block;
++    }
++    std::string name = ctx->name + "_sparse";
++    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(buf), name);
++    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
++}
++
++static vk_buffer ggml_vk_sparse_of(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_vk_buffer_interface.free_buffer) {
++        return {};
++    }
++    vk_buffer buf = ((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer;
++    return buf && buf->sparse_block > 0 ? buf : vk_buffer{};
++}
++
++bool ggml_backend_vk_sparse_buffer_commit(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool commit) {
++    vk_buffer buf = ggml_vk_sparse_of(buffer);
++    if (!buf || size == 0) {
++        return buf != nullptr;
++    }
++    vk_device device = buf->device;
++    const size_t bs = buf->sparse_block;
++    const size_t end = std::min(buf->size, offset + size);
++    size_t b0, b1; // blocks [b0, b1)
++    if (commit) {
++        b0 = offset/bs;
++        b1 = (end + bs - 1)/bs;
++    } else {
++        b0 = (offset + bs - 1)/bs;
++        b1 = end == buf->size ? buf->sparse_blocks.size() : end/bs;
++    }
++    std::vector<vk::SparseMemoryBind> binds;
++    std::vector<vk::DeviceMemory> to_free;
++    bool ok = true;
++    vk::MemoryAllocateFlagsInfo flags_info{};
++    if (device->buffer_device_address) {
++        flags_info.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
++    }
++    for (size_t b = b0; b < b1 && b < buf->sparse_blocks.size(); ++b) {
++        const size_t boff = b*bs;
++        const size_t bsize = std::min(bs, buf->size - boff);
++        if (commit && !buf->sparse_blocks[b]) {
++            // the last block can be shorter; the memory size must still be a multiple of the alignment
++            const size_t msize = GGML_PAD(bsize, device->device.getBufferMemoryRequirements(buf->buffer).alignment);
++            try {
++                buf->sparse_blocks[b] = device->device.allocateMemory({ msize, buf->sparse_mem_type, &flags_info });
++            } catch (const vk::SystemError & e) {
++                GGML_LOG_WARN("ggml_vulkan: sparse commit of %zu bytes failed: %s\n", msize, e.what());
++                ok = false;
++                break;
++            }
++            binds.push_back({ boff, msize, buf->sparse_blocks[b], 0, {} });
++        } else if (!commit && buf->sparse_blocks[b]) {
++            const size_t msize = GGML_PAD(bsize, device->device.getBufferMemoryRequirements(buf->buffer).alignment);
++            binds.push_back({ boff, msize, VK_NULL_HANDLE, 0, {} });
++            to_free.push_back(buf->sparse_blocks[b]);
++            buf->sparse_blocks[b] = VK_NULL_HANDLE;
++        }
++    }
++    if (!binds.empty()) {
++        const vk::SparseBufferMemoryBindInfo bbi(buf->buffer, binds);
++        vk::BindSparseInfo info{};
++        info.setBufferBinds(bbi);
++        vk::Fence fence = device->device.createFence({});
++        vk_queue_handle & q = *device->compute_queue->handle;
++        {
++            std::unique_lock<std::mutex> device_guard;
++            if (q.device_submit_mutex) {
++                device_guard = std::unique_lock<std::mutex>(*q.device_submit_mutex);
++            }
++            q.lock();
++            try {
++                q.queue.bindSparse(info, fence);
++            } catch (const vk::SystemError & e) {
++                GGML_LOG_ERROR("ggml_vulkan: vkQueueBindSparse failed: %s\n", e.what());
++                ok = false;
++            }
++            q.unlock();
++        }
++        if (ok) {
++            VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "sparse bind", device);
++        }
++        device->device.destroyFence(fence);
++    }
++    for (vk::DeviceMemory m : to_free) {
++        device->device.freeMemory(m);
++    }
++    return ok;
++}
++
++size_t ggml_backend_vk_sparse_buffer_committed(ggml_backend_buffer_t buffer) {
++    vk_buffer buf = ggml_vk_sparse_of(buffer);
++    if (!buf) {
++        return 0;
++    }
++    size_t n = 0;
++    for (size_t b = 0; b < buf->sparse_blocks.size(); ++b) {
++        if (buf->sparse_blocks[b]) {
++            n += std::min(buf->sparse_block, buf->size - b*buf->sparse_block);
++        }
++    }
++    return n;
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index ef44102cf..9b239a796 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -488,8 +488,8 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+         vk_context c = ggml_vk_get_compute_ctx(ctx);
+         ggml_vk_sync_buffers(ctx, c);
+         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+-            c->s->buffer->buf.fillBuffer(hbuf->buffer, slot_offs, GGML_PAD(slot_size, 4), 0);
+-            c->s->buffer->buf.fillBuffer(tbuf->buffer, toffs, nbytes, 0);
++            ggml_vk_xfer(c).fillBuffer(hbuf->buffer, slot_offs, GGML_PAD(slot_size, 4), 0);
++            ggml_vk_xfer(c).fillBuffer(tbuf->buffer, toffs, nbytes, 0);
+         } else if (wire == GGML_TYPE_F32) {
+             ggml_vk_buffer_copy_async(c, hbuf, slot_offs, tbuf, toffs, nbytes);
+         } else {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 7c61cdf04..55115d1c9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -840,6 +840,69 @@ struct vk_op_ssm_conv_push_constants {
+     uint32_t nc, ncs, nr, n_t, n_s;
+ };
+ 
++// flashnext ggml_loop_gate; strides in floats
++struct vk_op_loop_gate_push_constants {
++    uint32_t ne0, n;
++    uint32_t f_nb1, g_nb1, c_nb1, m_nb1, d_nb1;
++    uint32_t f_off, g_off, c_off, m_off, d_off;
++};
++
++// flashnext ggml_ssm_conv_res; strides in floats
++struct vk_op_ssm_conv_res_push_constants {
++    uint32_t nb01, nb02;
++    uint32_t nb11;
++    uint32_t r_nb1, r_nb2;
++    uint32_t d_nb1, d_nb2;
++    uint32_t dst_nb1, dst_nb2;
++    uint32_t nc, nr, n_t, n_s, n_per_head;
++    float    scale;
++    uint32_t x_off, w_off, r_off, d_off, dst_off;
++};
++
++struct vk_op_l2_norm_clip_push_constants {
++    uint32_t ne0, ne1, nrows;
++    uint32_t x_nb1, x_nb2;
++    uint32_t w_ne1, w_ne2, w_nb1, w_nb2;
++    uint32_t p_ne1, p_ne2, p_nb1, p_nb2;
++    uint32_t d_nb1, d_nb2;
++    uint32_t has_w, has_post;
++    float    thr;
++    uint32_t x_off, w_off, p_off, d_off;
++};
++
++struct vk_op_depth_mix_push_constants {
++    uint32_t n, n_b, q_nb1, s_nb1, d_nb1;
++    float    eps, scale;
++    uint32_t c_off, q_off, s_off, d_off;
++    uint32_t n_q;
++    float    eps2;
++    uint32_t w_off0, w_off1, w_off2;
++};
++
++struct vk_op_loop_prep_push_constants {
++    uint32_t n, c_nb1, m_nb1, w_nb1, d_nb1;
++    float    eps;
++    uint32_t c_off, m_off, w_off, d_off;
++};
++
++struct vk_op_loop_gate_mv_push_constants {
++    uint32_t n, d;
++    uint32_t g_nb1, wf_nb1, wg_nb1, c_nb1, m_nb1, d_nb1;
++    uint32_t g_off, wf_off, wg_off, c_off, m_off, d_off;
++};
++
++struct vk_op_ssm_conv_split_push_constants {
++    uint32_t p_nb1, p_nb2;
++    uint32_t w_nb1;
++    uint32_t x_nb2;
++    uint32_t d_nb1, d_nb2;
++    uint32_t s_nb1;
++    uint32_t dst_nb2;
++    uint32_t nc, nr, n_s, n_per_head, has_state;
++    float    scale;
++    uint32_t p_off, w_off, x_off, d_off, s_off, dst_off;
++};
++
+ struct vk_op_conv2d_push_constants {
+     uint32_t Cout;
+     uint32_t Cin;
+@@ -1096,6 +1159,22 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context *
+     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+ }
+ 
++template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_loop_gate_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
++    p.f_off = get_misalign_bytes(ctx, src0) / sizeof(float);
++    p.g_off = get_misalign_bytes(ctx, src1) / sizeof(float);
++    p.c_off = get_misalign_bytes(ctx, src2) / sizeof(float);
++    p.m_off = get_misalign_bytes(ctx, src3) / sizeof(float);
++    p.d_off = get_misalign_bytes(ctx, dst)  / sizeof(float);
++}
++
++template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_ssm_conv_res_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
++    p.x_off   = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
++    p.w_off   = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
++    p.r_off   = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
++    p.d_off   = get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type);
++    p.dst_off = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
++}
++
+ // the fifth source, extra, comes from dst
+ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_top_k_mask_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+     const ggml_tensor * extra = dst->src[4];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 14e8139ba..9033abdf2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -393,6 +393,10 @@ struct vk_queue {
+     vk::PipelineStageFlags stage_flags;
+ 
+     bool transfer_only;
++
++    // flashnext: a transfer command (copy, fill) was recorded on this queue since the last barrier,
++    // so the next barrier must include the transfer stage and access (on RADV that flushes CB/DB)
++    bool transfer_dirty = true;
+ };
+ 
+ static constexpr uint32_t mul_mat_vec_max_cols = 8;
+@@ -1078,6 +1082,17 @@ struct vk_device_struct {
+     vk_pipeline pipeline_ssm_conv_f32;
+     vk_pipeline pipeline_ssm_conv_silu_f32;
+     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
++    vk_pipeline pipeline_ssm_conv_res_f32;
++    vk_pipeline pipeline_ssm_conv_res_dyn_f32;
++    vk_pipeline pipeline_ssm_conv_split_f32;
++    vk_pipeline pipeline_ssm_conv_split_dyn_f32;
++    vk_pipeline pipeline_loop_gate_f32;
++    vk_pipeline pipeline_loop_gate_mv_f32;
++    vk_pipeline pipeline_loop_prep_f32;
++    vk_pipeline pipeline_depth_mix_f32;
++    vk_pipeline pipeline_depth_score_f32;
++    vk_pipeline pipeline_depth_mix_norm_f32;
++    vk_pipeline pipeline_l2_norm_clip_f32;
+     vk_pipeline pipeline_opt_step_adamw_f32;
+     vk_pipeline pipeline_opt_step_sgd_f32;
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
+@@ -1162,6 +1177,12 @@ struct vk_buffer_struct {
+ 
+     vk_device device;
+ 
++    // flashnext: a sparse-residency buffer has no device_memory; its memory is bound in blocks of sparse_block bytes
++    // (null = not resident), see ggml_backend_vk_sparse_buffer_commit
++    size_t sparse_block = 0;
++    uint32_t sparse_mem_type = 0;
++    std::vector<vk::DeviceMemory> sparse_blocks;
++
+     ~vk_buffer_struct() {
+         if (size == 0) {
+             return;
+@@ -1170,8 +1191,15 @@ struct vk_buffer_struct {
+ 
+         // bump before destroying, so a thread that sees the buffer gone also sees the new count
+         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
+-        device->device.freeMemory(device_memory);
+         device->device.destroyBuffer(buffer);
++        if (device_memory) {
++            device->device.freeMemory(device_memory);
++        }
++        for (vk::DeviceMemory m : sparse_blocks) {
++            if (m) {
++                device->device.freeMemory(m);
++            }
++        }
+     }
+ };
+ 
+@@ -1269,6 +1297,13 @@ struct vk_context_struct {
+ 
+ typedef std::shared_ptr<vk_context_struct> vk_context;
+ 
++// record a transfer command: marks the queue so the next barrier covers it
++template <typename C>
++static inline vk::CommandBuffer & ggml_vk_xfer(C & c) {
++    c->p->q->transfer_dirty = true;
++    return c->s->buffer->buf;
++}
++
+ typedef std::weak_ptr<vk_context_struct> vk_context_ref;
+ 
+ struct ggml_vk_garbage_collector {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 17d3bd544..a888f396e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -981,6 +981,23 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
+     return &p.cmd_buffers[p.cmd_buffers.size()-1];
+ }
+ 
++// flashnext rev 25 (--moe-overlap): a one-shot callback run before the next submit of work. The MoE cache records
++// expert uploads from pinned staging memory while their disk reads are still running; the callback waits for the reads
++static std::atomic<void (*)(void *)> vk_pre_submit_fn{nullptr};
++static std::atomic<void *>           vk_pre_submit_ud{nullptr};
++
++void ggml_backend_vk_set_pre_submit(void (*fn)(void *), void * ud) {
++    vk_pre_submit_ud.store(ud, std::memory_order_relaxed);
++    vk_pre_submit_fn.store(fn, std::memory_order_release);
++}
++
++static void ggml_vk_run_pre_submit() {
++    void (*fn)(void *) = vk_pre_submit_fn.exchange(nullptr, std::memory_order_acq_rel);
++    if (fn != nullptr) {
++        fn(vk_pre_submit_ud.load(std::memory_order_relaxed));
++    }
++}
++
+ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+     if (ctx->seqs.empty()) {
+         if (fence) {
+@@ -988,6 +1005,7 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+         }
+         return;
+     }
++    ggml_vk_run_pre_submit();
+     VK_LOG_DEBUG("ggml_vk_submit(" << ctx << ", " << fence << ")");
+ 
+     std::vector<std::vector<uint64_t>> tl_wait_vals;
+@@ -1222,6 +1240,30 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+     }
+ 
++    // flashnext: compute -> compute barriers without the transfer bits when no transfer was recorded since the
++    // last barrier. RADV turns a TRANSFER_WRITE source access into a CB/DB flush-and-invalidate, which on the
++    // graphics queue (all the BC-250 has) waits for the whole pipe; SHADER_WRITE -> SHADER_READ on buffers is
++    // only a CS partial flush plus an L0/L1 invalidate. Measured on the BC-250 (rev 9): no difference in decode
++    // speed (54.3 vs 54.4 tok/s), so it is opt-in: GGML_VK_NARROW_BARRIERS=1.
++    static const bool narrow = [] {
++        const char * e = getenv("GGML_VK_NARROW_BARRIERS");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    vk_queue * q = subctx->p->q;
++    if (narrow && !transfer_queue && !q->transfer_dirty) {
++        subctx->s->buffer->buf.pipelineBarrier(
++            vk::PipelineStageFlagBits::eComputeShader,
++            q->stage_flags,
++            {},
++            { { vk::AccessFlagBits::eShaderWrite,
++                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite } },
++            {},
++            {}
++        );
++        return;
++    }
++    q->transfer_dirty = false;
++
+     subctx->s->buffer->buf.pipelineBarrier(
+         subctx->p->q->stage_flags,
+         subctx->p->q->stage_flags,
+@@ -3616,6 +3658,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         rm_stdq = 2;
+         rm_stdq_int = 2;
+     }
++    // flashnext: rows per mat-vec workgroup, for tuning on the BC-250 (fn-bench.sh dmmv measures them)
++    auto env_u32 = [](const char * name, uint32_t def) {
++        const char * e = getenv(name);
++        return e ? (uint32_t) std::max(1, atoi(e)) : def;
++    };
++    rm_stdq = env_u32("GGML_VK_RM_STDQ", rm_stdq);
++    rm_kq   = env_u32("GGML_VK_RM_KQ",   rm_kq);
+     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
+     auto const &rm_id = [&](uint32_t rows) {
+@@ -3625,7 +3674,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+         return is_rdna3_or_4 ? 4u : rows;
+     };
+-    uint32_t rm_iq = 2 * rm_kq;
++    uint32_t rm_iq = env_u32("GGML_VK_RM_IQ", 2 * rm_kq);
+ 
+     const bool use_subgroups = device->subgroup_arithmetic;
+     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
+@@ -4312,6 +4361,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     CREATE_GLU(swiglu_clamp, SWIGLU_CLAMP)
+     CREATE_GLU(geglu_erf, GEGLU_ERF)
+     CREATE_GLU(geglu_quick, GEGLU_QUICK)
++    CREATE_GLU(situ, SITU)
++    ggml_vk_create_pipeline(device, device->pipeline_loop_gate_f32, "loop_gate_f32", loop_gate_f32_len, loop_gate_f32_data, "main", 5, sizeof(vk_op_loop_gate_push_constants), {512, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_loop_gate_mv_f32, "loop_gate_mv_f32", loop_gate_mv_f32_len, loop_gate_mv_f32_data, "main", 6, sizeof(vk_op_loop_gate_mv_push_constants), {4, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_loop_prep_f32, "loop_prep_f32", loop_prep_f32_len, loop_prep_f32_data, "main", 4, sizeof(vk_op_loop_prep_push_constants), {1, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_depth_mix_norm_f32, "depth_mix_norm_f32", depth_mix_norm_f32_len, depth_mix_norm_f32_data, "main", 7, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1);
++    {
++        // flashnext: subgroup reductions in the depth-mix scores where the device runs full subgroups (as rms_norm)
++        const bool sg = device->subgroup_arithmetic && device->subgroup_require_full_support;
++        ggml_vk_create_pipeline2(device, device->pipeline_depth_score_f32, "depth_score_f32",
++            sg ? depth_score_f32_subgroup_len : depth_score_f32_len, sg ? depth_score_f32_subgroup_data : depth_score_f32_data,
++            "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, sg);
++    }
++    ggml_vk_create_pipeline(device, device->pipeline_l2_norm_clip_f32, "l2_norm_clip_f32", l2_norm_clip_f32_len, l2_norm_clip_f32_data, "main", 4, sizeof(vk_op_l2_norm_clip_push_constants), {1, 1, 1}, {}, 1);
+ #undef CREATE_GLU
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+@@ -4709,6 +4772,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_res_f32,       "ssm_conv_res_f32",       ssm_conv_res_f32_len, ssm_conv_res_f32_data, "main", 5, sizeof(vk_op_ssm_conv_res_push_constants), {64, 1, 1}, {64, 0}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_res_dyn_f32,   "ssm_conv_res_dyn_f32",   ssm_conv_res_f32_len, ssm_conv_res_f32_data, "main", 5, sizeof(vk_op_ssm_conv_res_push_constants), {64, 1, 1}, {64, 1}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_split_f32,     "ssm_conv_split_f32",     ssm_conv_split_f32_len, ssm_conv_split_f32_data, "main", 6, sizeof(vk_op_ssm_conv_split_push_constants), {64, 1, 1}, {64, 0}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_split_dyn_f32, "ssm_conv_split_dyn_f32", ssm_conv_split_f32_len, ssm_conv_split_f32_data, "main", 6, sizeof(vk_op_ssm_conv_split_push_constants), {64, 1, 1}, {64, 1}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+ 
+@@ -5303,6 +5370,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         // Submit at least every 100 nodes, in case there are workloads without as much matmul.
+         device->max_nodes_per_submit = 100;
++        // flashnext: on the BC-250 (gfx1013) small-op graphs like Inkling-2 decode pay for every submit;
++        // 1000 nodes measured +0.9% and +1.2% decode there. Matmul-heavy graphs still split on flops.
++        if (std::string(device->properties.deviceName.data()).find("GFX1013") != std::string::npos) {
++            device->max_nodes_per_submit = 1000;
++        }
+         const char* GGML_VK_MAX_NODES_PER_SUBMIT = getenv("GGML_VK_MAX_NODES_PER_SUBMIT");
+         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
+             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
+@@ -6716,6 +6788,19 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
+     return ctx->device->pipeline_dequant[type];
+ }
+ 
++// flashnext: GGML_VK_DMMV_WG=subgroup|large forces the mat-vec workgroup size (one subgroup, or four with a
++// hybrid reduction), for tuning on the BC-250; unset = upstream's heuristic
++static uint32_t ggml_vk_dmmv_wg_override(uint32_t dmmv_wg) {
++    static const int forced = [] {
++        const char * e = getenv("GGML_VK_DMMV_WG");
++        if (e == nullptr) return -1;
++        if (strcmp(e, "large") == 0) return (int) DMMV_WG_SIZE_LARGE;
++        if (strcmp(e, "subgroup") == 0) return (int) DMMV_WG_SIZE_SUBGROUP;
++        return -1;
++    }();
++    return forced >= 0 ? (uint32_t) forced : dmmv_wg;
++}
++
+ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
+     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
+     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
+@@ -6796,6 +6881,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+         }
+     }
+ 
++    dmmv_wg = ggml_vk_dmmv_wg_override(dmmv_wg);
++
+     if (b_type == GGML_TYPE_Q8_1) {
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+@@ -6885,6 +6972,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+         }
+     }
+ 
++    dmmv_wg = ggml_vk_dmmv_wg_override(dmmv_wg);
++
+     if (b_type == GGML_TYPE_Q8_1) {
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+@@ -9121,7 +9210,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             if (y_needs_k_padding) {
+                 GGML_ASSERT(y_sz % 4 == 0);
+                 // Zero B padding because clamping only A can produce 0 * Inf or NaN.
+-                subctx->s->buffer->buf.fillBuffer(d_Y->buffer, 0, y_sz, 0);
++                ggml_vk_xfer(subctx).fillBuffer(d_Y->buffer, 0, y_sz, 0);
+                 ggml_vk_sync_buffers(ctx, subctx);
+                 const ggml_tensor y_staged_dst = make_y_staged_dst();
+                 const uint32_t y_staged_dst_type_size = ggml_type_size(y_staged_dst.type);
+@@ -10984,6 +11073,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+     case GGML_OP_UNARY:
+         return ggml_vk_float_pipeline(ctx->device->pipeline_unary[ggml_get_unary_op(dst)], src0, dst);
+     case GGML_OP_GLU:
++        if (ggml_get_glu_op(dst) == GGML_GLU_OP_LOOP_GATE) {
++            return ctx->device->pipeline_loop_gate_f32;
++        }
+         return ggml_vk_float_pipeline(ctx->device->pipeline_glu[ggml_get_glu_op(dst)], src0, dst);
+     case GGML_OP_SOFT_MAX:
+         GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
+@@ -11245,6 +11337,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         }
+         return nullptr;
+     case GGML_OP_SSM_CONV:
++        if (dst->src[2] && dst->op == GGML_OP_SSM_CONV) {
++            return dst->src[3] ? ctx->device->pipeline_ssm_conv_res_dyn_f32 : ctx->device->pipeline_ssm_conv_res_f32;
++        }
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+             switch (ctx->num_additional_fused_ops) {
+                 case 0:  return ctx->device->pipeline_ssm_conv_f32;
+@@ -11925,6 +12020,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+         }
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+             { src0_buf, src1_buf, dst_buf, a_buf }, pc, elements);
++    } else if (op == GGML_OP_GLU && use_src3) {
++        // flashnext loop gate: f, g, cur, msg
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf, src3_buf, dst_buf }, pc, elements);
+     } else if (op == GGML_OP_GLU) {
+         // Empty src1 is possible in glu, but the shader needs a buffer
+         vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
+@@ -12664,6 +12762,61 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+     const ggml_tensor * src0 = conv->src[0];
+     const ggml_tensor * src1 = conv->src[1];
+ 
++    if (ggml_get_op_params_i32(conv, 1) == 2) {
++        // flashnext ggml_ssm_conv_res_split: past, w, x, dyn, state -> dst
++        const ggml_tensor * x     = conv->src[2];
++        const ggml_tensor * dyn   = conv->src[3];
++        const ggml_tensor * state = conv->src[4];
++        vk_pipeline pipeline = dyn ? ctx->device->pipeline_ssm_conv_split_dyn_f32 : ctx->device->pipeline_ssm_conv_split_f32;
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++        const uint32_t f = sizeof(float);
++        vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
++        vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
++        vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x, true);
++        vk_subbuffer d_buf = dyn   ? ggml_vk_tensor_subbuffer(ctx, dyn, true)   : x_buf;
++        vk_subbuffer d_dst = ggml_vk_tensor_subbuffer(ctx, conv, true);
++        vk_subbuffer s_buf = state ? ggml_vk_tensor_subbuffer(ctx, state, true) : d_dst;
++
++        const vk_op_ssm_conv_split_push_constants pc = {
++            (uint32_t)(src0->nb[1]/f), (uint32_t)(src0->nb[2]/f),
++            (uint32_t)(src1->nb[1]/f),
++            (uint32_t)(x->nb[2]/f),
++            dyn ? (uint32_t)(dyn->nb[1]/f) : 0u, dyn ? (uint32_t)(dyn->nb[2]/f) : 0u,
++            state ? (uint32_t)(state->nb[1]/f) : 0u,
++            (uint32_t)(conv->nb[2]/f),
++            (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)conv->ne[2],
++            dyn ? (uint32_t)(src1->ne[1]/dyn->ne[1]) : 1u,
++            state ? 1u : 0u,
++            ggml_get_op_params_f32(conv, 0),
++            (uint32_t)(get_misalign_bytes(ctx, src0)/f), (uint32_t)(get_misalign_bytes(ctx, src1)/f),
++            (uint32_t)(get_misalign_bytes(ctx, x)/f), dyn ? (uint32_t)(get_misalign_bytes(ctx, dyn)/f) : 0u,
++            state ? (uint32_t)(get_misalign_bytes(ctx, state)/f) : 0u, (uint32_t)(get_misalign_bytes(ctx, conv)/f),
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, w_buf, x_buf, d_buf, s_buf, d_dst }, pc,
++            { (uint32_t)src1->ne[1], 1, (uint32_t)conv->ne[2] });
++        return;
++    }
++
++    if (conv->src[2]) {
++        // flashnext ggml_ssm_conv_res: the residual is src2, the taps src3 (bound to the residual when absent)
++        const ggml_tensor * res = conv->src[2];
++        const ggml_tensor * dyn = conv->src[3];
++        const uint32_t f = sizeof(float);
++        ggml_vk_op_f32<vk_op_ssm_conv_res_push_constants>(ctx, subctx, src0, src1, res, dyn ? dyn : res, conv, GGML_OP_SSM_CONV, {
++            (uint32_t)(src0->nb[1]/f), (uint32_t)(src0->nb[2]/f),
++            (uint32_t)(src1->nb[1]/f),
++            (uint32_t)(res->nb[1]/f), (uint32_t)(res->nb[2]/f),
++            dyn ? (uint32_t)(dyn->nb[1]/f) : 0u, dyn ? (uint32_t)(dyn->nb[2]/f) : 0u,
++            (uint32_t)(conv->nb[1]/f), (uint32_t)(conv->nb[2]/f),
++            (uint32_t)src1->ne[0], (uint32_t)src0->ne[1], (uint32_t)conv->ne[1], (uint32_t)conv->ne[2],
++            dyn ? (uint32_t)(conv->ne[0]/dyn->ne[1]) : 1u,
++            ggml_get_op_params_f32(conv, 0),
++            0, 0, 0, 0, 0,
++        });
++        return;
++    }
++
+     // Pick the destination tensor (last node in the fused chain) and the optional bias.
+     // Fusion modes: 0 = ssm_conv, 1 = ssm_conv+silu, 2 = ssm_conv+add(bias)+silu.
+     ggml_tensor * dst = conv;
+@@ -14324,7 +14477,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
+     if (ggml_is_empty(src0)) {
+         const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+         const size_t size = ggml_nbytes(dst);
+-        subctx->s->buffer->buf.fillBuffer(dst_buf.buffer->buffer, dst_buf.offset + dst_buf.size - size, size, 0);
++        ggml_vk_xfer(subctx).fillBuffer(dst_buf.buffer->buffer, dst_buf.offset + dst_buf.size - size, size, 0);
+         return;
+     }
+ 
+@@ -14839,6 +14992,32 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_L2_NORM:
++        if (ggml_get_op_params_i32(node, 1) == 1) {
++            // flashnext ggml_l2_norm_clip: mul, l2_norm, scale and mul in one dispatch, one workgroup per row
++            const ggml_tensor * a = node->src[0];
++            const ggml_tensor * w = node->src[1];
++            const ggml_tensor * p = node->src[2];
++            const uint32_t fs = sizeof(float);
++            const uint32_t nrows = (uint32_t) (a->ne[1]*a->ne[2]);
++            vk_pipeline pipeline = ctx->device->pipeline_l2_norm_clip_f32;
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++            vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, a, true);
++            vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, node, true);
++            const vk_op_l2_norm_clip_push_constants pc = {
++                (uint32_t) a->ne[0], (uint32_t) a->ne[1], nrows,
++                (uint32_t) (a->nb[1]/fs), (uint32_t) (a->nb[2]/fs),
++                w ? (uint32_t) w->ne[1] : 1u, w ? (uint32_t) w->ne[2] : 1u, w ? (uint32_t) (w->nb[1]/fs) : 0u, w ? (uint32_t) (w->nb[2]/fs) : 0u,
++                p ? (uint32_t) p->ne[1] : 1u, p ? (uint32_t) p->ne[2] : 1u, p ? (uint32_t) (p->nb[1]/fs) : 0u, p ? (uint32_t) (p->nb[2]/fs) : 0u,
++                (uint32_t) (node->nb[1]/fs), (uint32_t) (node->nb[2]/fs),
++                w ? 1u : 0u, p ? 1u : 0u,
++                ggml_get_op_params_f32(node, 0),
++                get_misalign_bytes(ctx, a)/fs, w ? get_misalign_bytes(ctx, w)/fs : 0u, p ? get_misalign_bytes(ctx, p)/fs : 0u, get_misalign_bytes(ctx, node)/fs,
++            };
++            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
++                { a_buf, w ? ggml_vk_tensor_subbuffer(ctx, w, true) : a_buf, p ? ggml_vk_tensor_subbuffer(ctx, p, true) : a_buf, d_buf },
++                pc, { std::min(nrows, 65535u), (nrows + 65534u)/65535u, 1 });
++            break;
++        }
+         ggml_vk_l2_norm(ctx, compute_ctx, src0, node);
+ 
+         break;
+@@ -14898,8 +15077,115 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         case GGML_GLU_OP_GEGLU_ERF:
+         case GGML_GLU_OP_GEGLU_QUICK:
+         case GGML_GLU_OP_SWIGLU_CLAMP:
++        case GGML_GLU_OP_SITU:
+             ggml_vk_glu(ctx, compute_ctx, src0, src1, node);
+             break;
++        case GGML_GLU_OP_DEPTH_SCORE:
++        case GGML_GLU_OP_DEPTH_MIX:
++            {
++                // flashnext: attention over the depth for one token. scores: one workgroup per (state, query), plus
++                // one per state pair for the Gram matrix; mix: one thread per output element, each takes the softmax
++                // of its query's scores itself (and with the norm, the mean square of its row from the Gram matrix)
++                const bool score = (ggml_glu_op) ggml_get_op_params_i32(node, 0) == GGML_GLU_OP_DEPTH_SCORE;
++                const bool extra = ggml_get_op_params_i32(node, 1) != 0; // scores: Gram matrix, mix: norm
++                const ggml_tensor * c  = node->src[0];
++                const ggml_tensor * b1 = node->src[1]; // query or scores
++                const ggml_tensor * st = node->src[2] ? node->src[2] : c; // no stack: bound but not read
++                const uint32_t fs  = sizeof(float);
++                const uint32_t n_b = node->src[2] ? (uint32_t)node->src[2]->ne[1] : 0u;
++                const uint32_t n_q = score ? (uint32_t)b1->ne[1] : (uint32_t)node->ne[1];
++                const ggml_tensor * w[3] = { nullptr, nullptr, nullptr };
++                if (!score && extra) {
++                    for (uint32_t i = 0; i < 3; ++i) {
++                        w[i] = node->src[3 + std::min(i, n_q - 1)];
++                    }
++                }
++                vk_pipeline pipeline = score ? ctx->device->pipeline_depth_score_f32 :
++                    (extra ? ctx->device->pipeline_depth_mix_norm_f32 : ctx->device->pipeline_depth_mix_f32);
++                ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++                const vk_op_depth_mix_push_constants pc = {
++                    (uint32_t)c->ne[0], n_b,
++                    (uint32_t)(b1->nb[1]/fs), (uint32_t)(st->nb[1]/fs), (uint32_t)(node->nb[1]/fs),
++                    score ? ggml_get_op_params_f32(node, 2) : 0.0f, score ? ggml_get_op_params_f32(node, 3) : 0.0f,
++                    get_misalign_bytes(ctx, c)/fs, get_misalign_bytes(ctx, b1)/fs, get_misalign_bytes(ctx, st)/fs, get_misalign_bytes(ctx, node)/fs,
++                    n_q, (!score && extra) ? ggml_get_op_params_f32(node, 2) : 0.0f,
++                    w[0] ? (uint32_t)(get_misalign_bytes(ctx, w[0])/fs) : 0u,
++                    w[1] ? (uint32_t)(get_misalign_bytes(ctx, w[1])/fs) : 0u,
++                    w[2] ? (uint32_t)(get_misalign_bytes(ctx, w[2])/fs) : 0u,
++                };
++                const std::array<uint32_t, 3> elements = score
++                    ? std::array<uint32_t, 3>{ n_b + 1, (uint32_t)node->ne[1], 1 }   // n_q, + n_b + 1 with the Gram matrix
++                    : std::array<uint32_t, 3>{ (uint32_t)((c->ne[0] + 255)/256), n_q, 1 };
++                if (!score && extra) {
++                    ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
++                        { ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, b1, true),
++                          ggml_vk_tensor_subbuffer(ctx, st, true), ggml_vk_tensor_subbuffer(ctx, node, true),
++                          ggml_vk_tensor_subbuffer(ctx, w[0], true), ggml_vk_tensor_subbuffer(ctx, w[1], true),
++                          ggml_vk_tensor_subbuffer(ctx, w[2], true) },
++                        pc, elements);
++                } else {
++                    ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
++                        { ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, b1, true),
++                          ggml_vk_tensor_subbuffer(ctx, st, true), ggml_vk_tensor_subbuffer(ctx, node, true) },
++                        pc, elements);
++                }
++            }
++            break;
++        case GGML_GLU_OP_LOOP_PREP:
++            {
++                // flashnext: w*[rms_norm(cur); rms_norm(msg)], one workgroup per output and token
++                const ggml_tensor * c = node->src[0];
++                const ggml_tensor * m = node->src[1];
++                const ggml_tensor * w = node->src[2];
++                const uint32_t fs = sizeof(float);
++                vk_pipeline pipeline = ctx->device->pipeline_loop_prep_f32;
++                ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++                const vk_op_loop_prep_push_constants pc = {
++                    (uint32_t)c->ne[0], (uint32_t)(c->nb[1]/fs), (uint32_t)(m->nb[1]/fs), (uint32_t)(w->nb[1]/fs), (uint32_t)(node->nb[1]/fs),
++                    ggml_get_op_params_f32(node, 2),
++                    get_misalign_bytes(ctx, c)/fs, get_misalign_bytes(ctx, m)/fs, get_misalign_bytes(ctx, w)/fs, get_misalign_bytes(ctx, node)/fs,
++                };
++                ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
++                    { ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, m, true),
++                      ggml_vk_tensor_subbuffer(ctx, w, true), ggml_vk_tensor_subbuffer(ctx, node, true) },
++                    pc, { (uint32_t)node->ne[0], (uint32_t)node->ne[1], 1 });
++            }
++            break;
++        case GGML_GLU_OP_LOOP_GATE:
++            if (ggml_get_op_params_i32(node, 1) == 1) {
++                // flashnext: the gate with its up-projections, 4 rows per workgroup
++                const ggml_tensor * g  = node->src[0];
++                const ggml_tensor * wf = node->src[1];
++                const ggml_tensor * c  = node->src[2];
++                const ggml_tensor * m  = node->src[3];
++                const ggml_tensor * wg = node->src[4];
++                const uint32_t fs = sizeof(float);
++                vk_pipeline pipeline = ctx->device->pipeline_loop_gate_mv_f32;
++                ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++                const vk_op_loop_gate_mv_push_constants pc = {
++                    (uint32_t)node->ne[0], (uint32_t)g->ne[0],
++                    (uint32_t)(g->nb[1]/fs), (uint32_t)(wf->nb[1]/fs), (uint32_t)(wg->nb[1]/fs), (uint32_t)(c->nb[1]/fs), (uint32_t)(m->nb[1]/fs), (uint32_t)(node->nb[1]/fs),
++                    get_misalign_bytes(ctx, g)/fs, get_misalign_bytes(ctx, wf)/fs, get_misalign_bytes(ctx, wg)/fs,
++                    get_misalign_bytes(ctx, c)/fs, get_misalign_bytes(ctx, m)/fs, get_misalign_bytes(ctx, node)/fs,
++                };
++                ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
++                    { ggml_vk_tensor_subbuffer(ctx, g, true), ggml_vk_tensor_subbuffer(ctx, wf, true),
++                      ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, m, true),
++                      ggml_vk_tensor_subbuffer(ctx, wg, true), ggml_vk_tensor_subbuffer(ctx, node, true) },
++                    pc, { (uint32_t)node->ne[0], (uint32_t)node->ne[1], 1 });
++                break;
++            }
++            {
++                const ggml_tensor * c = node->src[2];
++                const ggml_tensor * m = node->src[3];
++                const uint32_t fs = sizeof(float);
++                ggml_vk_op_f32<vk_op_loop_gate_push_constants>(ctx, compute_ctx, src0, src1, c, m, node, GGML_OP_GLU, {
++                    (uint32_t)node->ne[0], (uint32_t)ggml_nelements(node),
++                    (uint32_t)(src0->nb[1]/fs), (uint32_t)(src1->nb[1]/fs), (uint32_t)(c->nb[1]/fs), (uint32_t)(m->nb[1]/fs), (uint32_t)(node->nb[1]/fs),
++                    0, 0, 0, 0, 0,
++                });
++            }
++            break;
+         default:
+             return false;
+         }
+@@ -15628,7 +15914,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+             }
+         }
+ 
+-        cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
++        ggml_vk_xfer(cpy_ctx).copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
+ 
+         if (size == stride_data) {
+             deferred_memcpy(ctx->sync_staging->ptr, data, staging_size, &cpy_ctx->in_memcpys);
+@@ -15684,7 +15970,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+             }
+         }
+ 
+-        compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
++        ggml_vk_xfer(compute_ctx).copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
+ 
+         if (size == stride_data) {
+             deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
+@@ -15844,6 +16130,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     }
+ }
+ 
++// flashnext rev 25: a full barrier on the backend's compute context, after uploads recorded from pinned memory
++// (ggml_vk_buffer_write_2d_async only puts a barrier before each copy)
++void ggml_backend_vk_record_barrier(ggml_backend_t backend) {
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
++    vk_context c = ggml_vk_get_compute_ctx(ctx);
++    ggml_vk_sync_buffers(nullptr, c);
++}
++
+ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
+     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+@@ -16135,7 +16429,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+ bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                       int node_idx, int num_extra) {
+     const ggml_tensor * conv = cgraph->nodes[node_idx];
+-    if (conv->op != GGML_OP_SSM_CONV) {
++    if (conv->op != GGML_OP_SSM_CONV || conv->src[2]) {
+         return false;
+     }
+ 
+@@ -16683,6 +16977,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    // flashnext: the MoE cache leaves its expert uploads in flight on the compute context; the perf logger needs
++    // a fresh one for its timestamps, so (with the perf logger only) finish those uploads first
++    if (vk_perf_logger_enabled && !ctx->compute_ctx.expired()) {
++        ggml_backend_vk_synchronize(backend);
++    }
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+@@ -17946,6 +18246,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                     return ggml_vk_is_float_elementwise(op) && (!op->src[1] || op->src[1]->type == op->type);
++                case GGML_GLU_OP_SITU:
++                    return op->type == GGML_TYPE_F32 && ggml_vk_is_float_elementwise(op) && (!op->src[1] || op->src[1]->type == op->type);
++                case GGML_GLU_OP_LOOP_GATE:
++                case GGML_GLU_OP_LOOP_PREP:
++                    // f32 rows with unit stride, checked in ggml_loop_gate, ggml_loop_gate_mv and ggml_loop_ctrl_prep
++                    return op->type == GGML_TYPE_F32;
++                case GGML_GLU_OP_DEPTH_MIX:
++                case GGML_GLU_OP_DEPTH_SCORE:
++                    // f32 rows with unit stride, checked in ggml_depth_mix_scores / _apply; with the norm the shader
++                    // keeps up to 64 softmax weights in shared memory
++                    return op->type == GGML_TYPE_F32 && !(ggml_get_op_params_i32(op, 0) == GGML_GLU_OP_DEPTH_MIX &&
++                        ggml_get_op_params_i32(op, 1) && op->src[2] && op->src[2]->ne[1] >= 64);
+                 default:
+                     return false;
+             }
+@@ -18257,8 +18569,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             return true;
+         case GGML_OP_GROUP_NORM:
+             return ggml_is_contiguous(op->src[0]);
+-        case GGML_OP_NORM:
+         case GGML_OP_L2_NORM:
++            if (ggml_get_op_params_i32(op, 1) == 1) {
++                // flashnext ggml_l2_norm_clip, checked in ggml_l2_norm_clip
++                return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
++            }
++            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
++        case GGML_OP_NORM:
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_RMS_NORM:
+             return ggml_vk_is_float_elementwise(op) && op->type != GGML_TYPE_F16;
+@@ -18550,6 +18867,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 return true;
+             }
+         case GGML_OP_SSM_CONV:
++            if (op->src[2]) {
++                // flashnext ggml_ssm_conv_res: up to 8 taps, f32 throughout, unit strides inside rows
++                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
++                       op->src[2]->type == GGML_TYPE_F32 && (!op->src[3] || op->src[3]->type == GGML_TYPE_F32) &&
++                       op->src[1]->ne[0] <= 8 && op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
++                       op->src[2]->nb[0] == sizeof(float) && (!op->src[3] || op->src[3]->nb[0] == sizeof(float)) &&
++                       (!op->src[4] || op->src[4]->type == GGML_TYPE_F32);
++            }
+             return op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_CONV_TRANSPOSE_1D:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+@@ -18782,6 +19107,21 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
++    if (strcmp(name, "ggml_backend_vk_record_barrier") == 0) {
++        return (void *) ggml_backend_vk_record_barrier;
++    }
++    if (strcmp(name, "ggml_backend_vk_set_pre_submit") == 0) {
++        return (void *) ggml_backend_vk_set_pre_submit;
++    }
++    if (strcmp(name, "ggml_backend_vk_sparse_buffer_alloc") == 0) {
++        return (void *) ggml_backend_vk_sparse_buffer_alloc;
++    }
++    if (strcmp(name, "ggml_backend_vk_sparse_buffer_commit") == 0) {
++        return (void *) ggml_backend_vk_sparse_buffer_commit;
++    }
++    if (strcmp(name, "ggml_backend_vk_sparse_buffer_committed") == 0) {
++        return (void *) ggml_backend_vk_sparse_buffer_committed;
++    }
+     if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
+         return (void *) ggml_backend_vk_fusion_stats_init;
+     }
+@@ -19100,8 +19440,18 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+     if (fusion_name) {
+         fusion_str = fusion_name + std::string(" ");
+     }
++    // flashnext: GGML_VK_PERF_LOGGER_SHAPES=1 adds the output shape and type to the ops that have no shape in
++    // their name (CPY, STEP, ARGSORT, ... from different places of a graph would otherwise share one line)
++    static const bool shapes = getenv("GGML_VK_PERF_LOGGER_SHAPES") != nullptr;
++    auto shape = [&](const std::string & name) {
++        if (!shapes) {
++            return name;
++        }
++        return name + " " + ggml_type_name(node->type) + "(" + std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," +
++            std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + ")";
++    };
+     if (node->op == GGML_OP_UNARY) {
+-        return fusion_str + ggml_unary_op_name(ggml_get_unary_op(node));
++        return fusion_str + shape(ggml_unary_op_name(ggml_get_unary_op(node)));
+     }
+     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+         const uint64_t m     = node->ne[0];
+@@ -19163,7 +19513,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+             " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
+         return name.str();
+     }
+-    return fusion_str + ggml_op_name(node->op);
++    return fusion_str + shape(ggml_op_name(node->op));
+ }
+ 
+ ggml_backend_vk_buffer_context::~ggml_backend_vk_buffer_context() {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/depth_mix.comp b/ggml/src/ggml-vulkan/vulkan-shaders/depth_mix.comp
+new file mode 100644
+index 000000000..9937d98ce
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/depth_mix.comp
+@@ -0,0 +1,108 @@
++#version 450
++
++// flashnext: ggml_depth_mix_apply, one thread per output element:
++//   p = softmax(scores[0..n_b, q]),  dst[i, q] = sum_s<n_b p[s]*stack[s][i] + p[n_b]*r*cur[i]
++// every thread takes the (at most 33) scores of its query itself: no barrier
++// NORM (ggml_depth_mix_norm): the row is then scaled to rms 1 and by w_q, the mean of its squares taken from the
++// Gram matrix of the states that the scores op wrote: sum_s,t p[s]*p[t]*dot(x_s, x_t) / n
++
++#define WG 256
++
++layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer C { float c[]; };
++layout(binding = 1) readonly buffer P { float sc[]; };
++layout(binding = 2) readonly buffer S { float st[]; };
++layout(binding = 3) writeonly buffer D { float dst[]; };
++#if NORM
++layout(binding = 4) readonly buffer W0 { float w0[]; };
++layout(binding = 5) readonly buffer W1 { float w1[]; };
++layout(binding = 6) readonly buffer W2 { float w2[]; };
++#endif
++
++layout(push_constant) uniform PushConstants {
++    uint n; uint n_b; uint p_nb1; uint s_nb1; uint d_nb1;
++    float eps; float scale;
++    uint c_off; uint p_off; uint s_off; uint d_off;
++    uint n_q; float eps2; uint w_off0; uint w_off1; uint w_off2;
++};
++
++#if NORM
++// the softmax weights and the mean square of the mixed row are the same for every thread of a query: one thread
++// takes them (rev 18 had every thread recompute all n_s^2 terms with their exps, no faster than the separate norm)
++#define MAXS 64
++shared float sp[MAXS];
++shared float s_scale;
++
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    const uint q = gl_WorkGroupID.y;
++    const uint pb = p_off + q*p_nb1;
++    const float r = sc[pb + n_b + 1];
++
++    if (gl_LocalInvocationID.x == 0) {
++        float mx = -1.0/0.0;
++        for (uint s = 0; s <= n_b; ++s) {
++            mx = max(mx, sc[pb + s]);
++        }
++        float tot = 0.0;
++        for (uint s = 0; s <= n_b; ++s) {
++            sp[s] = exp(sc[pb + s] - mx);
++            tot += sp[s];
++        }
++        for (uint s = 0; s <= n_b; ++s) {
++            sp[s] /= tot;
++        }
++        // p[a]*p[b]*G[a][b], G from the lower triangle (column n_q + max, row min), cur's entries times r
++        float ms = 0.0;
++        for (uint a = 0; a <= n_b; ++a) {
++            const float pa = sp[a]*(a == n_b ? r : 1.0);
++            float row = 0.0;
++            for (uint b = 0; b < a; ++b) {
++                row += sp[b]*sc[p_off + (n_q + a)*p_nb1 + b];
++            }
++            // off-diagonal terms twice, the diagonal once
++            ms += pa*(2.0*row + pa*sc[p_off + (n_q + a)*p_nb1 + a]);
++        }
++        s_scale = inversesqrt(ms/float(n) + eps2);
++    }
++    barrier();
++
++    if (i < n) {
++        float o = sp[n_b]*r*c[c_off + i];
++        for (uint s = 0; s < n_b; ++s) {
++            o += sp[s]*st[s_off + s*s_nb1 + i];
++        }
++        const float w = q == 0 ? w0[w_off0 + i] : (q == 1 ? w1[w_off1 + i] : w2[w_off2 + i]);
++        dst[d_off + q*d_nb1 + i] = o*s_scale*w;
++    }
++}
++#else
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    const uint q = gl_WorkGroupID.y;
++    if (i >= n) {
++        return;
++    }
++    const uint pb = p_off + q*p_nb1;
++
++    float mx = -1.0/0.0;
++    for (uint s = 0; s <= n_b; ++s) {
++        mx = max(mx, sc[pb + s]);
++    }
++    float tot = 0.0, o = 0.0;
++    for (uint s = 0; s < n_b; ++s) {
++        const float e = exp(sc[pb + s] - mx);
++        tot += e;
++        o   += e*st[s_off + s*s_nb1 + i];
++    }
++    const float r = sc[pb + n_b + 1];
++    const float e = exp(sc[pb + n_b] - mx);
++    tot += e;
++    o   += e*r*c[c_off + i];
++    o   /= tot;
++
++
++    dst[d_off + q*d_nb1 + i] = o;
++}
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/depth_score.comp b/ggml/src/ggml-vulkan/vulkan-shaders/depth_score.comp
+new file mode 100644
+index 000000000..5a76b76a7
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/depth_score.comp
+@@ -0,0 +1,112 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#if USE_SUBGROUP_ADD
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#endif
++
++// flashnext: ggml_depth_mix_scores, one workgroup per (state, query):
++//   dst[s, q] = scale * dot(stack[s], query[:, q])            s < n_b
++//   dst[n_b, q] = scale * dot(cur, query[:, q]) * r,  dst[n_b + 1, q] = r = rsqrt(mean(cur^2) + eps)
++// with the Gram matrix (ggml_depth_mix_norm) also one workgroup per state pair t <= s:
++//   dst[t, n_q + s] = dot(x_s, x_t), x = stack rows, then cur unnormalized
++// (rev 14's single-workgroup-per-query depth mix measured 7% slower than the unfused ops: too little parallelism)
++
++#define WG 256
++
++layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer C { float c[]; };
++layout(binding = 1) readonly buffer Q { float qy[]; };
++layout(binding = 2) readonly buffer S { float st[]; };
++layout(binding = 3) writeonly buffer D { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint n; uint n_b; uint q_nb1; uint s_nb1; uint d_nb1;
++    float eps; float scale;
++    uint c_off; uint q_off; uint s_off; uint d_off;
++    uint n_q; float eps2; uint w_off0; uint w_off1; uint w_off2;
++};
++
++// sized for the smallest subgroups too (lavapipe runs 8 lanes: 32 partial sums)
++shared float red_a[WG];
++shared float red_b[WG];
++
++float state(uint s, uint i) {
++    return s == n_b ? c[c_off + i] : st[s_off + s*s_nb1 + i];
++}
++
++void main() {
++    const uint s   = gl_WorkGroupID.x;
++    const uint y   = gl_WorkGroupID.y;
++    const uint tid = gl_LocalInvocationID.x;
++    const bool gram = y >= n_q;
++    const uint t    = gram ? y - n_q : 0;
++    if (gram && t > s) {
++        return; // the upper triangle is not needed (the whole workgroup leaves)
++    }
++    const bool is_cur = s == n_b;
++
++    float a = 0.0, ss = 0.0;
++    if (gram) {
++        for (uint i = tid; i < n; i += WG) {
++            a += state(s, i)*state(t, i);
++        }
++    } else if (is_cur) {
++        const uint qb = q_off + y*q_nb1;
++        for (uint i = tid; i < n; i += WG) {
++            const float cv = c[c_off + i];
++            a  += cv*qy[qb + i];
++            ss += cv*cv;
++        }
++    } else {
++        const uint qb = q_off + y*q_nb1;
++        const uint sb = s_off + s*s_nb1;
++        for (uint i = tid; i < n; i += WG) {
++            a += st[sb + i]*qy[qb + i];
++        }
++    }
++
++#if USE_SUBGROUP_ADD
++    a  = subgroupAdd(a);
++    ss = subgroupAdd(ss);
++    if (subgroupElect()) {
++        red_a[gl_SubgroupID] = a;
++        red_b[gl_SubgroupID] = ss;
++    }
++    barrier();
++    if (tid == 0) {
++        a = 0.0; ss = 0.0;
++        for (uint i = 0; i < gl_NumSubgroups; ++i) {
++            a  += red_a[i];
++            ss += red_b[i];
++        }
++        red_a[0] = a;
++        red_b[0] = ss;
++    }
++#else
++    red_a[tid] = a;
++    red_b[tid] = ss;
++    barrier();
++    [[unroll]] for (uint h = WG/2; h > 0; h >>= 1) {
++        if (tid < h) {
++            red_a[tid] += red_a[tid + h];
++            red_b[tid] += red_b[tid + h];
++        }
++        barrier();
++    }
++#endif
++    if (tid == 0) {
++        const uint db = d_off + y*d_nb1;
++        if (gram) {
++            dst[d_off + (n_q + s)*d_nb1 + t] = red_a[0]; // column n_q + s, row t
++        } else if (is_cur) {
++            const float r = inversesqrt(red_b[0]/float(n) + eps);
++            dst[db + n_b]     = red_a[0]*r*scale;
++            dst[db + n_b + 1] = r;
++        } else {
++            dst[db + s] = red_a[0]*scale;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/l2_norm_clip.comp b/ggml/src/ggml-vulkan/vulkan-shaders/l2_norm_clip.comp
+new file mode 100644
+index 000000000..693d0e8fc
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/l2_norm_clip.comp
+@@ -0,0 +1,63 @@
++#version 450
++
++// flashnext: Inkling-2 clip, one workgroup per row:
++//   t = x*w, y = (t/max(|t|, thr))*thr*post, the same steps as mul, l2_norm, scale, mul
++
++#extension GL_EXT_control_flow_attributes : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer X { float x[]; };
++layout(binding = 1) readonly buffer W { float w[]; };
++layout(binding = 2) readonly buffer P { float post[]; };
++layout(binding = 3) writeonly buffer D { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint ne0; uint ne1; uint nrows;
++    uint x_nb1; uint x_nb2;
++    uint w_ne1; uint w_ne2; uint w_nb1; uint w_nb2;
++    uint p_ne1; uint p_ne2; uint p_nb1; uint p_nb2;
++    uint d_nb1; uint d_nb2;
++    uint has_w; uint has_post;
++    float thr;
++    uint x_off; uint w_off; uint p_off; uint d_off;
++};
++
++shared float red[64];
++
++void main() {
++    const uint r   = gl_WorkGroupID.x + gl_WorkGroupID.y*65535u;
++    const uint tid = gl_LocalInvocationID.x;
++    if (r >= nrows) {
++        return;
++    }
++    const uint i1 = r % ne1;
++    const uint i2 = r / ne1;
++    const uint xb = x_off + i1*x_nb1 + i2*x_nb2;
++    const uint wb = w_off + (i1 % w_ne1)*w_nb1 + (i2 % w_ne2)*w_nb2;
++
++    float s = 0.0;
++    for (uint i = tid; i < ne0; i += 64) {
++        const float t = has_w != 0 ? x[xb + i]*w[wb + i] : x[xb + i];
++        s += t*t;
++    }
++    red[tid] = s;
++    barrier();
++    [[unroll]] for (uint k = 32; k > 0; k >>= 1) {
++        if (tid < k) {
++            red[tid] += red[tid + k];
++        }
++        barrier();
++    }
++    const float scale = 1.0f/max(sqrt(red[0]), thr);
++    const float pv = has_post != 0 ? post[p_off + (i1 % p_ne1)*p_nb1 + (i2 % p_ne2)*p_nb2] : 1.0f;
++    const uint db = d_off + i1*d_nb1 + i2*d_nb2;
++    for (uint i = tid; i < ne0; i += 64) {
++        const float t = has_w != 0 ? x[xb + i]*w[wb + i] : x[xb + i];
++        float v = (t*scale)*thr;
++        if (has_post != 0) {
++            v = v*pv;
++        }
++        dst[db + i] = v;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate.comp b/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate.comp
+new file mode 100644
+index 000000000..349371c0b
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate.comp
+@@ -0,0 +1,37 @@
++#version 450
++
++// flashnext: Inkling-2 loop controller, dst = cur - tanh(f)*cur + tanh(g)*msg,
++// with the same tanh formula and order of operations as the unfused graph (tanh, mul, sub, mul, add)
++
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer F { float f[]; };
++layout(binding = 1) readonly buffer G { float g[]; };
++layout(binding = 2) readonly buffer C { float c[]; };
++layout(binding = 3) readonly buffer M { float m[]; };
++layout(binding = 4) writeonly buffer D { float d[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint ne0; uint n;
++    uint f_nb1; uint g_nb1; uint c_nb1; uint m_nb1; uint d_nb1;
++    uint f_off; uint g_off; uint c_off; uint m_off; uint d_off;
++};
++
++float tanh_(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++void main() {
++    const uint i = gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
++    if (i >= n) {
++        return;
++    }
++    const uint row = i / ne0;
++    const uint col = i - row*ne0;
++
++    const float forget = tanh_(f[f_off + row*f_nb1 + col]);
++    const float gain   = tanh_(g[g_off + row*g_nb1 + col]);
++    const float cur    = c[c_off + row*c_nb1 + col];
++    const float kept   = cur - forget*cur;
++    d[d_off + row*d_nb1 + col] = kept + gain*m[m_off + row*m_nb1 + col];
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate_mv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate_mv.comp
+new file mode 100644
+index 000000000..b26c681ed
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/loop_gate_mv.comp
+@@ -0,0 +1,63 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++
++// flashnext: Inkling-2 loop controller gate with its two up-projections:
++//   f = wf[i]*g, h = wg[i]*g (dot products over d), dst = cur - tanh(f)*cur + tanh(h)*msg
++// 64 lanes per output row, 4 rows per workgroup
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer G  { float gv[]; };
++layout(binding = 1) readonly buffer WF { float wf[]; };
++layout(binding = 2) readonly buffer C  { float c[]; };
++layout(binding = 3) readonly buffer M  { float m[]; };
++layout(binding = 4) readonly buffer WG { float wg[]; };
++layout(binding = 5) writeonly buffer D { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint n; uint d;
++    uint g_nb1; uint wf_nb1; uint wg_nb1; uint c_nb1; uint m_nb1; uint d_nb1;
++    uint g_off; uint wf_off; uint wg_off; uint c_off; uint m_off; uint d_off;
++};
++
++shared float red_f[256];
++shared float red_g[256];
++
++float tanh_(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint lane = tid & 63;
++    const uint row  = gl_WorkGroupID.x*4 + (tid >> 6);
++    const uint t    = gl_WorkGroupID.y;
++
++    float pf = 0.0, pg = 0.0;
++    if (row < n) {
++        const uint gb = g_off + t*g_nb1;
++        for (uint k = lane; k < d; k += 64) {
++            const float x = gv[gb + k];
++            pf += wf[wf_off + row*wf_nb1 + k]*x;
++            pg += wg[wg_off + row*wg_nb1 + k]*x;
++        }
++    }
++    red_f[tid] = pf;
++    red_g[tid] = pg;
++    barrier();
++    [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
++        if (lane < s) {
++            red_f[tid] += red_f[tid + s];
++            red_g[tid] += red_g[tid + s];
++        }
++        barrier();
++    }
++    if (lane == 0 && row < n) {
++        const float forget = tanh_(red_f[tid]);
++        const float gain   = tanh_(red_g[tid]);
++        const float cur    = c[c_off + t*c_nb1 + row];
++        const float kept   = cur - forget*cur;
++        dst[d_off + t*d_nb1 + row] = kept + gain*m[m_off + t*m_nb1 + row];
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/loop_prep.comp b/ggml/src/ggml-vulkan/vulkan-shaders/loop_prep.comp
+new file mode 100644
+index 000000000..30f8ad4e8
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/loop_prep.comp
+@@ -0,0 +1,70 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++
++// flashnext: Inkling-2 loop controller input for single tokens:
++//   dst[j, t] = sum_i w[j][i]*z[i], z = [cur*rsqrt(mean(cur^2) + eps); msg*rsqrt(mean(msg^2) + eps)]
++// one workgroup per output j and token t; each recomputes the two norms (2*n reads from L2)
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer C { float c[]; };
++layout(binding = 1) readonly buffer M { float m[]; };
++layout(binding = 2) readonly buffer W { float w[]; };
++layout(binding = 3) writeonly buffer D { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint n; uint c_nb1; uint m_nb1; uint w_nb1; uint d_nb1;
++    float eps;
++    uint c_off; uint m_off; uint w_off; uint d_off;
++};
++
++shared float red_a[256];
++shared float red_b[256];
++
++void main() {
++    const uint j   = gl_WorkGroupID.x;
++    const uint t   = gl_WorkGroupID.y;
++    const uint tid = gl_LocalInvocationID.x;
++
++    const uint cb = c_off + t*c_nb1;
++    const uint mb = m_off + t*m_nb1;
++
++    float a = 0.0, b = 0.0;
++    for (uint i = tid; i < n; i += 256) {
++        const float cv = c[cb + i];
++        const float mv = m[mb + i];
++        a += cv*cv;
++        b += mv*mv;
++    }
++    red_a[tid] = a;
++    red_b[tid] = b;
++    barrier();
++    [[unroll]] for (uint s = 128; s > 0; s >>= 1) {
++        if (tid < s) {
++            red_a[tid] += red_a[tid + s];
++            red_b[tid] += red_b[tid + s];
++        }
++        barrier();
++    }
++    const float sa = inversesqrt(red_a[0]/float(n) + eps);
++    const float sb = inversesqrt(red_b[0]/float(n) + eps);
++    barrier();
++
++    const uint wb = w_off + j*w_nb1;
++    float acc = 0.0;
++    for (uint i = tid; i < n; i += 256) {
++        acc += w[wb + i]*(c[cb + i]*sa) + w[wb + n + i]*(m[mb + i]*sb);
++    }
++    red_a[tid] = acc;
++    barrier();
++    [[unroll]] for (uint s = 128; s > 0; s >>= 1) {
++        if (tid < s) {
++            red_a[tid] += red_a[tid + s];
++        }
++        barrier();
++    }
++    if (tid == 0) {
++        dst[d_off + t*d_nb1 + j] = red_a[0];
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+new file mode 100644
+index 000000000..32c2152af
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+@@ -0,0 +1,17 @@
++#version 450
++
++#include "glu_head.glsl"
++
++// flashnext: Inkling-2 SITU, alpha = beta, limit = linear beta (<= 0: no squash of b)
++// the same formulas as the unary tanh and sigmoid shaders of the unfused graph
++float situ_tanh(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++float op(float a, float b) {
++    const float act = situ_tanh(a * (1.0f / p.alpha)) * p.alpha * (1.0f / (1.0f + exp(-a)));
++    const float u   = p.limit > 0.0f ? situ_tanh(b * (1.0f / p.limit)) * p.limit : b;
++    return act * u;
++}
++
++#include "glu_main.glsl"
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_res.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_res.comp
+new file mode 100644
+index 000000000..c5a5cddcb
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_res.comp
+@@ -0,0 +1,60 @@
++#version 450
++
++// flashnext: ggml_ssm_conv_res, a short convolution with optional per-token taps per head,
++// a residual and a scale in one dispatch:
++//   dst[c, t, s] = scale*(res[c, t, s] + sum_k x[c][t + k, s]*w[c][k] + sum_l x[c][t + nc-1-l, s]*dyn[l, c/n_per_head, t + s*n_t])
++// The sums run in the same order as the unfused graph (conv first, then the taps lag by lag).
++
++#extension GL_EXT_control_flow_attributes : require
++
++layout(constant_id = 0) const uint BLOCK_SIZE = 64;
++layout(constant_id = 1) const bool APPLY_DYN = false;
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer Src0 { float x[]; };
++layout(binding = 1) readonly buffer Src1 { float w[]; };
++layout(binding = 2) readonly buffer Src2 { float res[]; };
++layout(binding = 3) readonly buffer Src3 { float dyn[]; };
++layout(binding = 4) writeonly buffer Dst { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint nb01; uint nb02;           // x strides, in floats
++    uint nb11;                      // w row stride
++    uint r_nb1; uint r_nb2;         // res strides
++    uint d_nb1; uint d_nb2;         // dyn strides
++    uint dst_nb1; uint dst_nb2;     // dst strides
++    uint nc; uint nr; uint n_t; uint n_s; uint n_per_head;
++    float scale;
++    uint x_off; uint w_off; uint r_off; uint d_off; uint dst_off;
++};
++
++void main() {
++    const uint i1 = gl_GlobalInvocationID.x;   // channel
++    const uint i2 = gl_WorkGroupID.y;          // token in the sequence
++    const uint i3 = gl_WorkGroupID.z;          // sequence
++
++    if (i1 >= nr || i2 >= n_t || i3 >= n_s) {
++        return;
++    }
++
++    const uint xb = x_off + i3*nb02 + i1*nb01 + i2;
++    const uint wb = w_off + i1*nb11;
++
++    float sum = 0.0;
++    [[unroll]] for (uint k = 0; k < 8; k++) {
++        if (k >= nc) break;
++        sum += x[xb + k]*w[wb + k];
++    }
++
++    if (APPLY_DYN) {
++        const uint db = d_off + (i1/n_per_head)*d_nb1 + (i2 + i3*n_t)*d_nb2;
++        [[unroll]] for (uint l = 0; l < 8; l++) {
++            if (l >= nc) break;
++            sum += x[xb + (nc - 1 - l)]*dyn[db + l];
++        }
++    }
++
++    const float r = res[r_off + i3*r_nb2 + i2*r_nb1 + i1];
++    dst[dst_off + i3*dst_nb2 + i2*dst_nb1 + i1] = (r + sum)*scale;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_split.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_split.comp
+new file mode 100644
+index 000000000..4b2e91646
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_split.comp
+@@ -0,0 +1,76 @@
++#version 450
++
++// flashnext: ggml_ssm_conv_res_split, one token per sequence:
++//   win = [past[c][0 .. nc-2], x[c]]
++//   dst[c, s] = scale*(x[c] + sum_k win[k]*w[c][k] + sum_l win[nc-1-l]*dyn[l, c/n_per_head, s])
++//   state[s][c*(nc-1) + k] = win[k + 1]   (written after this invocation's reads, so state may alias past)
++// Same order of operations as the unfused graph (conv, then the taps lag by lag, then the residual, then the scale).
++
++#extension GL_EXT_control_flow_attributes : require
++
++layout(constant_id = 0) const uint BLOCK_SIZE = 64;
++layout(constant_id = 1) const bool APPLY_DYN = false;
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer Src0 { float past[]; };
++layout(binding = 1) readonly buffer Src1 { float w[]; };
++layout(binding = 2) readonly buffer Src2 { float x[]; };
++layout(binding = 3) readonly buffer Src3 { float dyn[]; };
++layout(binding = 4) buffer State { float state[]; };
++layout(binding = 5) writeonly buffer Dst { float dst[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint p_nb1; uint p_nb2;   // past strides, in floats
++    uint w_nb1;               // weight row stride
++    uint x_nb2;               // x sequence stride
++    uint d_nb1; uint d_nb2;   // dyn strides
++    uint s_nb1;               // state sequence stride
++    uint dst_nb2;
++    uint nc; uint nr; uint n_s; uint n_per_head; uint has_state;
++    float scale;
++    uint p_off; uint w_off; uint x_off; uint d_off; uint s_off; uint dst_off;
++};
++
++void main() {
++    const uint i1 = gl_GlobalInvocationID.x;  // channel
++    const uint i3 = gl_WorkGroupID.z;         // sequence
++
++    if (i1 >= nr || i3 >= n_s) {
++        return;
++    }
++
++    float win[8];
++    const uint pb = p_off + i3*p_nb2 + i1*p_nb1;
++    [[unroll]] for (uint k = 0; k < 7; k++) {
++        if (k + 1 >= nc) break;
++        win[k] = past[pb + k];
++    }
++    const float xv = x[x_off + i3*x_nb2 + i1];
++    win[nc - 1] = xv;
++
++    const uint wb = w_off + i1*w_nb1;
++    float sum = 0.0;
++    [[unroll]] for (uint k = 0; k < 8; k++) {
++        if (k >= nc) break;
++        sum += win[k]*w[wb + k];
++    }
++
++    if (APPLY_DYN) {
++        const uint db = d_off + (i1/n_per_head)*d_nb1 + i3*d_nb2;
++        [[unroll]] for (uint l = 0; l < 8; l++) {
++            if (l >= nc) break;
++            sum += win[nc - 1 - l]*dyn[db + l];
++        }
++    }
++
++    dst[dst_off + i3*dst_nb2 + i1] = (xv + sum)*scale;
++
++    if (has_state != 0) {
++        const uint sb = s_off + i3*s_nb1 + i1*(nc - 1);
++        [[unroll]] for (uint k = 0; k < 7; k++) {
++            if (k + 1 >= nc) break;
++            state[sb + k] = win[k + 1];
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 991974174..2149211b8 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1043,7 +1043,7 @@ void process_shaders() {
+                                      "elu", "xielu", "sgn", "softplus", "step", "round", "ceil", "floor", "trunc"}) {
+             string_to_spv(op + "_" + t, "unary.comp", merge_maps(dict, {{"OP", "op_" + op}}));
+         }
+-        for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick"}) {
++        for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick", "situ"}) {
+             string_to_spv(op + "_" + t, op + ".comp", dict);
+         }
+         string_to_spv("log_" + t, "log.comp", dict);
+@@ -1300,6 +1300,16 @@ void process_shaders() {
+ #endif
+ 
+     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
++    string_to_spv("ssm_conv_res_f32", "ssm_conv_res.comp", {});
++    string_to_spv("ssm_conv_split_f32", "ssm_conv_split.comp", {});
++    string_to_spv("loop_gate_f32", "loop_gate.comp", {});
++    string_to_spv("loop_gate_mv_f32", "loop_gate_mv.comp", {});
++    string_to_spv("loop_prep_f32", "loop_prep.comp", {});
++    string_to_spv("depth_mix_f32", "depth_mix.comp", {});
++    string_to_spv("depth_score_f32", "depth_score.comp", {});
++    string_to_spv("depth_score_f32_subgroup", "depth_score.comp", {{"USE_SUBGROUP_ADD", "1"}});
++    string_to_spv("depth_mix_norm_f32", "depth_mix.comp", {{"NORM", "1"}});
++    string_to_spv("l2_norm_clip_f32", "l2_norm_clip.comp", {});
+ 
+     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 466f8cc38..fb8df453c 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1276,9 +1276,14 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+     "GEGLU_ERF",
+     "GEGLU_QUICK",
+     "SWIGLU_CLAMP",
++    "SITU",
++    "LOOP_GATE",
++    "LOOP_PREP",
++    "DEPTH_MIX",
++    "DEPTH_SCORE",
+ };
+ 
+-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
++static_assert(GGML_GLU_OP_COUNT == 12, "GGML_GLU_OP_COUNT != 12");
+ 
+ static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
+ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
+@@ -3150,6 +3155,219 @@ struct ggml_tensor * ggml_swiglu_oai(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_situ(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++        float                 beta,
++        float                 lb) {
++    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
++    ggml_set_op_params_f32(result, 2, beta);
++    ggml_set_op_params_f32(result, 3, lb);
++
++    return result;
++}
++
++struct ggml_tensor * ggml_loop_gate(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * f,
++        struct ggml_tensor  * g,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * msg) {
++    struct ggml_tensor * srcs[4] = { f, g, cur, msg };
++    for (int i = 0; i < 4; ++i) {
++        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && srcs[i]->nb[0] == sizeof(float));
++        GGML_ASSERT(srcs[i]->ne[0] == cur->ne[0] && srcs[i]->ne[1] == cur->ne[1] && srcs[i]->ne[2] == 1 && srcs[i]->ne[3] == 1);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_LOOP_GATE);
++    ggml_set_op_params_i32(result, 1, 0);
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = f;
++    result->src[1] = g;
++    result->src[2] = cur;
++    result->src[3] = msg;
++
++    return result;
++}
++
++static void ggml_depth_mix_check(struct ggml_tensor * cur, struct ggml_tensor * stack) {
++    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) && ggml_nrows(cur) == 1);
++    if (stack != NULL) {
++        GGML_ASSERT(stack->type == GGML_TYPE_F32 && stack->nb[0] == sizeof(float));
++        GGML_ASSERT(stack->ne[0] == cur->ne[0] && stack->ne[2] == 1 && stack->ne[3] == 1);
++    }
++}
++
++static struct ggml_tensor * ggml_depth_mix_scores_impl(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * query,
++        struct ggml_tensor  * stack,
++        float                 eps,
++        float                 scale,
++        bool                  gram) {
++    ggml_depth_mix_check(cur, stack);
++    GGML_ASSERT(query->type == GGML_TYPE_F32 && query->nb[0] == sizeof(float));
++    GGML_ASSERT(query->ne[0] == cur->ne[0] && query->ne[2] == 1 && query->ne[3] == 1);
++
++    const int64_t n_b = stack ? stack->ne[1] : 0;
++    // with gram: then the lower triangle of the states' Gram matrix, column n_q + s, row t <= s (cur unnormalized)
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_b + 2, query->ne[1] + (gram ? n_b + 1 : 0));
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_DEPTH_SCORE);
++    ggml_set_op_params_i32(result, 1, gram ? 1 : 0);
++    ggml_set_op_params_f32(result, 2, eps);
++    ggml_set_op_params_f32(result, 3, scale);
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = cur;
++    result->src[1] = query;
++    result->src[2] = stack;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_depth_mix_scores(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * query,
++        struct ggml_tensor  * stack,
++        float                 eps,
++        float                 scale) {
++    return ggml_depth_mix_scores_impl(ctx, cur, query, stack, eps, scale, false);
++}
++
++struct ggml_tensor * ggml_depth_mix_apply(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * scores,
++        struct ggml_tensor  * stack) {
++    ggml_depth_mix_check(cur, stack);
++    GGML_ASSERT(scores->type == GGML_TYPE_F32 && ggml_is_contiguous(scores));
++    GGML_ASSERT(scores->ne[0] == (stack ? stack->ne[1] : 0) + 2);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], scores->ne[1], 1);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_DEPTH_MIX);
++    ggml_set_op_params_i32(result, 1, 0);
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = cur;
++    result->src[1] = scores;
++    result->src[2] = stack;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_depth_mix_norm(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * query,
++        struct ggml_tensor  * stack,
++        float                 eps,
++        float                 scale,
++        struct ggml_tensor ** w,
++        int                   n_w,
++        float                 eps_norm) {
++    const int64_t n_q = query->ne[1];
++    const int64_t n_s = (stack ? stack->ne[1] : 0) + 1;
++    GGML_ASSERT(n_w == n_q && n_q >= 1 && n_q <= 3);
++    for (int i = 0; i < n_w; ++i) {
++        GGML_ASSERT(w[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(w[i]) && ggml_nelements(w[i]) == cur->ne[0]);
++    }
++
++    struct ggml_tensor * scores = ggml_depth_mix_scores_impl(ctx, cur, query, stack, eps, scale, true);
++    GGML_ASSERT(scores->ne[1] == n_q + n_s);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], n_q, 1);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_DEPTH_MIX);
++    ggml_set_op_params_i32(result, 1, 1);
++    ggml_set_op_params_f32(result, 2, eps_norm);
++    ggml_set_op_params_i32(result, 3, (int32_t) n_q);
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = cur;
++    result->src[1] = scores;
++    result->src[2] = stack;
++    for (int i = 0; i < n_w; ++i) {
++        result->src[3 + i] = w[i];
++    }
++
++    return result;
++}
++
++struct ggml_tensor * ggml_depth_mix(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * query,
++        struct ggml_tensor  * stack,
++        float                 eps,
++        float                 scale) {
++    return ggml_depth_mix_apply(ctx, cur, ggml_depth_mix_scores(ctx, cur, query, stack, eps, scale), stack);
++}
++
++struct ggml_tensor * ggml_loop_ctrl_prep(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * msg,
++        struct ggml_tensor  * w,
++        float                 eps) {
++    const int64_t n = cur->ne[0];
++    GGML_ASSERT(cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
++    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && w->nb[0] == sizeof(float));
++    GGML_ASSERT(msg->ne[0] == n && msg->ne[1] == cur->ne[1] && cur->ne[2] == 1 && msg->ne[2] == 1);
++    GGML_ASSERT(w->ne[0] == 2*n && w->ne[2] == 1);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[1], cur->ne[1]);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_LOOP_PREP);
++    ggml_set_op_params_i32(result, 1, 0);
++    ggml_set_op_params_f32(result, 2, eps);
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = cur;
++    result->src[1] = msg;
++    result->src[2] = w;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_loop_gate_mv(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * g,
++        struct ggml_tensor  * wf,
++        struct ggml_tensor  * wg,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * msg) {
++    const int64_t n = cur->ne[0];
++    const int64_t d = g->ne[0];
++    struct ggml_tensor * srcs[5] = { g, wf, wg, cur, msg };
++    for (int i = 0; i < 5; ++i) {
++        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && srcs[i]->nb[0] == sizeof(float) && srcs[i]->ne[2] == 1 && srcs[i]->ne[3] == 1);
++    }
++    GGML_ASSERT(wf->ne[0] == d && wf->ne[1] == n && wg->ne[0] == d && wg->ne[1] == n);
++    GGML_ASSERT(msg->ne[0] == n && msg->ne[1] == cur->ne[1] && g->ne[1] == cur->ne[1]);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, cur->ne[1]);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) GGML_GLU_OP_LOOP_GATE);
++    ggml_set_op_params_i32(result, 1, 1); // 1: the mat-vecs are in the op
++
++    result->op     = GGML_OP_GLU;
++    result->src[0] = g;
++    result->src[1] = wf;
++    result->src[2] = cur;
++    result->src[3] = msg;
++    result->src[4] = wg;
++
++    return result;
++}
++
+ struct ggml_tensor * ggml_swiglu_clamp(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+@@ -3307,6 +3525,36 @@ struct ggml_tensor * ggml_l2_norm_inplace(
+     return ggml_l2_norm_impl(ctx, a, eps, true);
+ }
+ 
++struct ggml_tensor * ggml_l2_norm_clip(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * w,
++        float                 thr,
++        struct ggml_tensor  * post) {
++    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float));
++    if (w) {
++        GGML_ASSERT(w->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && w->ne[0] == a->ne[0]);
++        GGML_ASSERT(a->ne[1] % w->ne[1] == 0 && a->ne[2] % w->ne[2] == 0 && w->ne[3] == 1);
++    }
++    if (post) {
++        GGML_ASSERT(post->type == GGML_TYPE_F32 && post->ne[0] == 1);
++        GGML_ASSERT(a->ne[1] % post->ne[1] == 0 && a->ne[2] % post->ne[2] == 0 && post->ne[3] == 1);
++    }
++    GGML_ASSERT(a->ne[3] == 1);
++
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
++
++    ggml_set_op_params_f32(result, 0, thr);
++    ggml_set_op_params_i32(result, 1, 1); // flashnext clip
++
++    result->op     = GGML_OP_L2_NORM;
++    result->src[0] = a;
++    result->src[1] = w;
++    result->src[2] = post;
++
++    return result;
++}
++
+ // ggml_prec
+ 
+ bool ggml_prec_set_acc(
+@@ -5825,6 +6073,78 @@ struct ggml_tensor * ggml_ssm_conv(
+     return result;
+ }
+ 
++// ggml_ssm_conv_res
++
++struct ggml_tensor * ggml_ssm_conv_res(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * sx,
++        struct ggml_tensor  * c,
++        struct ggml_tensor  * res,
++        struct ggml_tensor  * dyn,
++        float                 scale) {
++    struct ggml_tensor * result = ggml_ssm_conv(ctx, sx, c);
++
++    GGML_ASSERT(res && res->type == GGML_TYPE_F32 && ggml_are_same_shape(res, result));
++    GGML_ASSERT(res->nb[0] == sizeof(float));
++    if (dyn) {
++        const int64_t d_conv = c->ne[0];
++        GGML_ASSERT(dyn->type == GGML_TYPE_F32 && dyn->nb[0] == sizeof(float));
++        GGML_ASSERT(dyn->ne[0] == d_conv && dyn->ne[2] == result->ne[1]*result->ne[2] && dyn->ne[3] == 1);
++        GGML_ASSERT(result->ne[0] % dyn->ne[1] == 0);
++    }
++
++    const int32_t params[2] = { 0, 1 };
++    ggml_set_op_params(result, params, sizeof(params));
++    ggml_set_op_params_f32(result, 0, scale);
++
++    result->src[2] = res;
++    result->src[3] = dyn;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_ssm_conv_res_split(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * past,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * c,
++        struct ggml_tensor  * dyn,
++        struct ggml_tensor  * state,
++        float                 scale) {
++    const int64_t d_conv  = c->ne[0];
++    const int64_t d_inner = c->ne[1];
++    const int64_t n_s     = x->ne[2];
++
++    GGML_ASSERT(past->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
++    GGML_ASSERT(past->ne[0] == d_conv - 1 && past->ne[1] == d_inner && past->ne[2] == n_s && past->nb[0] == sizeof(float));
++    GGML_ASSERT(x->ne[0] == d_inner && x->ne[1] == 1 && x->nb[0] == sizeof(float));
++    GGML_ASSERT(c->nb[0] == sizeof(float));
++    if (dyn) {
++        GGML_ASSERT(dyn->type == GGML_TYPE_F32 && dyn->nb[0] == sizeof(float));
++        GGML_ASSERT(dyn->ne[0] == d_conv && dyn->ne[2] == n_s && dyn->ne[3] == 1);
++        GGML_ASSERT(d_inner % dyn->ne[1] == 0);
++    }
++    if (state) {
++        GGML_ASSERT(state->type == GGML_TYPE_F32 && state->nb[0] == sizeof(float));
++        GGML_ASSERT(state->ne[0] == (d_conv - 1)*d_inner && state->ne[1] == n_s);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, 1, n_s);
++
++    const int32_t params[2] = { 0, 2 };
++    ggml_set_op_params(result, params, sizeof(params));
++    ggml_set_op_params_f32(result, 0, scale);
++
++    result->op     = GGML_OP_SSM_CONV;
++    result->src[0] = past;
++    result->src[1] = c;
++    result->src[2] = x;
++    result->src[3] = dyn;
++    result->src[4] = state;
++
++    return result;
++}
++
+ // ggml_ssm_scan
+ 
+ struct ggml_tensor * ggml_ssm_scan(
+-- 
+2.43.0
+
