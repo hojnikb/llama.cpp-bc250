@@ -1,21 +1,28 @@
 # llama.cpp-bc250
 
-Patches for [llama.cpp](https://github.com/ggml-org/llama.cpp) that make the **AMD BC-250**
-(a mining board built around a cut-down PlayStation 5 APU: RDNA1 gfx1013 GPU, 6-core
-Zen 2, 16 GB of memory shared by CPU and GPU) run big Mixture-of-Experts models that do not fit in its memory, and run some
-smaller models faster.
+*Running a 70 GiB model on a 16 GB crypto-mining board, because nobody said we couldn't.*
 
-The main target is **Qwen3.8 Flash-Next** (qwen4exp, 125B parameters, 512 experts per
-layer; the IQ3_XXS GGUF is 70 GiB). Its routed experts stay in the GGUF on the NVMe drive
-and stream through a GPU expert cache, while everything else runs on the GPU. The same
-works for other MoE models of the Qwen 3.5–4 family.
+The **AMD BC-250** is a mining board built around a cut-down PlayStation 5 APU: an RDNA1
+GPU (gfx1013), a 6-core Zen 2, and 16 GB of memory that CPU and GPU share, often not very
+politely. It was designed to mine cryptocurrency, retired from that line of work, and can
+now be bought for less than a nice dinner. These are patches for
+[llama.cpp](https://github.com/ggml-org/llama.cpp) that put it to work on large language
+models instead.
 
-The build drops into **Unsloth Studio** as its custom llama.cpp folder, and it is a normal
-llama.cpp otherwise: models that fit run exactly as upstream runs them.
+The headline act is **Qwen3.8 Flash-Next**: 125 billion parameters, 512 experts per
+layer, and a 70 GiB GGUF at IQ3_XXS. That is about four and a half times the board's
+memory, which would normally end the conversation. Here, the routed experts stay on the
+NVMe drive and get called up through a GPU expert cache when a token needs them, the way
+a small restaurant keeps the popular dishes warm and the rest in the freezer.
+Everything else runs on the GPU. Other MoE models of the Qwen 3.5–4 family work the same
+way.
+
+The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
+model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
 ## Results on the board
 
-Qwen3.8 Flash-Next IQ3_XXS on one BC-250 (Vulkan, RADV Mesa 26.3, NVMe), decode speed in
+Qwen3.8 Flash-Next IQ3_XXS on one BC-250 (Vulkan, RADV Mesa 26.3, NVMe). Decode speed in
 tokens per second for three 128-token chat replies, with the GPU governor in charge:
 
 | preset | tok/s | KL divergence to all experts |
@@ -25,15 +32,18 @@ tokens per second for three 128-token chat replies, with the GPU governor in cha
 | `quality --moe-cache-aware 4` | 6.2 / 6.8 / 7.5 | 0.18 |
 | `quality` (4–8 experts per token) | 3.3 / 3.5 / 3.9 | 0.10 |
 
-Prompts run at 15–24 tok/s for short chats and up to ~70 tok/s for long ones. Before these
-patches, upstream llama.cpp's own expert uploads gave 1.5–2.4 tok/s on the same board.
-The `fast` and `quality` rows were measured with the clock pinned at 2000 MHz (rev 23).
-The rest were measured under the governor with `--gpu-boost`, which gets the same speed
-as the pinned clock (rev 26).
+Prompts go in at 15–24 tok/s for short chats and up to ~70 tok/s for long ones. Before
+these patches, upstream's own expert uploads managed 1.5–2.4 tok/s on the same board, a
+pace best described as "contemplative". The `fast` and `quality` rows were measured with
+the clock pinned at 2000 MHz (rev 23); the rest under the governor with `--gpu-boost`,
+which gets the same speed as the pinned clock (rev 26).
 
-The patches also add fused Vulkan ops for Inkling-2-Mini: 61 tok/s decode, of which the
-fused depth mix alone gives +8%. Qwen3.8-27B runs at stock speed (~23 tok/s). Both were
-measured on revisions built on b13019.
+The KL divergence column is how far each preset's answers drift from the full model's.
+Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.
+
+Inkling-2-Mini also gets fused Vulkan ops: 61 tok/s decode, of which the fused depth mix
+alone gives +8%. Qwen3.8-27B runs at stock speed (~23 tok/s), because some things are
+already fine. Both were measured on revisions built on b13019.
 
 ## Quick start
 
@@ -43,11 +53,13 @@ cd llama.cpp-bc250
 ./build.sh                      # clones llama.cpp b13190, applies the patches, builds
 ```
 
-The finished folder is `dist/llama.cpp-bc250`: the llama.cpp binaries and libraries, plus
-the benchmark scripts. `./build.sh --ref latest` tries the newest llama.cpp release.
-`./build.sh --help` lists the other options.
+Now make a coffee: the Vulkan shaders take a while to compile. The result lands in
+`dist/llama.cpp-bc250`, holding the llama.cpp binaries and libraries plus the benchmark
+scripts. `./build.sh --ref latest` tries the newest llama.cpp release instead; if the
+patches no longer apply there, the script says so and points you back to the tested one.
+`./build.sh --help` lists the rest.
 
-Build requirements:
+What the build needs:
 
 | distribution | packages |
 |---|---|
@@ -58,12 +70,12 @@ Build requirements:
 ### Unsloth Studio
 
 Point Studio → Settings → llama.cpp → custom folder at `dist/llama.cpp-bc250`, or set
-`UNSLOTH_LLAMA_CPP_PATH`. Load the model as usual. A MoE model that does not fit switches
-to NVMe mode with the `balanced` preset by itself.
+`UNSLOTH_LLAMA_CPP_PATH`. Load the model as usual. A MoE model that does not fit notices
+by itself, switches to NVMe mode and picks the `balanced` preset. No paperwork.
 
-To pick another preset, add it to the model's extra llama-server arguments, with each
-flag and each value as a separate entry: `--moe-preset` `fast`. You can also set it as an
-environment variable: `LLAMA_ARG_MOE_PRESET=quality`.
+To pick another preset, add it to the model's extra llama-server arguments, with the flag
+and the value as separate entries: `--moe-preset` `fast`. Or set it once for every model
+as an environment variable: `LLAMA_ARG_MOE_PRESET=quality`.
 
 ### Without Studio
 
@@ -74,37 +86,40 @@ cd dist/llama.cpp-bc250
 
 ## What the patches add
 
-- **NVMe mode** (`--nvme-mode auto|on|off`). This mode starts by itself for a MoE model
+- **NVMe mode** (`--nvme-mode auto|on|off`). It switches on by itself for a MoE model
   whose experts do not fit:
   - every layer runs on the GPU;
   - the routed experts are read from the GGUF with `O_DIRECT` into a GPU expert cache;
-  - the cache is sized from the memory that is free.
-- **Presets** `fast`, `balanced` and `quality` (`--moe-preset`):
-  - **Dynamic K:** the experts per token are cut once their router weight reaches a share
-    of the model's top-K weight.
-  - **Cache-aware routing:** the 4th and later experts are skipped if they are not
-    already in the cache.
-  - **Caps:** each preset sets a context cap and a thinking cap.
+  - the cache is sized from the memory that is actually free.
+- **Presets** `fast`, `balanced` and `quality` (`--moe-preset`), for choosing how many
+  corners get cut:
+  - **Dynamic K:** a token stops recruiting experts once their router weight reaches a
+    share of the model's top-K weight.
+  - **Cache-aware routing:** the 4th and later experts are skipped if they aren't already
+    in the cache. If they weren't home, they don't get a call.
+  - **Caps:** each preset sets a context cap and a thinking cap, so the model doesn't
+    deliberate for 4,000 tokens over "hi".
 - **I/O engine:**
   - staged uploads through pinned memory;
   - read-ahead of the next layer's predicted experts;
-  - the next GPU submission is recorded while the expert reads run.
-- **Elastic expert cache:** the cache gives memory back when MemAvailable runs low and
-  takes it again later. It uses Vulkan sparse buffers, so the GPU and the system can
-  share the 16 GB without running out of memory.
-- **GPU clock boost:** while the model computes, the build asks
-  [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) for its
-  performance mode over D-Bus, and hands the clock back between requests.
-  - Flash-Next keeps the GPU busy only about 13% of a token. Without the boost, the
-    governor holds it near 600 MHz, and decoding is about 25% slower.
-  - The governor needs `dbus.enabled = true`. Without the governor, the boost stays off.
-- **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that
-  have an MTP head, such as Qwen4-35B-A3B.
+  - the next GPU submission is recorded while the expert reads are still running.
+- **Elastic expert cache.** When the rest of the system needs memory, the cache gives
+  some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
+  Linux can share the 16 GB without either of them calling the out-of-memory killer.
+- **GPU clock boost.** Flash-Next keeps the GPU busy only about 13% of each token, in short
+  bursts between disk reads. [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)
+  reasonably concludes nothing is happening and naps at about 600 MHz, which makes
+  decoding roughly 25% slower.
+  - While the model computes, the build asks the governor over D-Bus for its performance
+    mode, and hands the clock back between requests.
+  - The governor needs `dbus.enabled = true`. Without the governor the boost stays off.
+- **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
+  with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
-  convolution and the l2-norm clip, as single Vulkan ops.
+  convolution and the l2-norm clip, each as a single Vulkan op.
 
 Every option, its default and the measurements behind it are in
-[docs/technical.md](docs/technical.md). The history is in [CHANGELOG.md](CHANGELOG.md).
+[docs/technical.md](docs/technical.md). The full saga is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Applying the patches yourself
 
@@ -120,13 +135,15 @@ The three patches:
 2. **llama:** the expert cache, the graph and the models.
 3. **common/tools:** the launcher and the options.
 
-Apply them together. They are made for Vulkan. On CUDA they replace upstream's in-graph
-expert-cache lookup with this project's cache, so CUDA users should stay on upstream.
+Apply them together; they aren't designed to be served à la carte. They are made for
+Vulkan. On CUDA they replace upstream's in-graph expert-cache lookup with this project's
+cache, so CUDA users are better off staying on upstream.
 
 ## Measuring
 
-`scripts/` holds the benchmarks used to make every default a measured one; they are
-copied into the built folder:
+`scripts/` holds the benchmarks behind every default. A setting becomes a default only
+after the board has measured it as a win: no vibes. The scripts are copied into the
+built folder.
 
 - `fn-rev27-test.sh` is the current regression test, about 45 minutes. It packs its
   results into one archive.
@@ -135,10 +152,12 @@ copied into the built folder:
 
 ## Status
 
-This project is built and tested on one board: a BC-250, CachyOS, RADV Mesa 26.3 and
-cyan-skillfish-governor. Changes are made only after a board measurement shows a win.
+This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
+26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
+board.
 
-These are not official llama.cpp or AMD releases.
+These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
+and the board has not been asked how it feels about any of this.
 
 ## License
 
