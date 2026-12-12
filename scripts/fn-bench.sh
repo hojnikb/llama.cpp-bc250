@@ -25,6 +25,8 @@ out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
 n_gen=${FN_BENCH_NGEN:-128}
 . "$here/fn-common.sh"
+# rev 29.2: --moe-mirror auto is the default; the rows here use a copy on another drive only where they say so
+export LLAMA_ARG_MOE_MIRROR=${LLAMA_ARG_MOE_MIRROR:-off}
 fn_protect
 fn_watchdog "$here" "$out.watchdog"
 
@@ -381,6 +383,21 @@ rev28)
     esac
     shopt -u nullglob
     copies=()
+    if [ -z "${FN_MIRROR:-}" ]; then
+        # rev 29.2: as --moe-mirror auto does, look for the copy on the mounted USB drives (<drive>/models, its
+        # subfolders, the drive's top folder)
+        want=$(basename "${shards[0]}"); want_size=$(stat -L -c %s "${shards[0]}" 2>/dev/null || echo 0)
+        while read -r tgt src; do
+            case "$src" in /dev/*) ;; *) continue ;; esac
+            tgt=$(printf '%b' "$tgt")
+            readlink -f "/sys/class/block/$(basename "$src")" 2>/dev/null | grep -q /usb || continue
+            for d in "$tgt/models" "$tgt"/models/*/ "$tgt"; do
+                d=${d%/}
+                if [ -f "$d/$want" ] && [ "$(stat -c %s "$d/$want")" = "$want_size" ]; then FN_MIRROR=$d; break 2; fi
+            done
+        done < <(findmnt -rn -o TARGET,SOURCE 2>/dev/null)
+        [ -n "${FN_MIRROR:-}" ] && echo "# copy found on a USB drive: $FN_MIRROR"
+    fi
     if [ -n "${FN_MIRROR:-}" ]; then
         for f in "${shards[@]}"; do copies+=( "$FN_MIRROR/$(basename "$f")" ); done
     fi

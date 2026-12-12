@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # fn-rev28-test.sh - does a second drive help? (rev 28, --moe-mirror)
 #
-#   FN_MIRROR=/mnt/usb/flash-next ./fn-rev28-test.sh
+#   ./fn-rev28-test.sh                                # rev 29.2: finds the copy on a USB drive (<drive>/models)
+#   FN_MIRROR=/mnt/usb/flash-next ./fn-rev28-test.sh  # or names its folder
 #
 # FN_MIRROR is a folder on the second drive (e.g. an NVMe SSD in a USB 3 enclosure) holding copies of the model's GGUF
 # files under the same names:

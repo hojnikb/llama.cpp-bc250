@@ -1,4 +1,4 @@
-From b153964c79bc8918f41b5014a10c7e10afd3467c Mon Sep 17 00:00:00 2001
+From 77eb4b5bedd5e1946886fab48edad39014036394 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 2/3] llama: flashnext NVMe expert streaming for big MoE models
@@ -9,11 +9,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  include/llama.h            |   24 +
- src/llama-context.cpp      |  158 +-
+ src/llama-context.cpp      |  161 +-
  src/llama-cparams.h        |   21 +
  src/llama-graph.cpp        |  186 ++-
  src/llama-graph.h          |   10 +
- src/llama-mmap.cpp         |  183 ++
+ src/llama-mmap.cpp         |  334 ++++
  src/llama-mmap.h           |   12 +
  src/llama-model-loader.cpp |   51 +
  src/llama-model.cpp        |    3 +-
@@ -21,7 +21,7 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
  src/llama-moe-cache.h      |   76 +-
  src/models/inkling2.cpp    |  191 ++-
  src/models/models.h        |    9 +-
- 13 files changed, 3002 insertions(+), 1127 deletions(-)
+ 13 files changed, 3156 insertions(+), 1127 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
 index b4a6ee628..ef9fafa03 100644
@@ -66,7 +66,7 @@ index b4a6ee628..ef9fafa03 100644
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 802516be1..6dac14eb3 100644
+index 802516be1..5c855ef9b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -366,6 +366,71 @@ llama_context::llama_context(
@@ -141,7 +141,7 @@ index 802516be1..6dac14eb3 100644
      // resolved after flash attention, see resolve_fused_ops()
      {
          cparams.fused_kv_rows = false;
-@@ -606,7 +671,59 @@ llama_context::llama_context(
+@@ -606,7 +671,62 @@ llama_context::llama_context(
          }
  
          if (cparams.moe_cache_size > 0) {
@@ -163,13 +163,16 @@ index 802516be1..6dac14eb3 100644
 +            moe_cache = std::make_shared<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, el);
 +            if (!model.no_alloc()) {
 +                // rev 28: --moe-mirror DIR, copies of the model files on another drive, read by extra I/O threads
++                // rev 29.2: "auto" looks for copies on mounted USB drives (<mount>/models), "off" = none; the threads
++                // start only if a usable copy was found
 +                const char * em  = getenv("FLASHNEXT_MIRROR");
 +                const char * dir = em ? em : params.moe_mirror;
 +                int32_t n_mirror = 0;
-+                if (dir != nullptr && *dir) {
-+                    llama_mmap_set_mirror(dir);
-+                    const char * et = getenv("FLASHNEXT_MIRROR_THREADS");
-+                    n_mirror = et ? std::max(0, atoi(et)) : std::max(1, params.moe_mirror_threads);
++                if (dir != nullptr && *dir && strcmp(dir, "off") != 0 && strcmp(dir, "none") != 0) {
++                    if (llama_mmap_set_mirror(dir) > 0) {
++                        const char * et = getenv("FLASHNEXT_MIRROR_THREADS");
++                        n_mirror = et ? std::max(0, atoi(et)) : std::max(1, params.moe_mirror_threads);
++                    }
 +                }
 +                moe_cache->set_io(cparams.moe_io_threads, cparams.moe_io_mode, n_mirror);
 +            }
@@ -202,7 +205,7 @@ index 802516be1..6dac14eb3 100644
          }
  
          sched_reserve();
-@@ -959,6 +1076,9 @@ void llama_context::synchronize() {
+@@ -959,6 +1079,9 @@ void llama_context::synchronize() {
      }
  
      ggml_backend_sched_synchronize(sched.get());
@@ -212,7 +215,7 @@ index 802516be1..6dac14eb3 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -2417,6 +2537,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2417,6 +2540,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -222,7 +225,7 @@ index 802516be1..6dac14eb3 100644
          const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
  
          if (!res) {
-@@ -3258,6 +3381,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3258,6 +3384,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          st.ids = ids;
      }
  
@@ -236,7 +239,7 @@ index 802516be1..6dac14eb3 100644
      // group consecutive experts and copy them together
      for (int64_t first = 0; first < n_expert; ) {
          if (!st.used[first]) {
-@@ -3277,8 +3407,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3277,8 +3410,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                  e++;
                  continue;
              }
@@ -247,7 +250,7 @@ index 802516be1..6dac14eb3 100644
              }
              e   += n;
              next = e;
-@@ -3288,15 +3418,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3288,15 +3421,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t offset  = next*expert_size;
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
@@ -266,7 +269,7 @@ index 802516be1..6dac14eb3 100644
      }
  
      return true;
-@@ -4505,6 +4634,21 @@ llama_context_params llama_context_default_params() {
+@@ -4505,6 +4637,21 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -592,10 +595,10 @@ index 1b257592a..d7b2305ed 100644
          llm_graph_input_rs * inp,
          const llama_ubatch & ubatch,
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 5f158b6af..1ebe1b373 100644
+index 5f158b6af..6ac861aba 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
-@@ -9,6 +9,9 @@
+@@ -9,12 +9,18 @@
  #include <stdexcept>
  #include <cerrno>
  #include <algorithm>
@@ -605,7 +608,16 @@ index 5f158b6af..1ebe1b373 100644
  
  #ifdef __has_include
      #if __has_include(<unistd.h>)
-@@ -703,9 +706,168 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
+         #include <unistd.h>
+         #include <fcntl.h>
+         #include <sys/stat.h>
++        #include <sys/sysmacros.h>
++        #include <dirent.h>
++        #include <climits>
+         #if defined(_POSIX_MAPPED_FILES)
+             #include <sys/mman.h>
+         #endif
+@@ -703,9 +709,316 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
  }
  #endif
  
@@ -653,6 +665,115 @@ index 5f158b6af..1ebe1b373 100644
 +    return true;
 +}
 +
++// rev 29.2 (--moe-mirror auto): the mounted USB drives other than the model's, as /sys/dev/block says
++// (a partition's sysfs path runs through its USB controller); FUSE mounts (ntfs-3g, exfat-fuse) are found by their device
++static bool fn_dev_is_usb(dev_t dev) {
++    char p[64];
++    snprintf(p, sizeof(p), "/sys/dev/block/%u:%u", (unsigned) major(dev), (unsigned) minor(dev));
++    char rp[PATH_MAX];
++    return realpath(p, rp) != nullptr && strstr(rp, "/usb") != nullptr;
++}
++
++static std::string fn_unescape_mount(const std::string & in) {
++    std::string out;
++    for (size_t i = 0; i < in.size(); ++i) {
++        if (in[i] == '\\' && i + 3 < in.size() && isdigit((unsigned char) in[i + 1])) {
++            out += (char) strtol(in.substr(i + 1, 3).c_str(), nullptr, 8);
++            i += 3;
++        } else {
++            out += in[i];
++        }
++    }
++    return out;
++}
++
++struct fn_usb_mount { std::string dir, source; };
++
++static std::vector<fn_usb_mount> fn_usb_mounts(dev_t model_dev) {
++    std::vector<fn_usb_mount> res;
++    // FLASHNEXT_MIRROR_AUTO_ROOTS=dir[:dir...]: these folders count as the top folders of other drives (a second internal
++    // drive, or a test); the USB check is skipped for them
++    if (const char * roots = getenv("FLASHNEXT_MIRROR_AUTO_ROOTS"); roots != nullptr && *roots) {
++        std::string r = roots;
++        size_t pos = 0;
++        while (pos <= r.size()) {
++            const size_t c = std::min(r.find(':', pos), r.size());
++            const std::string d = r.substr(pos, c - pos);
++            struct stat sd {};
++            if (!d.empty() && stat(d.c_str(), &sd) == 0 && sd.st_dev != model_dev) {
++                res.push_back({ d, "FLASHNEXT_MIRROR_AUTO_ROOTS" });
++            }
++            pos = c + 1;
++        }
++        return res;
++    }
++    FILE * f = fopen("/proc/self/mounts", "r");
++    if (f == nullptr) {
++        return res;
++    }
++    char line[8192];
++    while (fgets(line, sizeof(line), f)) {
++        char src[4096], dir[4096];
++        if (sscanf(line, "%4095s %4095s", src, dir) != 2 || strncmp(src, "/dev/", 5) != 0) {
++            continue;
++        }
++        const std::string d = fn_unescape_mount(dir);
++        const std::string sname = fn_unescape_mount(src);
++        struct stat sd {}, ss {};
++        if (stat(d.c_str(), &sd) != 0 || sd.st_dev == model_dev) {
++            continue;
++        }
++        const bool usb = fn_dev_is_usb(sd.st_dev) || (stat(sname.c_str(), &ss) == 0 && S_ISBLK(ss.st_mode) && fn_dev_is_usb(ss.st_rdev));
++        if (!usb) {
++            continue;
++        }
++        bool dup = false;
++        for (const auto & m : res) {
++            dup = dup || m.dir == d;
++        }
++        if (!dup) {
++            res.push_back({ d, sname });
++        }
++    }
++    fclose(f);
++    return res;
++}
++
++// the folders that may hold a copy: DIR, or (auto) <mount>/models, its subfolders one level down, and <mount> itself
++static std::vector<std::pair<std::string, std::string>> fn_mirror_dirs(dev_t model_dev, std::vector<std::string> & looked) {
++    std::vector<std::pair<std::string, std::string>> dirs; // folder, where (for the log)
++    if (fn_mirror_dir != "auto") {
++        dirs.emplace_back(fn_mirror_dir, "");
++        return dirs;
++    }
++    for (const auto & m : fn_usb_mounts(model_dev)) {
++        const std::string base = m.dir == "/" ? "" : m.dir;
++        const std::string models = base + "/models";
++        looked.push_back(models);
++        dirs.emplace_back(models, m.source);
++        if (DIR * dp = opendir(models.c_str())) {
++            std::vector<std::string> subs;
++            while (struct dirent * e = readdir(dp)) {
++                if (e->d_name[0] == '.') {
++                    continue;
++                }
++                const std::string sub = models + "/" + e->d_name;
++                struct stat st {};
++                if (stat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
++                    subs.push_back(sub);
++                }
++            }
++            closedir(dp);
++            std::sort(subs.begin(), subs.end());
++            for (const auto & sub : subs) {
++                dirs.emplace_back(sub, m.source);
++            }
++        }
++        dirs.emplace_back(m.dir, m.source);
++    }
++    return dirs;
++}
++
 +int fn_mirror_open(int fd, const std::string & name) {
 +    // rev 29: the copy has the name the model was opened with. The Hugging Face cache links snapshots/<rev>/<name>.gguf
 +    // to blobs/<sha256>, so the resolved path (/proc/self/fd) has the blob's name; it is the fallback
@@ -675,68 +796,107 @@ index 5f158b6af..1ebe1b373 100644
 +    } else {
 +        snprintf(path, sizeof(path), "%s", name.c_str());
 +    }
-+    if (bases.empty()) {
++    struct stat sm {};
++    if (bases.empty() || fstat(fd, &sm) != 0) {
 +        return -1;
 +    }
-+    std::string copy;
-+    int fd_plain = -1;
-+    for (const auto & bn : bases) {
-+        copy = fn_mirror_dir + "/" + bn;
-+        fd_plain = open(copy.c_str(), O_RDONLY | O_CLOEXEC);
-+        if (fd_plain >= 0) {
++    const char * base = bases[0].c_str();
++    const bool autodetect = fn_mirror_dir == "auto";
++    std::vector<std::string> looked;
++    const auto dirs = fn_mirror_dirs(sm.st_dev, looked);
++
++    for (const auto & [dir, where] : dirs) {
++        for (const auto & bn : bases) {
++            const std::string copy = dir + "/" + bn;
++            struct stat sc {};
++            if (stat(copy.c_str(), &sc) != 0 || !S_ISREG(sc.st_mode) || (autodetect && sc.st_size != sm.st_size)) {
++                continue;
++            }
++            const int fd_plain = open(copy.c_str(), O_RDONLY | O_CLOEXEC);
++            if (fd_plain < 0) {
++                continue;
++            }
++            std::string why;
++            const bool same = fn_mirror_same(fd, fd_plain, why);
++            posix_fadvise(fd_plain, 0, 0, POSIX_FADV_DONTNEED);
++            close(fd_plain);
++            if (!same) {
++                LLAMA_LOG_WARN("%s: flashnext mirror: %s is not the same file as %s: %s; not used\n", __func__, copy.c_str(), path, why.c_str());
++                continue;
++            }
++            // rev 29.1: say why a copy is not used (e.g. a FUSE file system such as ntfs-3g without O_DIRECT), and try one read
++            const int fd_m = open(copy.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
++            if (fd_m < 0) {
++                LLAMA_LOG_WARN("%s: flashnext mirror: cannot open %s with O_DIRECT (%s); not used. Put the copy on ext4, xfs or "
++                    "btrfs, or mount NTFS with the kernel's ntfs3 driver instead of ntfs-3g\n", __func__, copy.c_str(), strerror(errno));
++                continue;
++            }
++            void * probe = nullptr;
++            if (posix_memalign(&probe, 4096, 1u << 20) == 0) {
++                const ssize_t r = pread(fd_m, probe, 1u << 20, 0);
++                const int err = errno;
++                free(probe);
++                if (r <= 0) {
++                    LLAMA_LOG_WARN("%s: flashnext mirror: an O_DIRECT read of %s failed (%s); not used. Put the copy on ext4, xfs or "
++                        "btrfs, or mount NTFS with the kernel's ntfs3 driver instead of ntfs-3g\n", __func__, copy.c_str(), r < 0 ? strerror(err) : "end of file");
++                    close(fd_m);
++                    continue;
++                }
++            }
++            if (autodetect) {
++                LLAMA_LOG_INFO("%s: flashnext mirror: %s also read from %s (USB drive %s, found by --moe-mirror auto)\n", __func__, base, copy.c_str(), where.c_str());
++            } else {
++                LLAMA_LOG_INFO("%s: flashnext mirror: %s also read from %s\n", __func__, base, copy.c_str());
++            }
++            return fd_m;
++        }
++        if (!autodetect) {
 +            break;
 +        }
 +    }
-+    const char * base = bases[0].c_str();
-+    if (fd_plain < 0) {
-+        LLAMA_LOG_WARN("%s: flashnext mirror: no copy of %s in %s (%s)\n", __func__, base, fn_mirror_dir.c_str(), strerror(errno));
-+        return -1;
-+    }
-+    std::string why;
-+    const bool same = fn_mirror_same(fd, fd_plain, why);
-+    posix_fadvise(fd_plain, 0, 0, POSIX_FADV_DONTNEED);
-+    close(fd_plain);
-+    if (!same) {
-+        LLAMA_LOG_WARN("%s: flashnext mirror: %s is not the same file as %s: %s; not used\n", __func__, copy.c_str(), path, why.c_str());
-+        return -1;
-+    }
-+    // rev 29: say why a copy is not used (e.g. a FUSE file system such as ntfs-3g without O_DIRECT), and try one read
-+    const int fd_m = open(copy.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-+    if (fd_m < 0) {
-+        LLAMA_LOG_WARN("%s: flashnext mirror: cannot open %s with O_DIRECT (%s); not used. Put the copy on ext4, xfs or "
-+            "btrfs, or mount NTFS with the kernel's ntfs3 driver instead of ntfs-3g\n", __func__, copy.c_str(), strerror(errno));
-+        return -1;
-+    }
-+    void * probe = nullptr;
-+    if (posix_memalign(&probe, 4096, 1u << 20) == 0) {
-+        const ssize_t r = pread(fd_m, probe, 1u << 20, 0);
-+        const int err = errno;
-+        free(probe);
-+        if (r <= 0) {
-+            LLAMA_LOG_WARN("%s: flashnext mirror: an O_DIRECT read of %s failed (%s); not used. Put the copy on ext4, xfs or "
-+                "btrfs, or mount NTFS with the kernel's ntfs3 driver instead of ntfs-3g\n", __func__, copy.c_str(), r < 0 ? strerror(err) : "end of file");
-+            close(fd_m);
-+            return -1;
++    if (autodetect) {
++        if (looked.empty()) {
++            LLAMA_LOG_INFO("%s: flashnext mirror: auto: no USB drive is mounted, %s is read from its own drive only\n", __func__, base);
++        } else {
++            std::string l;
++            for (const auto & d : looked) {
++                l += (l.empty() ? "" : ", ") + d;
++            }
++            LLAMA_LOG_INFO("%s: flashnext mirror: auto: no copy of %s on a USB drive (looked in %s, its subfolders and the drive's top folder)\n", __func__, base, l.c_str());
 +        }
++    } else {
++        LLAMA_LOG_WARN("%s: flashnext mirror: no usable copy of %s in %s\n", __func__, base, fn_mirror_dir.c_str());
 +    }
-+    LLAMA_LOG_INFO("%s: flashnext mirror: %s also read from %s\n", __func__, base, copy.c_str());
-+    return fd_m;
++    return -1;
 +}
 +#endif
 +}
 +
-+void llama_mmap_set_mirror(const char * dir) {
++int32_t llama_mmap_set_mirror(const char * dir) {
 +    std::lock_guard<std::mutex> lock(fn_mapped_mutex);
 +    fn_mirror_dir = dir ? dir : "";
 +    while (fn_mirror_dir.size() > 1 && fn_mirror_dir.back() == '/') {
 +        fn_mirror_dir.pop_back();
 +    }
++    int32_t n_copies = 0;
 +    for (auto & f : fn_mapped_files) {
 +        if (f.fd_mirror >= 0) {
 +            close(f.fd_mirror);
 +        }
-+        f.fd_mirror = -2; // looked up again on the next read
++        f.fd_mirror = -2;
++#if defined(__linux__) && defined(O_DIRECT)
++        // rev 29.2: look the copies up now, so that the mirror threads start only if there is one
++        if (!fn_mirror_dir.empty()) {
++            if (f.fd_direct == -2) {
++                const std::string path = "/proc/self/fd/" + std::to_string(f.fd);
++                f.fd_direct = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
++            }
++            f.fd_mirror = f.fd_direct < 0 ? -1 : fn_mirror_open(f.fd, f.name);
++            n_copies += f.fd_mirror >= 0;
++        }
++#endif
 +    }
++    return n_copies;
 +}
 +
 +bool llama_mmap_find(const void * addr, size_t size, llama_mmap_file_ref & ref) {
@@ -774,7 +934,7 @@ index 5f158b6af..1ebe1b373 100644
  
      impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
          size = file->size();
-@@ -724,6 +886,11 @@ struct llama_mmap::impl {
+@@ -724,6 +1037,11 @@ struct llama_mmap::impl {
          if (addr == MAP_FAILED) {
              throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
          }
@@ -786,7 +946,7 @@ index 5f158b6af..1ebe1b373 100644
  
          // page-aligned madvise over [beg, end), clamped to the file
          auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
-@@ -805,6 +972,22 @@ struct llama_mmap::impl {
+@@ -805,6 +1123,22 @@ struct llama_mmap::impl {
      }
  
      ~impl() {
@@ -810,7 +970,7 @@ index 5f158b6af..1ebe1b373 100644
              if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                  LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
 diff --git a/src/llama-mmap.h b/src/llama-mmap.h
-index 6f2645ead..13512f6b5 100644
+index 6f2645ead..8bf9867f9 100644
 --- a/src/llama-mmap.h
 +++ b/src/llama-mmap.h
 @@ -66,6 +66,18 @@ private:
@@ -827,7 +987,7 @@ index 6f2645ead..13512f6b5 100644
 +};
 +bool llama_mmap_find(const void * addr, size_t size, llama_mmap_file_ref & ref);
 +// rev 28: a folder with copies of the model files on another drive; empty = off. Each copy is checked once.
-+void llama_mmap_set_mirror(const char * dir);
++int32_t llama_mmap_set_mirror(const char * dir); // rev 29.2: returns the number of model files with a usable copy; "auto" = USB drives
 +
  struct llama_mlock {
      llama_mlock();

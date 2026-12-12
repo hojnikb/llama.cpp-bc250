@@ -5,6 +5,26 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 29.2 — the second drive finds itself (2026-12-12)
+- `--moe-mirror auto` is the new default. At start it looks at the mounted USB drives other
+  than the model's, in this order:
+  1. `<drive>/models`;
+  2. its subfolders, one level down;
+  3. the drive's top folder.
+
+  It looks for files with the model's file names and sizes. Each find is checked like an
+  explicit folder: content samples, then an O_DIRECT read.
+  - `--moe-mirror DIR` still names a folder. `--moe-mirror off` turns the mirror off.
+  - `FLASHNEXT_MIRROR_AUTO_ROOTS=dir:dir` treats other folders as drives (a second internal
+    drive), skipping the USB check.
+- The mirror I/O threads start only when a usable copy was found, so without a USB drive
+  nothing changes.
+- `fn-bench.sh` turns the mirror off for every row that does not ask for it
+  (`LLAMA_ARG_MOE_MIRROR=off`). `fn-rev28-test.sh` finds the copy on a USB drive by itself,
+  so `FN_MIRROR` is now optional.
+- This is a default the board has not measured yet. It is only active when a copy is
+  plugged in. `fn-rev28-test.sh` on the ext4 drive decides whether it stays.
+
 ## rev 29.1 — the second drive, fixed (2026-12-12)
 - `--moe-mirror` never read the copy when the model came from the Hugging Face cache. That
   cache links `snapshots/<rev>/<name>.gguf` to `blobs/<sha256>`, and rev 28 looked for the

@@ -146,6 +146,9 @@ cd dist/llama.cpp-bc250
   on another drive, for example an NVMe SSD in a USB 3 enclosure. Extra I/O threads then
   read experts from both drives at once, so the model is fetched from two freezers instead of
   one.
+  - Since rev 29.2 you don't even have to point at it: put the GGUFs in a `models` folder
+    on the USB drive and `--moe-mirror auto` (the default) finds them. `--moe-mirror off`
+    turns that off.
   - Each copy is checked against the original before it is used.
   - Whether it helps depends on whether the two drives really have separate paths.
     `scripts/fn-disk-test.py` measures that in a minute, and `fn-rev28-test.sh` measures
