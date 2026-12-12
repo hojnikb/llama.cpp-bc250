@@ -1,4 +1,4 @@
-From a011deafd2ccaccb549892bc4a91044b61561589 Mon Sep 17 00:00:00 2001
+From 380f3da8225d97c13f4b9d87ae429d0c8b672a02 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)

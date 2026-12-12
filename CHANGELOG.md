@@ -5,6 +5,20 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 29.1 — the second drive, fixed (2026-12-12)
+- `--moe-mirror` never read the copy when the model came from the Hugging Face cache. That
+  cache links `snapshots/<rev>/<name>.gguf` to `blobs/<sha256>`, and rev 28 looked for the
+  copy under the blob's name. The board's rev 28 test therefore read 0% from the copy; its
+  mirror rows are run-to-run noise.
+  - The copy is now looked up by the name the model was opened with, then by the resolved
+    name.
+- A copy that cannot be opened or read with O_DIRECT is reported, not dropped silently. After
+  16 failed reads the copy is switched off, and the exit log counts the failures.
+- `fn-bench.sh rev28` prints the share read from the copy for each mirror row and sizes
+  linked model files correctly.
+- Board disk test (rev 28): the copy reads only 161–235 MiB/s (random 256 KiB). The copy
+  check streamed about 185 MiB/s. Both drives at once gave 1.29× the M.2 drive alone.
+
 ## rev 29 — substitution routing (2026-12-12, experimental)
 - `--moe-route-bias B` (default 0 = off): substitution cache-aware routing while decoding,
   after [AIEngineOnSmallUniMem](https://github.com/LaRazaDelSol/AIEngineOnSmallUniMem).

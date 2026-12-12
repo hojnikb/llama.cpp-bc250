@@ -643,6 +643,26 @@ quality with B = 1, q8_0 KV (more room for the expert cache), a long prompt with
 each. Its KL runs decode one sequence at a time (`-b` = context), because substitution
 routes single-token ubatches only, so their numbers do not compare with earlier revisions'.
 
+### Rev 28 on the board, and rev 29.1
+
+The first board run of `fn-rev28-test.sh` read **0%** from the copy. The model came from the
+Hugging Face cache, where `snapshots/<rev>/<name>.gguf` is a link to `blobs/<sha256>`, and
+rev 28 looked for `DIR/<sha256>`. Its mirror rows only show the run-to-run spread: balanced
+8.7–10.8 tok/s against 9.3–9.9. The KL divergence was identical with and without the copy
+(0.265703). Rev 29.1 looks the copy up by the name the model was opened with.
+
+The disk test was valid. The USB copy was an NVMe SSD in a 10 Gbit enclosure, formatted NTFS.
+
+| drive | 1 in flight | 2 | 4 | 8 |
+|---|---|---|---|---|
+| M.2 (A) | 337 MiB/s | 544 | 749 | 762 |
+| USB copy (B) | 161 MiB/s | 195 | 220 | 235 |
+
+Both at once: up to 981 MiB/s, 1.29× A alone. The byte-for-byte check streamed about
+185 MiB/s from the copy. That is far below a 5 Gbit USB link (~400 MiB/s). The copy barely
+scales with requests in flight, which points at the file system (NTFS through ntfs-3g is
+FUSE) or a usb-storage (non-UAS) link. Next: the same test with the copy on ext4.
+
 **Mode decision** (`common/flashnext.cpp`): reads the GGUF header (all shards),
 sums the routed-expert tensors, estimates the KV cache, and compares with the
 GPU's free memory before the model is loaded.

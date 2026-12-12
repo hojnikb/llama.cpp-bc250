@@ -384,7 +384,7 @@ rev28)
     if [ -n "${FN_MIRROR:-}" ]; then
         for f in "${shards[@]}"; do copies+=( "$FN_MIRROR/$(basename "$f")" ); done
     fi
-    echo "# model files: ${#shards[@]} ($(du -ch "${shards[@]}" 2>/dev/null | tail -n 1 | cut -f1))"
+    echo "# model files: ${#shards[@]} ($(du -chL "${shards[@]}" 2>/dev/null | tail -n 1 | cut -f1))"
     echo "#   main drive:   $(df --output=source "${shards[0]}" 2>/dev/null | tail -n 1)  $(dirname "${shards[0]}")"
     if [ ${#copies[@]} -gt 0 ]; then
         echo "#   second drive: $(df --output=source "$FN_MIRROR" 2>/dev/null | tail -n 1)  $FN_MIRROR"
@@ -421,6 +421,12 @@ rev28)
     [ ${#copies[@]} -gt 0 ] && server_run "quality-mirror" --nvme-mode on --moe-preset quality --moe-mirror "$FN_MIRROR"
     FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long" --nvme-mode on --moe-preset balanced
     [ ${#copies[@]} -gt 0 ] && FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long-mirror" --nvme-mode on --moe-preset balanced --moe-mirror "$FN_MIRROR"
+    for l in balanced-mirror balanced-mirror-4t quality-aware4-mirror quality-mirror balanced-long-mirror; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        r=$(grep -h "flashnext mirror: [0-9.]* MiB" "$f" 2>/dev/null | tail -n 1 | sed 's/.*flashnext mirror: //' || true)
+        w=$(grep -h "flashnext mirror: \(no copy\|cannot\|an O_DIRECT\|a read from\)" "$f" 2>/dev/null | head -n 1 | sed 's/.*flashnext mirror: //' || true)
+        echo "#   $l: ${r:-no mirror statistics in the log}${w:+ - $w}"
+    done
     bal_mib=$(cache_mib_of balanced)
     if [ -x "$here/llama-perplexity" ] && [ ${#copies[@]} -gt 0 ]; then
         echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt decoded one at a time: the copy must not change the output"
