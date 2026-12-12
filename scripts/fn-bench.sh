@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   FN_MIRROR=DIR ./fn-bench.sh rev28 MODEL.gguf  # rev 28: a second drive (--moe-mirror): disk test, copy check, decode rows (~50 min)
 #   ./fn-bench.sh rev27 MODEL.gguf         # rev 27 on the new llama.cpp base: the presets with the new defaults, KL divergence (~45 min)
 #   ./fn-bench.sh rev26 MODEL.gguf         # rev 26: speed under the GPU governor (--gpu-boost, load target), elastic growth (~45 min)
 #   ./fn-bench.sh rev25 MODEL.gguf         # rev 25: --moe-overlap, speculative decoding in NVMe mode, the elastic fixes (~50 min)
@@ -17,7 +18,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -191,6 +192,8 @@ PY
         exit 3
     fi
     server_pid=
+    # rev 28: the copy on the second drive
+    { grep -hE "flashnext mirror" "$out.$label.log" 2>/dev/null || true; } | sed 's/^[0-9. ]*[IW] [a-z_]*: /    /' | tail -n 4 || true
     # rev 26: the GPU boost's state
     { grep -hE "flashnext GPU boost" "$out.$label.log" 2>/dev/null || true; } | sed 's/^[0-9. ]*I llama_moe_cache: /    /' | tail -n 3 || true
     # the elastic cache's resizes, and its summary (written when the server exits)
@@ -302,6 +305,74 @@ for t, n, per, name in rows[:30]:
     print("    %7.2f ms/token %7.1f x %8.2f us  %s" % (t/1e3/tok, n/tok, per, name[:150]))
 ' || true
     fi
+    fi
+    ;;
+rev28)
+    # rev 28: --moe-mirror DIR, a copy of the model files on a second drive (USB 3) read at the same time as the M.2 drive
+    # (PCIe 2.0 x2, ~1 GB/s at most). First the disk test (each drive alone, both at once), then a full compare of the
+    # copy (FN_MIRROR_VERIFY=0 skips it), then the presets with and without the copy, and the KL divergence (must match).
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# governor: $(fn_gov_status)"
+    shopt -s nullglob
+    case "$model" in
+        *-00001-of-*.gguf) shards=( "${model%-00001-of-*}"-[0-9][0-9][0-9][0-9][0-9]-of-*.gguf ) ;;
+        *) shards=( "$model" ) ;;
+    esac
+    shopt -u nullglob
+    copies=()
+    if [ -n "${FN_MIRROR:-}" ]; then
+        for f in "${shards[@]}"; do copies+=( "$FN_MIRROR/$(basename "$f")" ); done
+    fi
+    echo "# model files: ${#shards[@]} ($(du -ch "${shards[@]}" 2>/dev/null | tail -n 1 | cut -f1))"
+    echo "#   main drive:   $(df --output=source "${shards[0]}" 2>/dev/null | tail -n 1)  $(dirname "${shards[0]}")"
+    if [ ${#copies[@]} -gt 0 ]; then
+        echo "#   second drive: $(df --output=source "$FN_MIRROR" 2>/dev/null | tail -n 1)  $FN_MIRROR"
+        for c in "${copies[@]}"; do [ -f "$c" ] || { echo "# missing copy: $c"; copies=(); break; }; done
+    fi
+    echo "# disk test (O_DIRECT random 256 KiB reads)"
+    if [ ${#copies[@]} -gt 0 ]; then
+        python3 "$here/fn-disk-test.py" --seconds ${FN_DISK_SECONDS:-6} --a "${shards[@]}" --b "${copies[@]}" 2>&1 | sed 's/^/    /' | tee "$out.disk"
+    else
+        echo "    no FN_MIRROR (a folder with copies of the model files on the second drive): the main drive alone"
+        python3 "$here/fn-disk-test.py" --seconds ${FN_DISK_SECONDS:-6} --a "${shards[@]}" 2>&1 | sed 's/^/    /' | tee "$out.disk"
+    fi
+    if [ ${#copies[@]} -gt 0 ] && [ "${FN_MIRROR_VERIFY:-1}" != 0 ]; then
+        echo "# comparing every byte of the copy with the model (FN_MIRROR_VERIFY=0 skips this)"
+        ok=1
+        for i in "${!shards[@]}"; do
+            t0=$(date +%s)
+            if cmp --silent "${shards[$i]}" "${copies[$i]}"; then
+                echo "    $(basename "${copies[$i]}"): same ($(( $(date +%s) - t0 )) s)"
+            else
+                echo "    $(basename "${copies[$i]}"): DIFFERENT - copy it again; no mirror rows"; ok=0
+            fi
+        done
+        [ $ok = 1 ] || copies=()
+    fi
+    server_run "balanced" --nvme-mode on --moe-preset balanced
+    if [ ${#copies[@]} -gt 0 ]; then
+        server_run "balanced-mirror" --nvme-mode on --moe-preset balanced --moe-mirror "$FN_MIRROR"
+        server_run "balanced-mirror-4t" --nvme-mode on --moe-preset balanced --moe-mirror "$FN_MIRROR" --moe-mirror-threads 4
+    fi
+    server_run "quality-aware4" --nvme-mode on --moe-preset quality --moe-cache-aware 4
+    [ ${#copies[@]} -gt 0 ] && server_run "quality-aware4-mirror" --nvme-mode on --moe-preset quality --moe-cache-aware 4 --moe-mirror "$FN_MIRROR"
+    server_run "quality" --nvme-mode on --moe-preset quality
+    [ ${#copies[@]} -gt 0 ] && server_run "quality-mirror" --nvme-mode on --moe-preset quality --moe-mirror "$FN_MIRROR"
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long" --nvme-mode on --moe-preset balanced
+    [ ${#copies[@]} -gt 0 ] && FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long-mirror" --nvme-mode on --moe-preset balanced --moe-mirror "$FN_MIRROR"
+    bal_mib=$(cache_mib_of balanced)
+    if [ -x "$here/llama-perplexity" ] && [ ${#copies[@]} -gt 0 ]; then
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x ${FN_KLD_CTX:-512} tokens of fn-kld-text.txt decoded one at a time: the copy must not change the output"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(--kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run balanced-noaware        --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} "${kb[@]}"
+            kld_run balanced-noaware-mirror --moe-preset balanced --moe-cache-aware 0 ${bal_mib:+--nvme-cache-mib $bal_mib} --moe-mirror "$FN_MIRROR" "${kb[@]}"
+            kld_table balanced-noaware balanced-noaware-mirror || true
+        fi
+        rm -f "$kl_base"
     fi
     ;;
 rev27)

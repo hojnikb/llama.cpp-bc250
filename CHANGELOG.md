@@ -5,6 +5,19 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 28 — a second drive (2026-12-12, experimental)
+- `--moe-mirror DIR` and `--moe-mirror-threads N` (default 2): copies of the model's GGUF
+  files on another drive, read by extra I/O threads at the same time as the main drive.
+- Threads take chunks from a shared queue, so the faster drive reads more. The mirror threads
+  leave the last chunks of each batch to the main drive (`FLASHNEXT_MIRROR_TAIL`, default 2).
+- Each copy is checked before use: size, the first MiB, and 15 samples through the file.
+- The server log reports the share of bytes read from the copy.
+- `fn-disk-test.py`: O_DIRECT random 256 KiB reads from each drive alone and from both at once.
+- `fn-rev28-test.sh`: the disk test, a byte-for-byte compare, and the presets with and
+  without the copy.
+- Tested here: identical output with and without the copy; a corrupted copy is refused. Not
+  measured on the board yet.
+
 ## rev 27 — new base, new defaults (2026-12-11)
 - Rebased from llama.cpp b13019 to **b13190**. Since b13019, upstream reworked its expert
   cache:

@@ -60,6 +60,8 @@ model Studio launches.
 | `--moe-elastic-cache` / `--no-moe-elastic-cache` | on (rev 27) | the GPU expert cache gives memory back to the system while MemAvailable is below 768 MiB, and takes it again when there is room (rev 24, Vulkan sparse buffers). Same output as the plain cache, no measurable speed cost (rev 24). Without sparse-buffer support it keeps its size |
 | `--moe-cache-extra MiB` | 0 | experimental, not recommended: how far above its planned size the elastic cache may grow while memory is free. Rev 25–26 board runs: +0–3% speed, and free memory fell to 753–770 MiB when a prompt needed the memory back |
 | `--moe-overlap` / `--no-moe-overlap` | on (rev 26) | records the next GPU submission while the expert cache reads that layer's experts from disk, and submits it once they are uploaded (rev 25). Same output. `FLASHNEXT_OVERLAP=0` also turns it off |
+| `--moe-mirror DIR` | off | rev 28, experimental: DIR holds copies of the model's GGUF files (same names) on another drive, e.g. an NVMe SSD in a USB 3 enclosure. Extra I/O threads read the experts from the copies at the same time as the main drive. Each copy is checked first (size, first MiB, 15 samples); a copy that differs is not used. Env `LLAMA_ARG_MOE_MIRROR` or `FLASHNEXT_MIRROR` |
+| `--moe-mirror-threads N` | 2 | threads reading the copies (`FLASHNEXT_MIRROR_THREADS`). They leave the last `FLASHNEXT_MIRROR_TAIL` (2) chunks of each batch to the main drive's threads |
 | `--gpu-boost MHZ` | 2000 in NVMe mode (rev 27); `0` = off | while ubatches run, asks cyan-skillfish-governor for its performance mode at MHZ over D-Bus (needs `dbus.enabled = true`), and gives the clock back 3 s after the last one (`FLASHNEXT_GPU_BOOST_HOLD_MS`). Leaves the governor alone if performance mode is already on, and stays off where the governor does not answer. Rev 26 under the governor: balanced 6.95 / 9.24 / 8.13 tok/s with it, 5.41 / 6.82 / 5.74 without (pinned 2000 MHz: 6.86 / 8.97 / 7.99). Env `LLAMA_ARG_GPU_BOOST` (Unsloth Studio) or `FLASHNEXT_GPU_BOOST` |
 | `--nvme-spec` | off | keeps speculative decoding in NVMe mode (rev 25): `--spec-type draft-mtp` with a GGUF that has an MTP head (Qwen4-35B-A3B; the ISTA-DASLab Flash-Next GGUF has none), `--spec-type ngram-mod`, or a draft model. Without it NVMe mode turns speculative decoding off |
 | `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
@@ -564,6 +566,34 @@ prompt and free memory fell to 753 MiB before the cache gave it back.
   behaviour.
 - The patches are split into three (`ggml`, `llama`, `common/tools`) and `build.sh` builds
   them on a fresh llama.cpp checkout.
+
+### Rev 28: a second drive (experimental)
+
+The BC-250's M.2 slot is PCIe 2.0 x2 (~1 GB/s), and the expert reads already reach
+730–800 MiB/s while gathering, so balanced spends ~74 of its 134 ms per token on the disk.
+`--moe-mirror DIR` adds a second path:
+- Each mapped model file gets a second O_DIRECT descriptor for `DIR/<same name>`, opened when
+  it is first read. The copy is checked first: same size, same first MiB, and the same 64 KiB
+  at 15 places through the file.
+- The I/O pool gets `--moe-mirror-threads` extra threads (default 2) that read from the
+  copies. All threads take 256 KiB chunks from one queue, so the faster drive reads more.
+  The mirror threads leave the last 2 chunks of a batch to the main drive's threads, so a
+  slower USB drive does not hold up the end of a layer. If a read from the copy fails, the
+  chunk is read from the main drive.
+- The read-ahead keeps using the main drive.
+- Exit log: "flashnext mirror: X MiB of them read from the copy on the other drive (Y%)".
+
+RAID0 across the two drives would not help: every stripe waits for the slower drive. Putting
+half of the shards on each drive would not help either, because the layers read one after
+the other.
+
+`fn-disk-test.py --a MODEL-FILES --b COPIES` measures random 256 KiB O_DIRECT reads from
+each drive alone (1, 2, 4 and 8 in flight) and from both at once, and gives a verdict.
+`FN_MIRROR=DIR ./fn-rev28-test.sh` runs it, compares the copy byte for byte with `cmp`, and
+measures balanced (also with 4 mirror threads), quality-aware4, quality and a long prompt,
+each with and without the copy, plus the KL divergence. Lavapipe: identical KL divergence
+with and without a copy, about half of the bytes read from the copy, and a copy with 4
+changed bytes is refused.
 
 **Mode decision** (`common/flashnext.cpp`): reads the GGUF header (all shards),
 sums the routed-expert tensors, estimates the KV cache, and compares with the

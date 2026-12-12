@@ -144,6 +144,15 @@ cd dist/llama.cpp-bc250
   - While the model computes, the build asks the governor over D-Bus for its performance
     mode, and hands the clock back between requests.
   - The governor needs `dbus.enabled = true`. Without the governor the boost stays off.
+- **A second drive (experimental, rev 28).** The M.2 slot is PCIe 2.0 x2, about 1 GB/s at
+  best, and Flash-Next keeps it busy. `--moe-mirror DIR` points at copies of the model files
+  on another drive, for example an NVMe SSD in a USB 3 enclosure. Extra I/O threads then
+  read experts from both drives at once, so the model is fetched from two freezers instead of
+  one.
+  - Each copy is checked against the original before it is used.
+  - Whether it helps depends on whether the two drives really have separate paths.
+    `scripts/fn-disk-test.py` measures that in a minute, and `fn-rev28-test.sh` measures
+    the whole thing.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
@@ -178,6 +187,9 @@ built folder.
 
 - `fn-rev27-test.sh` is the current regression test, about 45 minutes. It packs its
   results into one archive.
+- `fn-rev28-test.sh` (with `FN_MIRROR=/folder/with/copies`) tests a second drive. It runs
+  `fn-disk-test.py`, compares the copy byte for byte, then measures the presets with and
+  without the copy.
 - `fn-all.sh` covers Inkling-2-Mini, Flash-Next and Qwen3.8-27B.
 - `fn-bench.sh` holds the individual modes.
 

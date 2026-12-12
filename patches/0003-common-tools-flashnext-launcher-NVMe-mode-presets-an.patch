@@ -1,4 +1,4 @@
-From 36a49c17d1e22dd9a33e976692286c0bab81f2c7 Mon Sep 17 00:00:00 2001
+From 90d15e4e5ceec7c446601a16d8b6a92fc434db72 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)
@@ -10,15 +10,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
- common/arg.cpp                  | 135 +++++++++
- common/common.cpp               |  16 +
- common/common.h                 |  42 +++
+ common/arg.cpp                  | 151 ++++++++++
+ common/common.cpp               |  18 ++
+ common/common.h                 |  44 +++
  common/flashnext.cpp            | 509 ++++++++++++++++++++++++++++++++
  common/flashnext.h              |  40 +++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
  examples/fn-dump/fn-dump.cpp    | 117 ++++++++
- 9 files changed, 867 insertions(+)
+ 9 files changed, 887 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -38,7 +38,7 @@ index c454f6bb3..9546bf32c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9..4167b2be2 100644
+index bd8b7c4e9..ad7d1ec94 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -47,7 +47,7 @@ index bd8b7c4e9..4167b2be2 100644
  
  #include "build-info.h"
  #include "chat.h"
-@@ -2781,6 +2782,140 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2781,6 +2782,156 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -138,6 +138,22 @@ index bd8b7c4e9..4167b2be2 100644
 +        }
 +    ).set_env("LLAMA_ARG_NO_MOE_OVERLAP"));
 +    add_opt(common_arg(
++        {"--moe-mirror"}, "DIR",
++        "flashnext (NVMe mode): DIR holds copies of the model's GGUF files (same names) on another drive, e.g. an NVMe SSD\n"
++        "in a USB 3 enclosure; extra I/O threads read experts from the copies at the same time as the main drive. Each copy\n"
++        "is checked (size, first MiB, 15 samples) before it is used (default: off)",
++        [](common_params & params, const std::string & value) {
++            params.flashnext.mirror = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_MIRROR"));
++    add_opt(common_arg(
++        {"--moe-mirror-threads"}, "N",
++        "flashnext: I/O threads reading the copies given with --moe-mirror (default: 2)",
++        [](common_params & params, int value) {
++            params.flashnext.mirror_threads = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_MIRROR_THREADS"));
++    add_opt(common_arg(
 +        {"--gpu-boost"}, "MHZ",
 +        "flashnext (NVMe mode): while ubatches run, ask cyan-skillfish-governor (D-Bus, dbus.enabled = true) for its\n"
 +        "performance mode at MHZ, and give the clock back 3 s after the last one (FLASHNEXT_GPU_BOOST_HOLD_MS).\n"
@@ -189,7 +205,7 @@ index bd8b7c4e9..4167b2be2 100644
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/common/common.cpp b/common/common.cpp
-index f377f44c4..318ef1a30 100644
+index f377f44c4..3fbf3f1c8 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -217,7 +233,7 @@ index f377f44c4..318ef1a30 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -1783,6 +1787,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1783,6 +1787,20 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -232,15 +248,17 @@ index f377f44c4..318ef1a30 100644
 +    cparams.moe_cache_extra_mib  = std::max(0, params.flashnext.cache_extra_mib);
 +    cparams.moe_overlap          = params.flashnext.overlap;
 +    cparams.moe_gpu_boost_mhz    = std::max(0, params.flashnext.gpu_boost);
++    cparams.moe_mirror           = params.flashnext.mirror.empty() ? nullptr : params.flashnext.mirror.c_str();
++    cparams.moe_mirror_threads   = params.flashnext.mirror_threads;
 +
      return cparams;
  }
  
 diff --git a/common/common.h b/common/common.h
-index 6f13389fd..99d48d972 100644
+index 6f13389fd..84499e742 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -479,6 +479,46 @@ struct lr_opt {
+@@ -479,6 +479,48 @@ struct lr_opt {
  
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
@@ -277,6 +295,8 @@ index 6f13389fd..99d48d972 100644
 +    int32_t cache_extra_mib  = 0;     // elastic cache: MiB it may grow into above its size while memory is free
 +    bool    spec             = false; // keep speculative decoding in NVMe mode (MTP head, n-gram, draft model); FLASHNEXT_SPEC overrides
 +    bool    overlap          = true;  // record the next GPU split while its experts are read (rev 26: on; FLASHNEXT_OVERLAP overrides)
++    std::string mirror;               // rev 28: folder with copies of the model files on another drive (FLASHNEXT_MIRROR overrides)
++    int32_t mirror_threads   = 2;     // rev 28: I/O threads reading them
 +    int32_t gpu_boost        = 2000;  // MHz asked from cyan-skillfish-governor while computing, 0 = off (rev 27: 2000; FLASHNEXT_GPU_BOOST overrides)
 +    int32_t cache_mib      = -1; // NVMe mode device cache, -1 = auto
 +    int32_t ctx_cap        = -1; // NVMe mode context cap, -1 = from preset, 0 = none
@@ -287,7 +307,7 @@ index 6f13389fd..99d48d972 100644
  struct common_params {
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
      int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-@@ -625,6 +665,8 @@ struct common_params {
+@@ -625,6 +667,8 @@ struct common_params {
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
