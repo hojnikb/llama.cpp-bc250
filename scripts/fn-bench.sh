@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev29 MODEL.gguf         # rev 29: substitution cache-aware routing (--moe-route-bias), q8_0 KV, ubatch 4096, KL (~75 min)
 #   FN_MIRROR=DIR ./fn-bench.sh rev28 MODEL.gguf  # rev 28: a second drive (--moe-mirror): disk test, copy check, decode rows (~50 min)
 #   ./fn-bench.sh rev27 MODEL.gguf         # rev 27 on the new llama.cpp base: the presets with the new defaults, KL divergence (~45 min)
 #   ./fn-bench.sh rev26 MODEL.gguf         # rev 26: speed under the GPU governor (--gpu-boost, load target), elastic growth (~45 min)
@@ -18,7 +19,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -245,8 +246,9 @@ out, labels = sys.argv[1], sys.argv[2:]
 num = r"([-+\w.]+)"
 pat = {"kld": r"Mean\s+KLD:\s+" + num + r"\s+±\s+" + num, "k99": r"99\.0%\s+KLD:\s+" + num,
        "top": r"Same top p:\s+" + num + r"\s+±\s+" + num, "ppl": r"Mean PPL\(Q\)/PPL\(base\)\s+:\s+" + num + r"\s+±\s+" + num,
-       "aware": r"cache-aware routing: \d+ of \d+ selected experts \(([\d.]+)%\) not loaded"}
-print("    %-24s %16s %9s %16s %18s %11s" % ("vs the full model", "mean KLD", "99% KLD", "same top token", "PPL ratio", "not loaded"))
+       "aware": r"cache-aware routing: \d+ of \d+ selected experts \(([\d.]+)%\) not loaded",
+       "route": r"flashnext route: \d+ of \d+ kept experts \(([\d.]+)%\) replaced.*?displaced router weight ([\d.]+)%"}
+print("    %-30s %16s %9s %16s %18s %11s %16s" % ("vs the full model", "mean KLD", "99% KLD", "same top token", "PPL ratio", "not loaded", "substituted/wt"))
 for l in labels:
     try:
         t = open(f"{out}.kld-{l}.log", errors="replace").read()
@@ -254,13 +256,14 @@ for l in labels:
         continue
     m = {k: re.findall(v, t) for k, v in pat.items()}
     if not m["kld"]:
-        print("    %-24s failed, see %s.kld-%s.log" % (l, out.rsplit("/", 1)[-1], l)); continue
+        print("    %-30s failed, see %s.kld-%s.log" % (l, out.rsplit("/", 1)[-1], l)); continue
     def last(k, n):
         v = m[k][-1] if m[k] else ("?",) * n
         return (v,) if isinstance(v, str) else v
     kld, top, ppl, k99 = last("kld", 2), last("top", 2), last("ppl", 2), last("k99", 1)[0]
     aware = (m["aware"][-1] + "%") if m["aware"] else "-"
-    print("    %-24s %8s ± %5s %9s %8s ± %5s%% %9s ± %6s %11s" % (l, kld[0], kld[1], k99, top[0], top[1], ppl[0], ppl[1], aware))
+    route = ("%s%% / %s%%" % m["route"][-1]) if m["route"] else "-"
+    print("    %-30s %8s ± %5s %9s %8s ± %5s%% %9s ± %6s %11s %16s" % (l, kld[0], kld[1], k99, top[0], top[1], ppl[0], ppl[1], aware, route))
 PY
 }
 
@@ -306,6 +309,63 @@ for t, n, per, name in rows[:30]:
 ' || true
     fi
     fi
+    ;;
+rev29)
+    # rev 29: substitution cache-aware routing (--moe-route-bias B, after AIEngineOnSmallUniMem): while decoding, a cached
+    # candidate among the router's top 16 takes the place of an uncached kept expert if its weight is at least e^-B of
+    # that expert's (it gets its own weight). Speed rows with and without it (and with the rank-3 drop of balanced off),
+    # q8_0 KV (frees memory for the expert cache), a long prompt with --nvme-ubatch 4096, the MTP draft context alone
+    # (exact output) if the GGUF has an MTP head; then the KL divergence. Substitution routes single-token ubatches only,
+    # so the KL runs here decode one sequence at a time (-b = context; earlier revs ran 4 sequences per ubatch).
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# governor: $(fn_gov_status)"
+    server_run "balanced" --nvme-mode on --moe-preset balanced
+    server_run "balanced-route1" --nvme-mode on --moe-preset balanced --moe-route-bias 1
+    server_run "balanced-noaware-route1" --nvme-mode on --moe-preset balanced --moe-cache-aware 0 --moe-route-bias 1
+    server_run "balanced-route2" --nvme-mode on --moe-preset balanced --moe-route-bias 2
+    server_run "quality" --nvme-mode on --moe-preset quality
+    server_run "quality-route1" --nvme-mode on --moe-preset quality --moe-route-bias 1
+    server_run "balanced-kvq8" --nvme-mode on --moe-preset balanced -fa on -ctk q8_0 -ctv q8_0
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long" --nvme-mode on --moe-preset balanced
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-60} server_run "balanced-long-ub4096" --nvme-mode on --moe-preset balanced --nvme-ubatch 4096
+    if grep -oE "[0-9.]+ GiB MTP" "$(latest balanced.log)" 2>/dev/null | head -n 1 | awk '{ exit !($1 > 0) }'; then
+        server_run "balanced-mtp2" --nvme-mode on --moe-preset balanced --nvme-spec --spec-type draft-mtp --spec-draft-n-max 2
+        server_run "balanced-mtp2-routemtp1" --nvme-mode on --moe-preset balanced --nvme-spec --spec-type draft-mtp --spec-draft-n-max 2 --moe-route-bias-mtp 1
+    else
+        echo "# this GGUF has no MTP head (0.0 GiB MTP): no MTP rows"
+    fi
+    for l in balanced-route1 balanced-noaware-route1 balanced-route2 quality-route1; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        r=$(grep -h "flashnext route: [0-9]" "$f" 2>/dev/null | tail -n 1 | sed 's/.*flashnext route: //' || true)
+        echo "#   $l: ${r:-no route statistics in the log}"
+    done
+    bal_mib=$(cache_mib_of balanced)
+    if [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one sequence decoded one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset balanced --moe-dynamic-k off --moe-cache-aware 0 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(-b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence)
+            cm=(${bal_mib:+--nvme-cache-mib $bal_mib})
+            kld_run balanced-noaware                --moe-preset balanced --moe-cache-aware 0 "${cm[@]}" "${kb[@]}"
+            kld_run balanced-noaware-route1         --moe-preset balanced --moe-cache-aware 0 --moe-route-bias 1 "${cm[@]}" "${kb[@]}"
+            kld_run balanced-noaware-route1-renorm  FLASHNEXT_ROUTE_RENORM=1 --moe-preset balanced --moe-cache-aware 0 --moe-route-bias 1 "${cm[@]}" "${kb[@]}"
+            kld_run balanced-noaware-route2         --moe-preset balanced --moe-cache-aware 0 --moe-route-bias 2 "${cm[@]}" "${kb[@]}"
+            kld_run balanced                        --moe-preset balanced "${cm[@]}" "${kb[@]}"
+            kld_run balanced-route1                 --moe-preset balanced --moe-route-bias 1 "${cm[@]}" "${kb[@]}"
+            kld_run quality                         --moe-preset quality "${kb[@]}"
+            kld_run quality-route1                  --moe-preset quality --moe-route-bias 1 "${kb[@]}"
+            kld_run balanced-noaware-kvq8           --moe-preset balanced --moe-cache-aware 0 -fa on -ctk q8_0 -ctv q8_0 "${cm[@]}" "${kb[@]}"
+            kld_table balanced-noaware balanced-noaware-route1 balanced-noaware-route1-renorm balanced-noaware-route2 \
+                      balanced balanced-route1 quality quality-route1 balanced-noaware-kvq8 || true
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# governor at the end: $(fn_gov_status)"
     ;;
 rev28)
     # rev 28: --moe-mirror DIR, a copy of the model files on a second drive (USB 3) read at the same time as the M.2 drive

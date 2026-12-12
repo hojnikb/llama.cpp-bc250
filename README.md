@@ -150,6 +150,15 @@ cd dist/llama.cpp-bc250
   - Whether it helps depends on whether the two drives really have separate paths.
     `scripts/fn-disk-test.py` measures that in a minute, and `fn-rev28-test.sh` measures
     the whole thing.
+- **Substitution routing (experimental, rev 29).** When the router asks for an expert that
+  is still on the disk, `--moe-route-bias B` checks whether a runner-up that is already in the
+  GPU cache would do almost as well, and sends that one in instead. The understudy goes on
+  with its own router weight, and a long trip to the freezer is skipped.
+  - B = 1 accepts an understudy with at least 37% of the original's weight. Bigger B is
+    faster and less faithful; the exit log says how much router weight was swapped.
+  - Off by default, because it changes the output, and only the board can say whether the
+    speed is worth it. `--moe-route-bias-mtp B` does it only for MTP drafts, which the
+    model checks anyway, so the output stays exact.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
@@ -187,6 +196,8 @@ built folder.
 - `fn-rev28-test.sh` (with `FN_MIRROR=/folder/with/copies`) tests a second drive. It runs
   `fn-disk-test.py`, compares the copy byte for byte, then measures the presets with and
   without the copy.
+- `fn-rev29-test.sh` measures substitution routing: speed with B = 1 and 2, q8_0 KV, a long
+  prompt with `--nvme-ubatch 4096`, and the KL divergence of each.
 - `fn-all.sh` covers Inkling-2-Mini, Flash-Next and Qwen3.8-27B.
 - `fn-bench.sh` holds the individual modes.
 

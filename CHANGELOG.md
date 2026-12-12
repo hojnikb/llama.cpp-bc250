@@ -5,6 +5,29 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 29 — substitution routing (2026-12-12, experimental)
+- `--moe-route-bias B` (default 0 = off): substitution cache-aware routing while decoding,
+  after [AIEngineOnSmallUniMem](https://github.com/LaRazaDelSol/AIEngineOnSmallUniMem).
+  - The router's top 16 candidates score log(weight) + B if they are in the GPU cache or the
+    read-ahead, and log(weight) otherwise. The best keep their places.
+  - A substitute takes the slot of the uncached expert it displaces, with its own router
+    weight. `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their old sum instead.
+  - Works with Dynamic K and with `--moe-cache-aware`, single-token ubatches only.
+- `--moe-route-bias-mtp B`: the same in the MTP draft context only (exact output).
+- The slot maps have a second half with a weight factor per expert. With B = 0 the output is
+  identical to rev 28.
+- The exit log reports the share of kept experts replaced and of router weight displaced.
+- `fn-rev29-test.sh`:
+  - balanced with B = 1 and 2, also without the rank-3 drop;
+  - quality with B = 1;
+  - q8_0 KV;
+  - a long prompt with `--nvme-ubatch 4096`;
+  - MTP draft routing, if the GGUF has an MTP head;
+  - the KL divergence of each, decoding one sequence at a time.
+- Tested here on lavapipe: identical KL to rev 28 with B = 0. On the random-weight test model,
+  B = 1 replaced 4.9% of the kept experts and cut misses by 4%; KL 0.288 → 0.309. MTP draft
+  routing left the output unchanged. Not measured on the board yet.
+
 ## rev 28 — a second drive (2026-12-12, experimental)
 - `--moe-mirror DIR` and `--moe-mirror-threads N` (default 2): copies of the model's GGUF
   files on another drive, read by extra I/O threads at the same time as the main drive.

@@ -65,6 +65,8 @@ model Studio launches.
 | `--gpu-boost MHZ` | 2000 in NVMe mode (rev 27); `0` = off | while ubatches run, asks cyan-skillfish-governor for its performance mode at MHZ over D-Bus (needs `dbus.enabled = true`), and gives the clock back 3 s after the last one (`FLASHNEXT_GPU_BOOST_HOLD_MS`). Leaves the governor alone if performance mode is already on, and stays off where the governor does not answer. Rev 26 under the governor: balanced 6.95 / 9.24 / 8.13 tok/s with it, 5.41 / 6.82 / 5.74 without (pinned 2000 MHz: 6.86 / 8.97 / 7.99). Env `LLAMA_ARG_GPU_BOOST` (Unsloth Studio) or `FLASHNEXT_GPU_BOOST` |
 | `--nvme-spec` | off | keeps speculative decoding in NVMe mode (rev 25): `--spec-type draft-mtp` with a GGUF that has an MTP head (Qwen4-35B-A3B; the ISTA-DASLab Flash-Next GGUF has none), `--spec-type ngram-mod`, or a draft model. Without it NVMe mode turns speculative decoding off |
 | `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
+| `--moe-route-bias B` | 0 (off) | rev 29, experimental: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
+| `--moe-route-bias-mtp B` | 0 (off) | rev 29: the same in the MTP draft context only (`--nvme-spec --spec-type draft-mtp`); the target verifies the drafts with exact routing, so the output does not change. `FLASHNEXT_ROUTE_BIAS_MTP` |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
 | `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
 | `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap |
@@ -594,6 +596,52 @@ measures balanced (also with 4 mirror threads), quality-aware4, quality and a lo
 each with and without the copy, plus the KL divergence. Lavapipe: identical KL divergence
 with and without a copy, about half of the bytes read from the copy, and a copy with 4
 changed bytes is refused.
+
+### Rev 29: substitution cache-aware routing (experimental)
+
+From the [AIEngineOnSmallUniMem](https://github.com/LaRazaDelSol/AIEngineOnSmallUniMem) review
+(a Flash-Next engine for the PS5, where it took decode from 45.5 to 57.6 tok/s at a KL divergence
+of 0.02 to exact routing). Our cache-aware routing (rev 21–22) *drops* an uncached expert after
+rank N; substitution keeps the expert count and swaps in a cached one instead.
+
+- The graph of a single-token ubatch also emits the router's top 16 candidates and their
+  weights (graph outputs).
+- The copy callback scores each candidate log(w) + B if it is in the GPU cache or in the
+  read-ahead, log(w) otherwise. Only an uncached kept expert can lose its place, and only a
+  ready candidate outside the kept set can take it. The weakest loser meets the strongest
+  winner while the winner scores higher, which gives the best k by score. Dynamic K keeps
+  its own count: candidates the mass threshold dropped can come back as substitutes.
+- The device slot map points the displaced expert at the substitute's slot. The slot map now
+  has a second half with a weight factor per expert in 1/2^24 (w_sub/w_displaced, 1 elsewhere),
+  looked up in the same get_rows as the slots, because every read of a host weight starts a
+  split with its own copy callback. The factor multiplies the router weight, so the substitute
+  gets its own full-model weight (`FLASHNEXT_ROUTE_RENORM=1`: then back to the old sum, as
+  AIEngine does).
+- With B = 0 nothing is added to the graph. The bigger slot map changes no output: lavapipe KL
+  0.287969, identical to rev 28.
+- Exit log: "flashnext route: X of Y kept experts (Z%) replaced by a cached candidate, ...,
+  displaced router weight W% of the kept on average". AIEngine found quality tracks the
+  displaced weight: up to ~6% was not measurable, 9% cost +1% perplexity, 15% cost +3.7%.
+- `--moe-route-bias-mtp B` routes the MTP draft context only, so the output stays exact.
+- Costs: the candidates keep Vulkan's fused top-k MoE kernel from matching those layers (a few
+  more dispatches per layer), plus a 128-byte read per layer.
+
+Lavapipe, random-weight test model (8 experts per token, balanced with the rank-3 drop off,
+160 MiB cache, 2 × 128 tokens, one sequence; random weights, so only the direction counts):
+
+| run | KL to the full model | kept experts replaced | displaced weight | misses / layer call |
+|---|---|---|---|---|
+| off | 0.2880 | – | – | 2.35 |
+| B = 1 | 0.3094 | 4.9% | 0.47% | 2.25 |
+| B = 1, renormalized | 0.2999 | 4.6% | 0.48% | – |
+| B = 3 | 0.3890 | 13.4% | 2.34% | 2.06 |
+
+MTP draft routing (B = 1 and 5) gave the same greedy text as without it. `fn-rev29-test.sh`
+(~75 min) measures it on the board: balanced with B = 1 and 2, with the rank-3 drop off,
+quality with B = 1, q8_0 KV (more room for the expert cache), a long prompt with
+`--nvme-ubatch 4096`, MTP draft routing if the GGUF has an MTP head, and the KL divergence of
+each. Its KL runs decode one sequence at a time (`-b` = context), because substitution
+routes single-token ubatches only, so their numbers do not compare with earlier revisions'.
 
 **Mode decision** (`common/flashnext.cpp`): reads the GGUF header (all shards),
 sums the routed-expert tensors, estimates the KV cache, and compares with the
