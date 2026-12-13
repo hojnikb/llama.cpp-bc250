@@ -5,7 +5,35 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 30 — new defaults and a fitted read-ahead (2026-12-13, not yet tested on the board)
+## rev 30.1 — a faster fit (2026-12-13)
+- `fn-pred-fit.py` now does one eigendecomposition per layer for all λ, and counts hits
+  vectorized. On the board the rev 30 fit took 2.5 hours. Arch's numpy uses the
+  reference BLAS unless `blas-openblas` is installed (`sudo pacman -S blas-openblas`).
+
+## rev 30 — new defaults and a fitted read-ahead (2026-12-13, board-tested)
+Board results (fn-rev30-test):
+
+| | ms per token | tok/s | KL to all experts |
+|---|---|---|---|
+| balanced (B = 1, q8_0 KV) | 89 | 14.3 / 15.5 | 0.329 |
+| balanced, B = 0.5 | 109 | 10.8 / 11.4 | 0.294 |
+| balanced, no substitutions | 130 | 9.6 / 7.9 | 0.327 |
+| balanced, F16 KV | 97 | 12.5 / 13.7 | 0.328 |
+| quality (B = 1) | 120 | 10.2 / 11.1 | 0.188 |
+| quality-exact | 239 | 4.3 / 4.8 | 0.102 |
+
+- **Kept as defaults:** substitution routing (B = 1) and the q8_0 KV cache. The KV cache
+  alone saves 8% per token, with the same KL.
+- **The fitted predictor guesses much better but runs no faster:**
+  - On held-out tokens, its top 2 guesses were among a layer's 6 best experts 98% of the
+    time, against 84% for the next layer's router (prec@10 0.67 → 0.85).
+  - Decode was no faster (93 vs 89 ms per token). The disk is the limit: a read-ahead read
+    takes ~2.2 ms, and a layer leaves ~0.85 ms to hide it in.
+  - It stays off and experimental.
+  - Reading ahead in quality made it slower (135 vs 120 ms), so quality keeps read-ahead off.
+- **`--nvme-ubatch 4096`** gave no gain on a 4,800-token prompt (73 tok/s either way), so
+  the batch stays at 2048.
+
 - **Presets.** The rev 29 board run measured these, so they are now defaults:
   - `balanced` routes with `--moe-route-bias 1`: 137 → 98 ms per token, KL 0.321 → 0.345.
   - `quality` routes with `--moe-route-bias 1`: 275 → 128 ms per token, KL 0.100 → 0.195.

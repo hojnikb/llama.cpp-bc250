@@ -5,7 +5,7 @@
 #
 # 1. llama-server runs the model in NVMe mode (balanced) with FLASHNEXT_PRED_DUMP: every layer's MoE input of
 #    FN_PRED_PROMPTS (40) chat replies of FN_PRED_TOKENS (300) tokens each goes to a dump (~3 GB)
-# 2. fn-pred-fit.py fits the predictor (needs numpy: sudo pacman -S python-numpy) and writes it to
+# 2. fn-pred-fit.py fits the predictor (needs numpy: sudo pacman -S python-numpy, and blas-openblas, or the fit takes hours) and writes it to
 #    ~/.cache/llama.cpp-bc250/<model>.fnpred, where --moe-predictor auto finds it. It prints how often the guesses
 #    hit, for the next layer's router and the fitted predictor; the file is written only if it is not worse.
 # 3. The dump is deleted (FN_PRED_KEEP=1 keeps it in ~/.cache/llama.cpp-bc250/pred-dump).

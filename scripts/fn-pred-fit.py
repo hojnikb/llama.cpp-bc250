@@ -94,7 +94,7 @@ def hits(pred_scores, true_scores, kp, kt):
     """share of the kp best guesses among the kt true best"""
     p = topk(pred_scores, kp)
     t = topk(true_scores, kt)
-    return float(np.mean([len(set(p[i].tolist()) & set(t[i].tolist())) / kp for i in range(len(p))]))
+    return float((p[:, :, None] == t[:, None, :]).any(axis=2).mean())
 
 
 METRICS = (("top2-in-top6", 2, 6), ("top4-in-top8", 4, 8), ("prec@10", 10, 10))
@@ -129,9 +129,12 @@ for il in layers:
     res = {}
     for name, kp, kt in METRICS:
         res[(name, "R0")] = hits(r0, Zte, kp, min(kt, E - 1))
+    # one eigendecomposition per layer serves every lambda: (G + l I)^-1 B = Q diag(1/(e + l)) Q^T B
+    ev, Q = np.linalg.eigh(G)
+    QtB = Q.T @ B
+    XteQ = Xte @ Q
     for lam in lams:
-        M = np.linalg.solve(G + lam * tr * np.eye(G.shape[0]), B)
-        s = r0 + Xte @ M
+        s = r0 + XteQ @ (QtB / (ev + lam * tr)[:, None])
         for name, kp, kt in METRICS:
             res[(name, lam)] = hits(s, Zte, kp, min(kt, E - 1))
     for name, _, _ in METRICS:

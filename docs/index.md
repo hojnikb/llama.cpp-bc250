@@ -25,19 +25,15 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 30).** Not everything here has met the board yet:
+> **Test status (rev 30).**
 > - **Measured on the BC-250:**
->   - everything up to rev 27;
->   - the second-drive mirror (rev 28, after the 29.1 fix);
->   - substitution routing (rev 29).
-> - **Built, but only checked in the sandbox** (software Vulkan, small test models):
->   - the 29.1 and 29.2 mirror fixes, including USB auto-detection;
->   - the rev 30 defaults: balanced and quality with substitution routing, `quality-exact`,
->     and the q8_0 KV cache;
->   - the fitted read-ahead predictor.
+>   - everything through rev 30, including the new defaults: balanced and quality with
+>     substitution routing, `quality-exact`, the q8_0 KV cache, and the fitted predictor.
+> - **Not yet measured on the board:**
+>   - the second drive found automatically with `--moe-mirror auto` (rev 29.2); no USB
+>     drive was plugged in during the rev 30 run.
 >
->   The rev 30 numbers in the table come from rev 29 runs with the same settings.
->   `./fn-rev30-test.sh` is the board test that will confirm or overturn them.
+> Results are in the table below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md).
 
 ## Results on the board
 
@@ -46,15 +42,15 @@ tokens per second for three 128-token chat replies, with the GPU governor in cha
 
 | preset | tok/s | KL divergence to all experts |
 |---|---|---|
-| `balanced` (default, rev 30) | 12.4 / 13.6 | 0.34 |
-| `quality` (rev 30) | 10.0 / 9.7 | 0.19 |
-| `quality-exact` (4–8 experts, no substitutions) | 3.8 / 4.2 | 0.10 |
+| `balanced` (default, rev 30) | 14.3 / 15.5 | 0.33 |
+| `quality` (rev 30) | 10.2 / 11.1 | 0.19 |
+| `quality-exact` (4–8 experts, no substitutions) | 4.3 / 4.8 | 0.10 |
 | `fast` (3 experts per token) | 7.0 / 11.3 / 9.9 | 0.47 |
 
 Rev 30's `balanced` and `quality` substitute cached experts for uncached ones
-(`--moe-route-bias 1`); their rows were measured as rev 29 rows with that option. In the
-same rev 29 run, the old balanced (rank-3 drop, no substitutions) made 8.4 / 8.0 tok/s
-at KL 0.32. So the new `quality` beats the old `balanced` on speed *and* faithfulness.
+(`--moe-route-bias 1`). On the board, balanced without substitutions ran at 9.6 / 7.9
+tok/s with the same KL (0.327), so substitution costs nothing measurable there.
+`--moe-route-bias 0.5` is the more faithful middle: KL 0.29, about 11 tok/s.
 `quality-exact` is the old `quality` for when every expert should be the router's own pick.
 
 Prompts go in at 15–24 tok/s for short chats and up to ~70 tok/s for long ones. Before
