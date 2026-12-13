@@ -25,15 +25,9 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 30).**
-> - **Measured on the BC-250:**
->   - everything through rev 30, including the new defaults: balanced and quality with
->     substitution routing, `quality-exact`, the q8_0 KV cache, and the fitted predictor.
-> - **Not yet measured on the board:**
->   - the second drive found automatically with `--moe-mirror auto` (rev 29.2); no USB
->     drive was plugged in during the rev 30 run.
->
-> Results are in the table below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md).
+> **Test status (rev 30).** Everything in rev 30 has been measured on the BC-250,
+> including a USB copy found with `--moe-mirror auto` together with substitution routing.
+> The results are in the table below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md).
 
 ## Results on the board
 

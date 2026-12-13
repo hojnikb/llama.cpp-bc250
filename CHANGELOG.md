@@ -33,6 +33,19 @@ Board results (fn-rev30-test):
   - Reading ahead in quality made it slower (135 vs 120 ms), so quality keeps read-ahead off.
 - **`--nvme-ubatch 4096`** gave no gain on a 4,800-token prompt (73 tok/s either way), so
   the batch stays at 2048.
+- **Second drive together with routing** (a second run, with the USB copy plugged in and
+  found by `--moe-mirror auto`): the copy served 18–20% of the bytes, with no failed reads.
+
+  | | ms per token | prompt tok/s | disk MiB/s |
+  |---|---|---|---|
+  | balanced | 93 | 22–24 | 742 |
+  | balanced + mirror | 86 | 27–29 | 892 |
+  | quality | 117 | 15–16 | 756 |
+  | quality + mirror | 108 | 19–20 | 928 |
+
+  Decode is 7–8% faster per token and prompts about 20% faster. Routing had already
+  halved the disk misses, so the gain is a bit smaller than in rev 28. `--moe-mirror auto`
+  stays the default.
 
 - **Presets.** The rev 29 board run measured these, so they are now defaults:
   - `balanced` routes with `--moe-route-bias 1`: 137 → 98 ms per token, KL 0.321 → 0.345.
