@@ -5,6 +5,21 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 31 — on llama.cpp b13235 (2026-12-13)
+- Rebased onto llama.cpp b13235 (6790357), 45 upstream commits after b13190. The patches
+  applied without conflicts. The upstream changes that touch the same files:
+  - the scheduler now grows its hash table when a graph needs more room;
+  - small changes in the graph, context and Vulkan code.
+- Same features and defaults as rev 30.1.
+- Checked in the sandbox (software Vulkan):
+  - with substitution routing off, the KL divergence of the test model is identical to rev 30
+    (0.287934);
+  - MTP draft routing leaves the output unchanged;
+  - the Unsloth end-to-end test passes;
+  - `build.sh` builds from scratch.
+
+  Not yet run on the board.
+
 ## rev 30.1 — a faster fit (2026-12-13)
 - `fn-pred-fit.py` now does one eigendecomposition per layer for all λ, and counts hits
   vectorized. On the board the rev 30 fit took 2.5 hours. Arch's numpy uses the

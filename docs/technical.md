@@ -3,8 +3,8 @@
 The full reference for the options, how each part works, and the board measurements of
 every revision. The project page is [https://hojnikb.github.io/llama.cpp-bc250/](https://hojnikb.github.io/llama.cpp-bc250/); the sources are at [https://github.com/hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250).
 
-Since rev 27 the patches apply to llama.cpp **b13190** (e43fe3b); revisions 1–26 were
-built on b13019 (7f6ead1). The build is called *flashnext* in the logs.
+Since rev 31 the patches apply to llama.cpp **b13235** (6790357); revisions 27–30 were built
+on b13190 (e43fe3b), revisions 1–26 on b13019 (7f6ead1). The build is called *flashnext* in the logs.
 
 A llama.cpp build with three main additions, made to sit in Unsloth Studio's custom
 llama.cpp folder:
@@ -30,7 +30,7 @@ Built for Vulkan (RADV, gfx1013), Zen 2 (AVX2/FMA, `-mtune=znver2`). Needs glibc
     # Studio → Settings → llama.cpp → custom folder: ~/…/dist/llama.cpp-bc250
     # or: export UNSLOTH_LLAMA_CPP_PATH=~/…/dist/llama.cpp-bc250
 
-Studio reads the build number (13190) and the flags from `--help`, and shows live
+Studio reads the build number (13235) and the flags from `--help`, and shows live
 prefill/decode speed as with stock llama.cpp.
 
 ## Choosing the mode and preset from Studio

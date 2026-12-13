@@ -22,8 +22,10 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 30).** Everything in rev 30 has been measured on the BC-250,
+> **Test status (rev 31).** Everything in rev 30 has been measured on the BC-250,
 > including a USB copy found with `--moe-mirror auto` together with substitution routing.
+> Rev 31 is the same code rebased onto llama.cpp b13235. It has been checked in the
+> sandbox, but not yet run on the board.
 > The results are in the table below and in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results on the board
@@ -88,7 +90,7 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
-./build.sh                      # clones llama.cpp b13190, applies the patches, builds
+./build.sh                      # clones llama.cpp b13235, applies the patches, builds
 ```
 
 Now make a coffee: the Vulkan shaders take a while to compile. The result lands in
@@ -190,7 +192,7 @@ Every option, its default and the measurements behind it are in
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout b13190                         # the release in patches/BASE
+git checkout b13235                         # the release in patches/BASE
 git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```

@@ -4,7 +4,7 @@
 #
 #   ./build.sh                    # the llama.cpp release the patches were tested on (see patches/BASE)
 #   ./build.sh --ref latest       # the newest llama.cpp release (the patches may not apply; then use the tested one)
-#   ./build.sh --ref b13190       # any tag, branch or commit of llama.cpp
+#   ./build.sh --ref b13235       # any tag, branch or commit of llama.cpp
 #
 # Options:
 #   --ref REF        llama.cpp tag/branch/commit, "tested" (default) or "latest" (newest bNNNNN release tag)

@@ -1,4 +1,4 @@
-From 4ffc0308743208dbd4326465cdaa1c9ffe771d54 Mon Sep 17 00:00:00 2001
+From 92e8dd561e7c8f37e6381261d7d6730e12266e3c Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)
@@ -38,7 +38,7 @@ index c454f6bb3..9546bf32c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9..ea4662072 100644
+index 84c413878..bebc57329 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -259,7 +259,7 @@ index bd8b7c4e9..ea4662072 100644
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/common/common.cpp b/common/common.cpp
-index f377f44c4..502e34ba4 100644
+index 5cd1fcbb9..bfc30ad84 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -270,7 +270,7 @@ index f377f44c4..502e34ba4 100644
  #include "log.h"
  #include "llama.h"
  #include "sampling.h"
-@@ -1278,6 +1279,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1279,6 +1280,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
  
  common_init_result::common_init_result(common_params & params, bool model_only) :
      pimpl(new impl{}) {
@@ -279,7 +279,7 @@ index f377f44c4..502e34ba4 100644
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
  
-@@ -1708,6 +1711,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1709,6 +1712,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
@@ -287,7 +287,7 @@ index f377f44c4..502e34ba4 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -1783,6 +1787,24 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1784,6 +1788,24 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -313,7 +313,7 @@ index f377f44c4..502e34ba4 100644
  }
  
 diff --git a/common/common.h b/common/common.h
-index 6f13389fd..9c56be790 100644
+index 84b507d8d..3c38ca738 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -479,6 +479,55 @@ struct lr_opt {
