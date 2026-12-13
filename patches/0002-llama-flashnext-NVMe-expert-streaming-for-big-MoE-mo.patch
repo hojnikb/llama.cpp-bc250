@@ -1,4 +1,4 @@
-From 23825ef7ccb6352467ad7d414adf54dd0516762b Mon Sep 17 00:00:00 2001
+From 9f8e7bf65d3882f14435486c586bd0b9d2c9c72d Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 2/3] llama: flashnext NVMe expert streaming for big MoE models
@@ -8,8 +8,8 @@ Expert cache with O_DIRECT staged I/O, next-layer read-ahead, cache-aware routin
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
- include/llama.h            |   26 +
- src/llama-context.cpp      |  168 +-
+ include/llama.h            |   29 +
+ src/llama-context.cpp      |  176 +-
  src/llama-cparams.h        |   21 +
  src/llama-graph.cpp        |  195 ++-
  src/llama-graph.h          |   10 +
@@ -17,14 +17,14 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
  src/llama-mmap.h           |   12 +
  src/llama-model-loader.cpp |   51 +
  src/llama-model.cpp        |    3 +-
- src/llama-moe-cache.cpp    | 3349 +++++++++++++++++++++++++-----------
+ src/llama-moe-cache.cpp    | 3360 +++++++++++++++++++++++++-----------
  src/llama-moe-cache.h      |   84 +-
  src/models/inkling2.cpp    |  191 +-
  src/models/models.h        |    9 +-
- 13 files changed, 3368 insertions(+), 1085 deletions(-)
+ 13 files changed, 3390 insertions(+), 1085 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee628..c0217916d 100644
+index b4a6ee628..f0dfbc29e 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -365,6 +365,7 @@ extern "C" {
@@ -35,7 +35,7 @@ index b4a6ee628..c0217916d 100644
      };
  
      struct llama_sampler_seq_config {
-@@ -409,6 +410,31 @@ extern "C" {
+@@ -409,6 +410,34 @@ extern "C" {
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
  
@@ -57,18 +57,21 @@ index b4a6ee628..c0217916d 100644
 +        bool     moe_overlap;          // flashnext rev 25: record the next split while the MoE cache reads its experts
 +        int32_t  moe_gpu_boost_mhz;    // flashnext rev 26: GPU clock asked from cyan-skillfish-governor while computing (0 = off)
 +        const char * moe_mirror;       // flashnext rev 28: folder with copies of the model files on another drive (nullptr = off)
-+        int32_t  moe_mirror_threads;
++        int32_t  moe_mirror_threads;   // flashnext rev 28: I/O threads reading those copies
 +        float    moe_route_bias;       // flashnext rev 29: substitution cache-aware routing while decoding, log-weight bonus of a cached
 +                                       // candidate (0 = off; FLASHNEXT_ROUTE_BIAS overrides)
-+        float    moe_route_bias_mtp;
++        float    moe_route_bias_mtp;   // the same for an MTP draft context only (exact output; FLASHNEXT_ROUTE_BIAS_MTP overrides)
 +        const char * moe_predictor;    // flashnext rev 30: fitted read-ahead predictor file (fn-pred-fit.py), nullptr = the next
-+                                       // layer's router (FLASHNEXT_PREDICTOR overrides)   // the same for an MTP draft context only (exact output; FLASHNEXT_ROUTE_BIAS_MTP overrides)   // flashnext rev 28: I/O threads reading those copies
++                                       // layer's router (FLASHNEXT_PREDICTOR overrides)
++        float    moe_route_cap;        // flashnext rev 32: substitution routing displaces at most this share of the kept router
++                                       // weight per token and layer (0 = no cap; FLASHNEXT_ROUTE_CAP overrides)
++        int32_t  moe_route_protect;    // flashnext rev 32: the router's top N experts are never displaced (FLASHNEXT_ROUTE_PROTECT)
 +
          // Abort callback
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 77c9d4b75..4b2753fcc 100644
+index 77c9d4b75..5fa3d8c55 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -397,6 +397,71 @@ llama_context::llama_context(
@@ -143,7 +146,7 @@ index 77c9d4b75..4b2753fcc 100644
      // resolved after flash attention, see resolve_fused_ops()
      {
          cparams.fused_kv_rows = false;
-@@ -637,7 +702,68 @@ llama_context::llama_context(
+@@ -637,7 +702,74 @@ llama_context::llama_context(
          }
  
          if (cparams.moe_cache_size > 0) {
@@ -192,9 +195,15 @@ index 77c9d4b75..4b2753fcc 100644
 +                const char * ec  = getenv("FLASHNEXT_ROUTE_CAND");
 +                const char * er  = getenv("FLASHNEXT_ROUTE_RENORM");
 +                const int32_t n_cand = cparams.moe_route_bias > 0.0f || mtp > 0.0f ? (ec ? atoi(ec) : 16) : 0;
-+                moe_cache->set_route_options(n_cand, er != nullptr && atoi(er) != 0);
++                // rev 32: a cap on the displaced router weight and protected top ranks (both off by default)
++                const char * ecap = getenv("FLASHNEXT_ROUTE_CAP");
++                const char * epro = getenv("FLASHNEXT_ROUTE_PROTECT");
++                const float   cap  = std::max(0.0f, ecap ? (float) atof(ecap) : params.moe_route_cap);
++                const int32_t prot = std::max(0, epro ? atoi(epro) : params.moe_route_protect);
++                moe_cache->set_route_options(n_cand, er != nullptr && atoi(er) != 0, cap, prot);
 +                if (n_cand > 0) {
-+                    LLAMA_LOG_INFO("%s: flashnext route: bias %.2f, MTP draft bias %.2f\n", __func__, cparams.moe_route_bias, std::max(0.0f, mtp));
++                    LLAMA_LOG_INFO("%s: flashnext route: bias %.2f, MTP draft bias %.2f, cap %.2f, protected top %d\n", __func__,
++                        cparams.moe_route_bias, std::max(0.0f, mtp), cap, prot);
 +                }
 +            }
 +            if (!model.no_alloc()) {
@@ -213,7 +222,7 @@ index 77c9d4b75..4b2753fcc 100644
          }
  
          sched_reserve();
-@@ -990,6 +1116,9 @@ void llama_context::synchronize() {
+@@ -990,6 +1122,9 @@ void llama_context::synchronize() {
      }
  
      ggml_backend_sched_synchronize(sched.get());
@@ -223,7 +232,7 @@ index 77c9d4b75..4b2753fcc 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -2450,6 +2579,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2450,6 +2585,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -233,7 +242,7 @@ index 77c9d4b75..4b2753fcc 100644
          const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
  
          if (!res) {
-@@ -3291,6 +3423,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3291,6 +3429,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          st.ids = ids;
      }
  
@@ -247,7 +256,7 @@ index 77c9d4b75..4b2753fcc 100644
      // group consecutive experts and copy them together
      for (int64_t first = 0; first < n_expert; ) {
          if (!st.used[first]) {
-@@ -3310,8 +3449,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3310,8 +3455,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                  e++;
                  continue;
              }
@@ -258,7 +267,7 @@ index 77c9d4b75..4b2753fcc 100644
              }
              e   += n;
              next = e;
-@@ -3321,15 +3460,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3321,15 +3466,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t offset  = next*expert_size;
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
@@ -277,7 +286,7 @@ index 77c9d4b75..4b2753fcc 100644
      }
  
      return true;
-@@ -4538,6 +4676,22 @@ llama_context_params llama_context_default_params() {
+@@ -4538,6 +4682,24 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -297,6 +306,8 @@ index 77c9d4b75..4b2753fcc 100644
 +        /*.moe_route_bias              =*/ 0.0f,
 +        /*.moe_route_bias_mtp          =*/ 0.0f,
 +        /*.moe_predictor               =*/ nullptr,
++        /*.moe_route_cap               =*/ 0.0f,
++        /*.moe_route_protect           =*/ 0,
          /*.abort_callback              =*/ nullptr,
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
@@ -1108,7 +1119,7 @@ index 57d3a0316..165858f51 100644
  
      return result;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c778e..3a52cd44c 100644
+index 9899c778e..a76be1c3e 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -2,46 +2,616 @@
@@ -2607,7 +2618,7 @@ index 9899c778e..3a52cd44c 100644
  
      int32_t n_expert_used;
  
-@@ -1025,13 +1112,42 @@ struct llama_moe_cache::impl {
+@@ -1025,13 +1112,45 @@ struct llama_moe_cache::impl {
      uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
      int32_t  n_zero    = 0; // zero slots per group
  
@@ -2641,6 +2652,9 @@ index 9899c778e..3a52cd44c 100644
 +    static constexpr int32_t route_one = 1 << 24;
 +    int32_t route_n_cand = 0;
 +    bool    route_renorm = false;
++    float   route_cap     = 0.0f; // rev 32: max displaced share of the kept router weight (0 = no cap)
++    int32_t route_protect = 0;    // rev 32: ranks never displaced
++    uint64_t stats_route_capped = 0;
 +    std::vector<int32_t> route_ids;
 +    std::vector<float>   route_w;
 +    std::vector<std::pair<int32_t, int32_t>> route_pairs; // displaced, substitute
@@ -2654,7 +2668,7 @@ index 9899c778e..3a52cd44c 100644
      // slot maps in host memory
      ggml_context_ptr ctx_host;
      ggml_backend_buffer_ptr buf_host;
-@@ -1040,7 +1156,512 @@ struct llama_moe_cache::impl {
+@@ -1040,7 +1159,512 @@ struct llama_moe_cache::impl {
      // views used by copy_experts
      ggml_context_ptr ctx_views;
  
@@ -3168,7 +3182,7 @@ index 9899c778e..3a52cd44c 100644
              n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
          for (size_t i = 0; i < backends.size(); ++i) {
              const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
-@@ -1060,6 +1681,14 @@ struct llama_moe_cache::impl {
+@@ -1060,6 +1684,14 @@ struct llama_moe_cache::impl {
              throw std::runtime_error("MoE cache requires a MoE model");
          }
  
@@ -3183,7 +3197,7 @@ index 9899c778e..3a52cd44c 100644
          // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
          for (size_t il = 0; il < model.layers.size(); ++il) {
              std::vector<llama_moe_cache_scales> scales;
-@@ -1167,18 +1796,15 @@ struct llama_moe_cache::impl {
+@@ -1167,18 +1799,15 @@ struct llama_moe_cache::impl {
              }
              write_trace_header(split_sum);
          }
@@ -3206,7 +3220,7 @@ index 9899c778e..3a52cd44c 100644
              const int32_t max_slots = g.layers.size()*n_expert;
              while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                  g.n_slots++;
-@@ -1279,7 +1905,9 @@ struct llama_moe_cache::impl {
+@@ -1279,7 +1908,9 @@ struct llama_moe_cache::impl {
                      }
                      bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
                  }
@@ -3217,7 +3231,7 @@ index 9899c778e..3a52cd44c 100644
                  ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                  layer_of[l.slot_map] = { il, false };
                  buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
-@@ -1296,15 +1924,60 @@ struct llama_moe_cache::impl {
+@@ -1296,15 +1927,60 @@ struct llama_moe_cache::impl {
              devices[g.id].buf_size += alloc_size(g, g.n_slots);
          }
  
@@ -3282,7 +3296,7 @@ index 9899c778e..3a52cd44c 100644
              }
          }
          buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
-@@ -1332,52 +2005,14 @@ struct llama_moe_cache::impl {
+@@ -1332,52 +2008,14 @@ struct llama_moe_cache::impl {
                  for (int32_t il : g.layers) {
                      if (layers[il].slot_map != nullptr) {
                          int32_t * slots = (int32_t *) layers[il].slot_map->data;
@@ -3337,7 +3351,7 @@ index 9899c778e..3a52cd44c 100644
          // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
          for (device & d : devices) {
              if (d.buf) {
-@@ -1386,6 +2021,33 @@ struct llama_moe_cache::impl {
+@@ -1386,6 +2024,33 @@ struct llama_moe_cache::impl {
          }
          ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
  
@@ -3371,7 +3385,7 @@ index 9899c778e..3a52cd44c 100644
          for (size_t id = 0; id < devices.size(); ++id) {
              const device & d = devices[id];
              if (d.host_bytes == 0) {
-@@ -1401,77 +2063,6 @@ struct llama_moe_cache::impl {
+@@ -1401,77 +2066,6 @@ struct llama_moe_cache::impl {
                  }
              }
          }
@@ -3449,7 +3463,7 @@ index 9899c778e..3a52cd44c 100644
      }
  
      // the device that caches layer il
-@@ -1518,206 +2109,522 @@ struct llama_moe_cache::impl {
+@@ -1518,206 +2112,522 @@ struct llama_moe_cache::impl {
      }
  
      ~impl() {
@@ -3472,8 +3486,18 @@ index 9899c778e..3a52cd44c 100644
              fclose(trace);
          }
 +        dump_close();
-+    }
-+
+     }
+ 
+-    // the lookup of the selected experts of a layer of group g in the state on the device, which the device updates: I32 [n_ids, 4]
+-    // the slot of each selected expert, the expert to copy to that slot (-1 if it is cached),
+-    // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
+-    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids) const {
+-        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay };
+-        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+-        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+-        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
+-        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
+-        return res;
 +    // ---- flashnext rev 30: trained read-ahead predictor ----------------------------------------------------------------
 +    // --moe-predictor FILE: per layer l a matrix P_l [n_embd, n_expert] (F16) fitted by fn-pred-fit.py, the router of
 +    // layer l + 1 plus a ridge correction (after AIEngineOnSmallUniMem's S15/S17 predictor), applied to layer l's MoE
@@ -3679,18 +3703,8 @@ index 9899c778e..3a52cd44c 100644
 +        fwrite(h, sizeof(int32_t), 3, dump);
 +        fwrite(dump_h.data(), sizeof(ggml_fp16_t), n, dump);
 +        dump_bytes += n*2;
-     }
- 
--    // the lookup of the selected experts of a layer of group g in the state on the device, which the device updates: I32 [n_ids, 4]
--    // the slot of each selected expert, the expert to copy to that slot (-1 if it is cached),
--    // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
--    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids) const {
--        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay };
--        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
--        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
--        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
--        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
--        return res;
++    }
++
 +    // ---- flashnext elastic cache ----------------------------------------------------------------------------------------
 +    llama_moe_cache_elastic el;
 +    bool elastic = false;
@@ -4134,7 +4148,7 @@ index 9899c778e..3a52cd44c 100644
      }
  
      // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
-@@ -1729,7 +2636,8 @@ struct llama_moe_cache::impl {
+@@ -1729,7 +2639,8 @@ struct llama_moe_cache::impl {
          const layer & l = layers[il];
  
          // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
@@ -4144,7 +4158,7 @@ index 9899c778e..3a52cd44c 100644
              return nullptr;
          }
          GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
-@@ -1775,11 +2683,7 @@ struct llama_moe_cache::impl {
+@@ -1775,11 +2686,7 @@ struct llama_moe_cache::impl {
          }
          const binding & b = it->second;
          const group & g = groups[layers[b.il].ig];
@@ -4157,7 +4171,7 @@ index 9899c778e..3a52cd44c 100644
              return 0;
          }
  
-@@ -1807,6 +2711,186 @@ struct llama_moe_cache::impl {
+@@ -1807,6 +2714,191 @@ struct llama_moe_cache::impl {
          return n;
      }
  
@@ -4305,6 +4319,11 @@ index 9899c778e..3a52cd44c 100644
 +            if (d < 0 || c >= n_cand || !(route_w[c]*gain > route_w[d]) || !(route_w[d] > 0.0f)) {
 +                break;
 +            }
++            // rev 32: the top ranks stay, and the displaced weight stays under the cap (the losers only get stronger)
++            if (d < route_protect || (route_cap > 0.0f && w_disp + route_w[d] > route_cap*w_kept)) {
++                stats_route_capped++;
++                break;
++            }
 +            route_pairs.emplace_back(d, c);
 +            w_disp += route_w[d];
 +            d--;
@@ -4344,7 +4363,7 @@ index 9899c778e..3a52cd44c 100644
      bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
          const auto it = layer_of.find(src);
          if (it == layer_of.end()) {
-@@ -1817,11 +2901,8 @@ struct llama_moe_cache::impl {
+@@ -1817,11 +2909,8 @@ struct llama_moe_cache::impl {
          layer & l = layers[il];
          group & g = groups[l.ig];
  
@@ -4358,7 +4377,7 @@ index 9899c778e..3a52cd44c 100644
  
          // the get_rows that looks up the slots of the selected experts
          const int n_nodes = ggml_graph_n_nodes(graph);
-@@ -1833,6 +2914,8 @@ struct llama_moe_cache::impl {
+@@ -1833,6 +2922,8 @@ struct llama_moe_cache::impl {
              }
          }
          GGML_ASSERT(lookup != nullptr);
@@ -4367,7 +4386,7 @@ index 9899c778e..3a52cd44c 100644
  
          // the selected experts must be computed in an earlier split
          // the scheduler starts a new split at the lookup because it reads a host weight, unless the lookup is the first node of its split
-@@ -1848,16 +2931,52 @@ struct llama_moe_cache::impl {
+@@ -1848,16 +2939,52 @@ struct llama_moe_cache::impl {
  
          // a copy of the 1D ids has no source to read the shape from
          const int32_t n_used = l.n_used;
@@ -4425,7 +4444,7 @@ index 9899c778e..3a52cd44c 100644
  
          // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
          const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
-@@ -1867,9 +2986,17 @@ struct llama_moe_cache::impl {
+@@ -1867,9 +2994,17 @@ struct llama_moe_cache::impl {
              return (size_t) (acc >> 16);
          };
          size_t n_hit = 0;
@@ -4444,7 +4463,7 @@ index 9899c778e..3a52cd44c 100644
          if (has_cpu) {
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
-@@ -1888,24 +3015,18 @@ struct llama_moe_cache::impl {
+@@ -1888,24 +3023,18 @@ struct llama_moe_cache::impl {
              const ggml_tensor * w    = l.experts[ip];
              ggml_tensor       * bank = g.banks[ip];
              const size_t expert_size = w->nb[2];
@@ -4471,7 +4490,7 @@ index 9899c778e..3a52cd44c 100644
                          bytes += n*scale_size;
                      }
                  }
-@@ -1913,9 +3034,50 @@ struct llama_moe_cache::impl {
+@@ -1913,9 +3042,50 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -4525,7 +4544,7 @@ index 9899c778e..3a52cd44c 100644
          }
  
          stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
-@@ -1925,12 +3087,75 @@ struct llama_moe_cache::impl {
+@@ -1925,12 +3095,75 @@ struct llama_moe_cache::impl {
          st.bytes  += bytes;
  
          // the next copy synchronizes the backend before it changes the slot map again
@@ -4570,9 +4589,9 @@ index 9899c778e..3a52cd44c 100644
 +        }
 +        if (stats_route_calls > 0) {
 +            LLAMA_LOG_INFO("llama_moe_cache: flashnext route: %zu of %zu kept experts (%.1f%%) replaced by a cached candidate, "
-+                "%.2f per layer call, displaced router weight %.2f%% of the kept on average%s\n",
++                "%.2f per layer call, displaced router weight %.2f%% of the kept on average, %zu stopped by the cap or protection%s\n",
 +                stats_route_sub, stats_route_kept, stats_route_kept ? 100.0*stats_route_sub/stats_route_kept : 0.0,
-+                stats_route_sub/(double) stats_route_calls, 100.0*stats_route_mass/stats_route_calls,
++                stats_route_sub/(double) stats_route_calls, 100.0*stats_route_mass/stats_route_calls, (size_t) stats_route_capped,
 +                stats_route_miss ? " (some selections did not match their candidates)" : "");
 +        }
 +        LLAMA_LOG_INFO("llama_moe_cache: flashnext decode: %zu layer calls, %.2f misses/call, wait %.3f ms/call, I/O %.3f ms/call, "
@@ -4602,7 +4621,7 @@ index 9899c778e..3a52cd44c 100644
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
              if (n == 0) {
-@@ -1941,36 +3166,111 @@ struct llama_moe_cache::impl {
+@@ -1941,36 +3174,114 @@ struct llama_moe_cache::impl {
          };
          log("ubatch <= 8", stats_small);
          log("ubatch  > 8", stats_large);
@@ -4679,12 +4698,15 @@ index 9899c778e..3a52cd44c 100644
 +    pimpl->set_cache_aware(rank);
 +}
 +
-+void llama_moe_cache::set_route_options(int32_t n_cand, bool renorm) {
-+    pimpl->route_n_cand = std::max(0, n_cand);
-+    pimpl->route_renorm = renorm;
++void llama_moe_cache::set_route_options(int32_t n_cand, bool renorm, float cap, int32_t protect) {
++    pimpl->route_n_cand  = std::max(0, n_cand);
++    pimpl->route_renorm  = renorm;
++    pimpl->route_cap     = std::max(0.0f, cap);
++    pimpl->route_protect = std::max(0, protect);
 +    if (pimpl->route_n_cand > 0) {
-+        LLAMA_LOG_INFO("llama_moe_cache: flashnext route: substitution cache-aware routing over the top %d candidates%s\n",
-+            pimpl->route_n_cand, renorm ? ", weights renormalized" : "");
++        LLAMA_LOG_INFO("llama_moe_cache: flashnext route: substitution cache-aware routing over the top %d candidates%s, "
++            "displaced weight cap %s, top %d protected\n", pimpl->route_n_cand, renorm ? ", weights renormalized" : "",
++            pimpl->route_cap > 0.0f ? std::to_string(pimpl->route_cap).c_str() : "off", pimpl->route_protect);
 +    }
 +}
 +
@@ -4726,7 +4748,7 @@ index 9899c778e..3a52cd44c 100644
      // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
      bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-@@ -1980,8 +3280,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1980,8 +3291,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
      ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
      if (slot_map == nullptr) {
@@ -4737,7 +4759,7 @@ index 9899c778e..3a52cd44c 100644
      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
          if (w == nullptr) {
              continue;
-@@ -1993,6 +3295,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1993,6 +3306,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
          ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
          ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
@@ -4745,7 +4767,7 @@ index 9899c778e..3a52cd44c 100644
          ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
          if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
              return {};
-@@ -2003,67 +3306,59 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2003,67 +3317,59 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (!ggml_is_contiguous(ids)) {
          ids = ggml_cont(ctx0, ids);
      }
@@ -4855,7 +4877,7 @@ index 9899c778e..3a52cd44c 100644
  
      // the misses computed from the host experts, read after the lookup has picked them
      ggml_tensor * cpu_ids = nullptr;
-@@ -2072,7 +3367,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2072,7 +3378,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -4872,7 +4894,7 @@ index 9899c778e..3a52cd44c 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -2080,12 +3383,6 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
+@@ -2080,12 +3394,6 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
      GGML_ASSERT(lookup.slots != nullptr);
  
      ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
@@ -4885,7 +4907,7 @@ index 9899c778e..3a52cd44c 100644
      if (lookup.cpu_ids != nullptr) {
          // the cached experts and the misses computed from the host experts, each reads the others as zero
          // the cached experts come first in the graph, so that they are computed while the misses are
-@@ -2109,21 +3406,6 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -2109,21 +3417,6 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
      return pimpl->copy_experts(backend, w, dst, e, last);
  }
  
@@ -4907,7 +4929,7 @@ index 9899c778e..3a52cd44c 100644
  std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
-@@ -2134,10 +3416,5 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+@@ -2134,10 +3427,5 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
      if (pimpl->buf_host) {
          res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
      }
@@ -4919,7 +4941,7 @@ index 9899c778e..3a52cd44c 100644
      return res;
  }
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 781d413d0..f879216ff 100644
+index 781d413d0..2151ecb5b 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -17,7 +17,7 @@ struct llama_moe_cache_layer {
@@ -5019,7 +5041,7 @@ index 781d413d0..f879216ff 100644
 +    bool dumping() const;
 +    void set_dump(int32_t il, ggml_tensor * x, ggml_tensor * gate) const;
 +
-+    void set_route_options(int32_t n_cand, bool renorm);
++    void set_route_options(int32_t n_cand, bool renorm, float cap = 0.0f, int32_t protect = 0);
 +    int32_t route_candidates() const; // 0 if substitution routing is off
 +    void set_route(int32_t il, ggml_tensor * cand, ggml_tensor * cand_w, float bias) const;
 +

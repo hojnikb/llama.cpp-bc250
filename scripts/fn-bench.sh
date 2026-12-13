@@ -20,7 +20,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -206,7 +206,7 @@ PY
             sed 's/^[0-9. ]*I llama_moe_cache: /    /' | tail -n 12 || true
     fi
     echo "    $(fn_gpu_summary "$out.$label.gpu")"
-    grep -E "flashnext|llama_moe_cache|MoE cache|ggml_sched timing" "$out.$label.log" | sed "s/^/    /" || true
+    grep -E "flashnext|llama_moe_cache|MoE cache|ggml_sched timing|GPU replay" "$out.$label.log" | sed "s/^/    /" || true
 }
 
 # replay the recorded routing of rows through other expert cache policies and sizes (fn-cache-sim.py)
@@ -270,6 +270,88 @@ for l in labels:
 PY
 }
 
+# rev 32: the folder on a mounted USB drive with a copy of the model (as --moe-mirror auto finds it), empty if none
+find_usb_copy() {
+    local first=$model want want_size tgt src d
+    want=$(basename "$first"); want_size=$(stat -L -c %s "$first" 2>/dev/null || echo 0)
+    while read -r tgt src; do
+        case "$src" in /dev/*) ;; *) continue ;; esac
+        tgt=$(printf '%b' "$tgt")
+        readlink -f "/sys/class/block/$(basename "$src")" 2>/dev/null | grep -q /usb || continue
+        for d in "$tgt/models" "$tgt"/models/*/ "$tgt"; do
+            d=${d%/}
+            if [ -f "$d/$want" ] && [ "$(stat -c %s "$d/$want")" = "$want_size" ]; then echo "$d"; return 0; fi
+        done
+    done < <(findmnt -rn -o TARGET,SOURCE 2>/dev/null)
+    return 0
+}
+
+# rev 32: one row with the CPU governor "performance", then back to what it was
+cpu_gov_saved=
+cpu_perf_row() { # label, server args...
+    local label=$1; shift
+    if [ "${FN_CPU_GOV:-1}" = 0 ]; then echo "# $label: skipped (FN_CPU_GOV=0)"; return; fi
+    if [ -z "$(fn_cpu_gov)" ]; then echo "# $label: skipped: no cpufreq"; return; fi
+    if [ "$(fn_cpu_gov)" = performance ]; then echo "# $label: skipped: the CPU governor is already performance"; return; fi
+    cpu_gov_saved=$(fn_cpu_gov_save)
+    if fn_cpu_gov_set performance; then
+        echo "# $label: CPU governor performance ($(fn_cpu_gov_info))"
+        server_run "$label" "$@"
+        fn_cpu_gov_restore "$cpu_gov_saved"
+        echo "# $label: CPU governor back to $(fn_cpu_gov)"
+    else
+        fn_cpu_gov_restore "$cpu_gov_saved"
+        echo "# $label: skipped: could not set the CPU governor to performance (needs sudo without a password prompt:"
+        echo "#   fn-rev32-test.sh asks once at its start; or the governor is not offered: $(fn_cpu_gov_info))"
+    fi
+    cpu_gov_saved=
+}
+
+# rev 32: decode ms per token, prompt speed, where the time goes and the replay counts of rows
+rev32_summary() { # labels...
+    python3 - "$out" "$@" <<'PY'
+import re, sys, os
+out, labels = sys.argv[1], sys.argv[2:]
+rows = {}
+for line in open(out, errors="replace"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) >= 6 and f[1] in ("1", "2"):
+        try:
+            rows.setdefault(f[0], []).append((float(f[2]), int(f[3]), float(f[4]), int(f[5])))
+        except ValueError:
+            pass
+print("    %-30s %9s %8s %9s  %s" % ("row", "ms/token", "tok/s", "prompt/s", "decode per token (last request) | GPU replay"))
+for l in labels:
+    r = rows.get(l)
+    if not r:
+        if os.path.exists(f"{out}.{l}.log"):
+            print("    %-30s failed or no rows" % l)
+        continue
+    tg = sum(x[2] for x in r)/len(r); pp = sum(x[0] for x in r)/len(r)
+    try:
+        t = open(f"{out}.{l}.log", errors="replace").read()
+    except OSError:
+        t = ""
+    d = re.findall(r"flashnext decode per token: ([^\n]*)", t)
+    rp = re.findall(r"GPU replay: \d+ graphs, \d+ replayed \(([\d.]+)%\)", t)
+    print("    %-30s %9.1f %8.2f %9.1f  %s%s" % (l, 1000.0/tg if tg > 0 else 0, tg, pp, (d[-1][:110] if d else "-"),
+          (" | replayed %s%%" % rp[-1]) if rp else ""))
+PY
+}
+
+# rev 32: are two rows' greedy replies the same (the replay must not change the output)
+same_text() { # label-a label-b
+    local run a b n=0 same=0
+    for run in 1 2; do
+        a="$out.$1.$run.txt"; b="$out.$2.$run.txt"
+        [ -s "$a" ] && [ -s "$b" ] || continue
+        n=$((n + 1)); cmp -s "$a" "$b" && same=$((same + 1))
+    done
+    if [ $n = 0 ]; then echo "#   $1 vs $2: no replies to compare"
+    elif [ $same = $n ]; then echo "#   $1 vs $2: the replies are identical ($n of $n)"
+    else echo "#   $1 vs $2: the replies DIFFER ($same of $n identical)"; fi
+}
+
 case "$mode" in
 flashnext)
     printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
@@ -312,6 +394,91 @@ for t, n, per, name in rows[:30]:
 ' || true
     fi
     fi
+    ;;
+rev32)
+    # rev 32: quality and quality-exact with prompt batch 2048 (was 1024); a cap on the router weight substitution
+    # routing may displace (--moe-route-cap) and protected top ranks (--moe-route-protect); the GPU replay experiment
+    # (--moe-gpu-replay on: recorded Vulkan command buffers submitted again for each token); quality-exact with the
+    # copy on a USB drive; the CPU governor "performance" against the default; then the KL divergence, where the
+    # replay rows must equal their rows without it (quality-exact exactly: it has no routing)
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; [ -n "$cpu_gov_saved" ] && fn_cpu_gov_restore "$cpu_gov_saved"; on_exit' EXIT
+    usb=${FN_MIRROR:-$(find_usb_copy)}
+    [ -n "$usb" ] && echo "# copy on a USB drive: $usb" || echo "# no copy of the model on a USB drive (<drive>/models): no mirror rows"
+    server_run   "balanced"                  --nvme-mode on --moe-preset balanced
+    server_run   "balanced-replay"           --nvme-mode on --moe-preset balanced --moe-gpu-replay on
+    cpu_perf_row "balanced-cpuperf"          --nvme-mode on --moe-preset balanced
+    server_run   "quality"                   --nvme-mode on --moe-preset quality
+    server_run   "quality-replay"            --nvme-mode on --moe-preset quality --moe-gpu-replay on
+    cpu_perf_row "quality-cpuperf"           --nvme-mode on --moe-preset quality
+    server_run   "quality-cap10"             --nvme-mode on --moe-preset quality --moe-route-cap 0.10
+    server_run   "quality-cap06"             --nvme-mode on --moe-preset quality --moe-route-cap 0.06
+    server_run   "quality-protect2"          --nvme-mode on --moe-preset quality --moe-route-protect 2
+    server_run   "quality-exact"             --nvme-mode on --moe-preset quality-exact
+    server_run   "quality-exact-replay"      --nvme-mode on --moe-preset quality-exact --moe-gpu-replay on
+    if [ -n "$usb" ]; then
+        server_run "quality-exact-mirror"        --nvme-mode on --moe-preset quality-exact --moe-mirror "$usb"
+        server_run "quality-exact-mirror-replay" --nvme-mode on --moe-preset quality-exact --moe-mirror "$usb" --moe-gpu-replay on
+        cpu_perf_row "quality-exact-mirror-replay-cpuperf" --nvme-mode on --moe-preset quality-exact --moe-mirror "$usb" --moe-gpu-replay on
+    fi
+    # a ~5000-token prompt: the new prompt batch 2048 against the old 1024
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-380} n_gen=32 server_run "quality-long"        --nvme-mode on --moe-preset quality
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-380} n_gen=32 server_run "quality-long-ub1024" --nvme-mode on --moe-preset quality --nvme-ubatch 1024
+    echo "# GPU replay: the greedy replies with and without it (quality-exact has no routing, so they must match)"
+    same_text quality-exact quality-exact-replay
+    [ -n "$usb" ] && same_text quality-exact-mirror quality-exact-mirror-replay
+    same_text quality quality-replay
+    echo "#   (quality and balanced route by what is cached, which depends on timing: their replies may differ either way)"
+    echo "# summary (ms/token from the TSV, runs 1 and 2)"
+    rows=(balanced balanced-replay balanced-cpuperf quality quality-replay quality-cpuperf quality-cap10 quality-cap06 quality-protect2
+          quality-exact quality-exact-replay quality-exact-mirror quality-exact-mirror-replay quality-exact-mirror-replay-cpuperf
+          quality-long quality-long-ub1024)
+    rev32_summary "${rows[@]}" || true
+    for l in quality quality-cap10 quality-cap06 quality-protect2; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        r=$(grep -h "flashnext route: [0-9]" "$f" 2>/dev/null | tail -n 1 | sed 's/.*flashnext route: //' || true)
+        echo "#   $l: route ${r:--}"
+    done
+    for l in quality quality-exact quality-long; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        echo "#   $l: $(grep -ho "batch [0-9]*/[0-9]*, ctx [0-9]*, expert cache [0-9]* MiB" "$f" | head -n 1)"
+    done
+    if [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one sequence decoded one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset quality-exact --moe-dynamic-k off --moe-cache-aware 0 -ctk f16 -ctv f16 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(-b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run quality              --moe-preset quality "${kb[@]}"
+            kld_run quality-replay       --moe-preset quality --moe-gpu-replay on "${kb[@]}"
+            kld_run quality-cap10        --moe-preset quality --moe-route-cap 0.10 "${kb[@]}"
+            kld_run quality-cap06        --moe-preset quality --moe-route-cap 0.06 "${kb[@]}"
+            kld_run quality-protect2     --moe-preset quality --moe-route-protect 2 "${kb[@]}"
+            kld_run quality-exact        --moe-preset quality-exact "${kb[@]}"
+            kld_run quality-exact-replay --moe-preset quality-exact --moe-gpu-replay on "${kb[@]}"
+            kld_table quality quality-replay quality-cap10 quality-cap06 quality-protect2 quality-exact quality-exact-replay || true
+            for l in quality-replay quality-exact-replay; do
+                g=$(grep -h "GPU replay:" "$out.kld-$l.log" 2>/dev/null | tail -n 1 | sed 's/.*GPU replay: //' || true)
+                echo "    $l: ${g:-no replay line (the option did not take effect?)}"
+            done
+            # the per-chunk rows and the summary, with and without the replay
+            a=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-quality-exact.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+            b=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-quality-exact-replay.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+            n=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±" "$out.kld-quality-exact.log" 2>/dev/null || true; } | wc -l)
+            if [ "$n" -gt 0 ] && [ "$a" = "$b" ]; then echo "    quality-exact with and without the replay: the same KL divergence, chunk by chunk (as it must be)"
+            elif [ "$n" -eq 0 ]; then echo "    quality-exact with and without the replay: no KL rows to compare"
+            else echo "    quality-exact with and without the replay: DIFFERENT KL divergence: the replay changed the output"; fi
+        else
+            echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
+    echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
 rev30)
     # rev 30: balanced and quality with substitution routing (B = 1) and a q8_0 KV cache by default, quality-exact (no

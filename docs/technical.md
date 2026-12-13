@@ -71,10 +71,13 @@ model Studio launches.
 | `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
 | `--moe-route-bias B` | preset: balanced and quality 1 (rev 30), fast and quality-exact 0 | rev 29: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
 | `--moe-route-bias-mtp B` | 0 (off) | rev 29: the same in the MTP draft context only (`--nvme-spec --spec-type draft-mtp`); the target verifies the drafts with exact routing, so the output does not change. `FLASHNEXT_ROUTE_BIAS_MTP` |
+| `--moe-route-cap F` | 0 (no cap) | rev 32, experimental: substitution routing displaces at most a share F of a token's kept router weight per layer (the weakest kept experts go first, so it stops at the first pair over the cap). `FLASHNEXT_ROUTE_CAP` |
+| `--moe-route-protect N` | 0 | rev 32, experimental: the router's top N experts are never displaced. `FLASHNEXT_ROUTE_PROTECT`. The exit log counts the pairs stopped by the cap or the protection |
+| `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
 | `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
 | `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap |
-| `--nvme-ubatch N` | 2048 (quality: 1024) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Quality keeps 1024: its 64k KV cache leaves no room for the bigger compute buffer |
+| `--nvme-ubatch N` | 2048 (rev 32: also quality and quality-exact; 1024 there with an F16 KV above 32k) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Until rev 31 quality kept 1024 for its 64k F16 KV cache; the q8_0 KV (rev 30) frees ~800 MiB there. Above 2048 × 32k tokens the memory reserve grows by the F16 attention mask (rev 32) |
 | `--moe-io-mode mmap\|pread\|direct` | direct in NVMe mode | how missed experts are read: `O_DIRECT` through a bounce buffer (default since rev 6: measured 730 MiB/s vs 537 for the mapping, +12% decode and +30–45% prompt; bypasses the page cache, which on the BC-250 shares the same 16 GB with the GPU), copied from the mapped file, or `pread` (466 MiB/s). If a direct read fails, that read falls back to the mapping. `FLASHNEXT_IO_CHUNK_KIB` (default 256) sets the read size per thread |
 
 Thinking cap: the preset's cap applies only when Studio did not set a reasoning
@@ -91,7 +94,7 @@ Studio plans an oversized model with partial offload (`-ngl`, `--fit`, `-ot`,
 - `--fit off`, expert cache sized from the free VRAM. The input embeddings
   (`token_embd`, and Flash-Next's 30 GiB per-layer embedding table) stay in the
   mapped file and are read on the CPU, so they do not count against VRAM
-- prompt batch 2048 tokens, 1024 for quality (`--nvme-ubatch` to change it)
+- prompt batch 2048 tokens (until rev 31 1024 for quality; `--nvme-ubatch` to change it)
 - no warm-up run, no speculative decoding (a draft would stream the experts of
   more tokens per step)
 - context capped by the preset
@@ -679,6 +682,44 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 32: limits for substitution routing, GPU replay (experimental)
+
+Rev 30 on the board: quality with substitution routing (B = 1) took 120 ms per token
+at KL 0.188, quality-exact 239 ms at KL 0.102. In between, two limits:
+
+- `--moe-route-cap F`: per token and layer, the displaced router weight stays under
+  F × the kept weight. Pairs go from the weakest kept expert up, so the cap stops at the
+  first pair that would cross it.
+- `--moe-route-protect N`: the top N ranks are never displaced; they carry most of the
+  weight.
+
+**GPU replay.** A decode step of Flash-Next is ~49 GPU submissions, one per MoE layer: the
+slot map lookup reads a host tensor, which splits the graph. Rev 30's breakdown had ~42–44
+ms per token "between layers", of which the CPU recording and submitting ~27 ms.
+`--moe-gpu-replay on`:
+
+- **Signature.** Each graph gets a signature: per node the op, the op parameters, the type,
+  flags, shapes, strides, data address and buffer, and its sources (node index, or the
+  same fields for a leaf). The graph object itself may be rebuilt for every token.
+- **Capture.** A graph seen the second time is captured: its command buffers come from a
+  pool of its own, without one-time-submit (simultaneous use), and its descriptor sets
+  from pools of its own, so no later recording can rewrite them. A full barrier starts it.
+  Whatever the MoE cache recorded before the graph (expert uploads) is submitted first.
+  A capture is dropped, and its graph not tried again, if it waited for the GPU halfway,
+  used host staging copies, or left work unsubmitted.
+- **Replay.** On a match the same command buffers are submitted with the same fences
+  (the almost-ready fence included), and the next recording starts with a full barrier.
+- **Invalidation.** Every capture is dropped when any device buffer is freed (the device's
+  buffer destroy count), and the least recently used one goes when 160 are kept. The
+  attention layers' graphs change every 256 tokens (KV view length), so they are captured
+  again.
+- **Log.** At exit and every 16384 graphs: graphs, replayed, captured, spoiled, dropped,
+  evicted.
+
+In the sandbox (software Vulkan, test MoE): 92% of the decode graphs replayed, and the KL
+divergence and greedy replies matched the runs without it exactly. The time it saves on
+the BC-250 is for `fn-rev32-test.sh` to say.
 
 ### Rev 28 on the board, and rev 29.1
 

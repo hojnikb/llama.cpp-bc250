@@ -5,6 +5,35 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 32 — quality's prompt batch, routing limits, GPU replay (2026-12-13)
+- **quality and quality-exact use prompt batch 2048** (was 1024). The q8_0 KV cache (rev 30)
+  freed ~800 MiB at their 64k context. With an F16 KV cache above 32k tokens they keep 1024.
+  The memory reserve now grows with the attention mask beyond 2048 × 32k (+128 MiB at
+  quality's 64k).
+- **Limits for substitution routing**, experimental and off by default:
+  - `--moe-route-cap F` displaces at most a share F of a token's kept router weight per
+    layer;
+  - `--moe-route-protect N` never displaces the router's top N experts.
+
+  Both go between quality (KL 0.188, 120 ms) and quality-exact (0.102, 239 ms).
+- **GPU replay**, an experiment, off by default (`--moe-gpu-replay on` or `GGML_VK_REPLAY=1`).
+  The Vulkan command buffers of a graph seen before are submitted again instead of being
+  recorded again, aimed at the ~27 ms per token of CPU recording between layers. Details in
+  [docs/technical.md](docs/technical.md#rev-32-limits-for-substitution-routing-gpu-replay-experimental).
+- `scripts/fn-rev32-test.sh` tests every change on the board:
+  - prompt batch 2048 against 1024;
+  - the cap and the protection (speed, KL);
+  - replay on and off (its replies and KL divergence must not change);
+  - quality-exact with a USB copy;
+  - the CPU governor `performance` against the default.
+- `fn-log-summary.sh` also shows the GPU replay line.
+- Checked in the sandbox (software Vulkan):
+  - with the new options unset, the KL divergence is the same as rev 31;
+  - with the replay, 92% of the decode graphs replayed, and the KL divergence and 300-token
+    greedy replies were identical to the runs without it.
+
+  Not yet run on the board.
+
 ## rev 31 — on llama.cpp b13235 (2026-12-13)
 - Rebased onto llama.cpp b13235 (6790357), 45 upstream commits after b13190. The patches
   applied without conflicts. The upstream changes that touch the same files:

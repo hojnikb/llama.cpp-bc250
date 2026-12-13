@@ -158,3 +158,39 @@ fn_find_model() {
     )
     return 0
 }
+
+# rev 32: the CPU frequency governor (cpufreq), for rows with "performance". Writing it needs root: sudo -n (no password
+# prompt in the middle of a run; fn-rev32-test.sh asks once at its start and keeps sudo's timestamp fresh)
+fn_cpu_gov() { # -> governor of cpu0, empty if there is no cpufreq
+    cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+}
+fn_cpu_gov_info() { # one line: driver, governor, the available ones, current/max kHz of cpu0
+    local d=/sys/devices/system/cpu/cpu0/cpufreq
+    [ -r "$d/scaling_governor" ] || { echo "no cpufreq"; return 0; }
+    echo "driver $(cat $d/scaling_driver 2>/dev/null), governor $(cat $d/scaling_governor), available: $(cat $d/scaling_available_governors 2>/dev/null)," \
+         "cpu0 $(( $(cat $d/scaling_cur_freq 2>/dev/null || echo 0) / 1000 ))/$(( $(cat $d/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz" \
+         "$( [ -r $d/energy_performance_preference ] && echo ", EPP $(cat $d/energy_performance_preference)")"
+}
+fn_cpu_gov_save() { # -> "cpuN=governor ..." for fn_cpu_gov_restore
+    local f c out=
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+        [ -r "$f" ] || continue
+        c=${f#/sys/devices/system/cpu/}; c=${c%%/*}
+        out+="$c=$(cat "$f") "
+    done
+    echo "$out"
+}
+fn_cpu_gov_set() { # GOVERNOR -> 0 if every CPU took it
+    local f rc=0
+    grep -qw "$1" /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || return 1
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+        echo "$1" | sudo -n tee "$f" > /dev/null 2>&1 || rc=1
+    done
+    return $rc
+}
+fn_cpu_gov_restore() { # "cpuN=governor ..." from fn_cpu_gov_save
+    local kv
+    for kv in $1; do
+        echo "${kv#*=}" | sudo -n tee "/sys/devices/system/cpu/${kv%%=*}/cpufreq/scaling_governor" > /dev/null 2>&1 || true
+    done
+}

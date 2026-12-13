@@ -22,11 +22,12 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 31).** Everything in rev 30 has been measured on the BC-250,
+> **Test status (rev 32).** Everything up to rev 30 has been measured on the BC-250,
 > including a USB copy found with `--moe-mirror auto` together with substitution routing.
-> Rev 31 is the same code rebased onto llama.cpp b13235. It has been checked in the
-> sandbox, but not yet run on the board.
-> The results are in the table below and in [CHANGELOG.md](CHANGELOG.md).
+> Rev 31 is the same code on llama.cpp b13235. Rev 32 adds prompt batch 2048 for the quality
+> presets, two limits for substitution routing and a GPU replay experiment. Rev 31 and 32 have
+> been checked in the sandbox only; `scripts/fn-rev32-test.sh` measures every rev 32 change
+> on the board. The results are in the table below and in [CHANGELOG.md](CHANGELOG.md).
 
 ## Results on the board
 
@@ -143,6 +144,9 @@ cd dist/llama.cpp-bc250
     weight. The understudy goes on with its own weight.
   - **Caps:** each preset sets a context cap and a thinking cap, so the model doesn't
     deliberate for 4,000 tokens over "hi".
+  - **Prompt batch:** 2048 tokens. Since rev 32 that includes quality and quality-exact,
+    because the q8_0 KV cache left room for it at 64k context. With an F16 KV cache above
+    32k they drop back to 1024.
 - **I/O engine:**
   - staged uploads through pinned memory;
   - read-ahead of the next layer's predicted experts. Since rev 30 the guesses can come
@@ -180,6 +184,16 @@ cd dist/llama.cpp-bc250
   - Off by default, because it changes the output, and only the board can say whether the
     speed is worth it. `--moe-route-bias-mtp B` does it only for MTP drafts, which the
     model checks anyway, so the output stays exact.
+- **Limits for substitution routing (experimental, rev 32).** `--moe-route-cap F` lets a
+  token give away at most a share F of its kept router weight per layer (0.1 = 10%), and
+  `--moe-route-protect N` never replaces the router's top N experts. Both are off until the
+  board says which one buys back quality at the smallest price.
+- **GPU replay (experiment, rev 32).** Every MoE layer of a decode step is its own GPU
+  submission, and recording those commands again for every token costs CPU time between
+  layers. `--moe-gpu-replay on` (or `GGML_VK_REPLAY=1`) records a layer's Vulkan command
+  buffers once and submits them again for as long as the graph stays the same. Nothing is
+  computed differently: the same commands, just not typed out again. Off by default until
+  the board shows what it saves.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
@@ -212,8 +226,13 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
-- `fn-rev27-test.sh` is the current regression test, about 45 minutes. It packs its
+- `fn-rev32-test.sh` tests every rev 32 change: prompt batch 2048 against 1024 for quality,
+  the routing cap and protection (speed and KL divergence), the GPU replay (its replies and
+  KL divergence must match the runs without it), quality-exact with a USB copy, and the
+  CPU governor `performance` against the default. It takes about 2.5 hours, asks for your
+  sudo password once for the governor rows (`FN_CPU_GOV=0` skips them), and packs its
   results into one archive.
+- `fn-rev27-test.sh` is the older regression test, about 45 minutes.
 - `fn-rev28-test.sh` (with `FN_MIRROR=/folder/with/copies`) tests a second drive. It runs
   `fn-disk-test.py`, compares the copy byte for byte, then measures the presets with and
   without the copy.
@@ -233,8 +252,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev30-test.sh` attached: board results are how defaults get changed around here.
-As said at the top, rev 29.1 to rev 30 have not been run on the board yet.
+archive of `./fn-rev32-test.sh` attached: board results are how defaults get changed around here.
+As said at the top, rev 31 and 32 have not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

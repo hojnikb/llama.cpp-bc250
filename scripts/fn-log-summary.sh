@@ -59,6 +59,7 @@ g "flashnext route: [0-9]" | strip | tail -n 1 | fold -s -w 118 | sed 's/^/  /'
 g "flashnext mirror: [0-9.]* MiB" | strip | tail -n 1 | sed 's/^/  /'
 g "flashnext elastic cache: [0-9]* shrinks" | strip | tail -n 1 | sed 's/^/  /'
 g "flashnext prefetch: [0-9]* predicted" | strip | tail -n 1 | cut -c1-160 | sed 's/^/  /'
+g "GPU replay: [0-9]* graphs" | strip | tail -n 1 | fold -s -w 118 | sed 's/^/  /'
 
 echo
 echo "== checks"
