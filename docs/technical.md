@@ -677,7 +677,8 @@ measured precision@10 going from 0.698 to 0.756.
     routing, the read-ahead entries count as ready, so better guesses also mean more
     substitutes.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
-  The calibration collects ~16k.
+  The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
+  and are not recorded).
 
 ### Rev 28 on the board, and rev 29.1
 

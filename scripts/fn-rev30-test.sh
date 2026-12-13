@@ -24,7 +24,7 @@ base=$(basename "$model" | sed -E 's/(-[0-9]{5}-of-[0-9]{5})?\.gguf$//')
 pred=${XDG_CACHE_HOME:-$HOME/.cache}/llama.cpp-bc250/$base.fnpred
 if [ ! -f "$pred" ] && [ "${FN_PRED_CALIBRATE:-1}" != 0 ]; then
     if python3 -c 'import numpy' 2>/dev/null; then
-        echo "== no fitted predictor yet: fn-pred-calibrate.sh first (~25 min)"
+        echo "== no fitted predictor for $base yet: fn-pred-calibrate.sh runs first (~25 min), then the bench (~90 min)"
         "$here/fn-pred-calibrate.sh" "$model" || echo "== calibration failed, the bench runs without predictor rows"
     else
         echo "== no fitted predictor and no numpy (sudo pacman -S python-numpy): the bench runs without predictor rows"

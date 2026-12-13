@@ -38,11 +38,19 @@ FLASHNEXT_PRED_DUMP=$dump LLAMA_ARG_MOE_MIRROR=${LLAMA_ARG_MOE_MIRROR:-auto} \
     ${FN_PRED_SERVER_ARGS:-} > "$log.server" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
-for _ in $(seq 1 600); do
-    curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && break
-    kill -0 $pid 2>/dev/null || { echo "llama-server exited:"; tail -n 5 "$log.server"; exit 1; }
+printf "starting llama-server (loading the model takes a minute or two) "
+t_start=$(date +%s); ready=0
+for i in $(seq 1 900); do
+    if curl -s "localhost:$port/health" 2>/dev/null | grep -q ok; then ready=1; break; fi
+    kill -0 $pid 2>/dev/null || { echo; echo "llama-server exited:"; tail -n 8 "$log.server"; exit 1; }
+    [ $((i % 10)) -eq 0 ] && printf "."
     sleep 1
 done
+echo
+[ "$ready" = 1 ] || { echo "llama-server did not get ready in 15 minutes:"; tail -n 8 "$log.server"; exit 1; }
+echo "ready after $(( $(date +%s) - t_start )) s; $(grep -m1 -o 'flashnext: preset [^,]*' "$log.server" || true)"
+grep -h "predictor dump" "$log.server" | sed 's/^.*llama_moe_cache: /  /' || true
+echo "sending ${FN_PRED_PROMPTS:-40} chat requests of ${FN_PRED_TOKENS:-300} tokens; one line per finished reply (~30-60 s each)"
 
 # varied requests: the predictor is fitted on what the model computes for them
 python3 - "$port" "${FN_PRED_PROMPTS:-40}" "${FN_PRED_TOKENS:-300}" <<'PY' | tee "$log"
