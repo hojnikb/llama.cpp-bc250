@@ -145,11 +145,16 @@ fn_gov_load_target() { # MIN MAX -> 0 if set; prints the error otherwise
 }
 
 # fn_find_model GLOB: the first match (first shard of a split model, no projector files) under the usual model folders
+# (rev 30.1: always succeeds, also under set -e -o pipefail: a folder without a match made grep fail, and with it
+# the whole script, silently)
 fn_find_model() {
-    local d
-    for d in "$HOME/.cache/huggingface/hub" "$HOME/models" "$HOME/Models" "$HOME/llm" "$HOME/Downloads"; do
-        [ -d "$d" ] || continue
-        find -L "$d" -maxdepth 8 -type f -iname "$1" ! -iname "*mmproj*" 2>/dev/null |
-            grep -vE -- '-0000[2-9]-of-|-000[1-9][0-9]-of-' | sort | head -n 1
-    done | head -n 1
+    (
+        set +e +o pipefail
+        for d in "$HOME/.cache/huggingface/hub" "$HOME/models" "$HOME/Models" "$HOME/llm" "$HOME/Downloads"; do
+            [ -d "$d" ] || continue
+            find -L "$d" -maxdepth 8 -type f -iname "$1" ! -iname "*mmproj*" 2>/dev/null |
+                grep -vE -- '-0000[2-9]-of-|-000[1-9][0-9]-of-' | sort | head -n 1
+        done | head -n 1
+    )
+    return 0
 }

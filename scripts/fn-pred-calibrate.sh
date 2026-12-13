@@ -53,7 +53,7 @@ grep -h "predictor dump" "$log.server" | sed 's/^.*llama_moe_cache: /  /' || tru
 echo "sending ${FN_PRED_PROMPTS:-40} chat requests of ${FN_PRED_TOKENS:-300} tokens; one line per finished reply (~30-60 s each)"
 
 # varied requests: the predictor is fitted on what the model computes for them
-python3 - "$port" "${FN_PRED_PROMPTS:-40}" "${FN_PRED_TOKENS:-300}" <<'PY' | tee "$log"
+python3 - "$port" "${FN_PRED_PROMPTS:-40}" "${FN_PRED_TOKENS:-300}" <<'PY' | tee "$log" || true
 import json, sys, time, urllib.request
 port, n_prompts, n_tok = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 prompts = [
@@ -111,10 +111,15 @@ kill -TERM $pid 2>/dev/null || true
 for _ in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
 kill -0 $pid 2>/dev/null && kill -KILL $pid 2>/dev/null || true
 trap - EXIT
-grep -h "predictor dump" "$log.server" | sed 's/^.*llama_moe_cache: /  /' | tee -a "$log"
+grep -h "predictor dump: [0-9.]* MiB" "$log.server" 2>/dev/null | sed 's/^.*llama_moe_cache: /  /' | tee -a "$log" || true
 
 echo "fitting (a few minutes)..." | tee -a "$log"
 name=$(grep -m1 -oE "NVMe mode for [^(]*" "$log.server" | sed 's/NVMe mode for //; s/ *$//' || true)
-python3 "$here/fn-pred-fit.py" "$dump" --out "$outfile" --name "${name:-$base}" 2>&1 | tee -a "$log"
+python3 "$here/fn-pred-fit.py" "$dump" --out "$outfile" --name "${name:-$base}" 2>&1 | tee -a "$log" || true
 if [ "${FN_PRED_KEEP:-0}" != 1 ]; then rm -rf "$dump"; fi
-[ -f "$outfile" ] && echo "done: llama-server ... --moe-predictor auto (or --moe-predictor $outfile)" | tee -a "$log"
+if [ -f "$outfile" ]; then
+    echo "done: llama-server ... --moe-predictor auto (or --moe-predictor $outfile)" | tee -a "$log"
+else
+    echo "no predictor written (see above)" | tee -a "$log"
+    exit 1
+fi
