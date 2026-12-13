@@ -220,6 +220,9 @@ built folder.
 - `fn-rev28-test.sh` (with `FN_MIRROR=/folder/with/copies`) tests a second drive. It runs
   `fn-disk-test.py`, compares the copy byte for byte, then measures the presets with and
   without the copy.
+- `fn-log-summary.sh` reads a llama-server log (by default the newest one Unsloth Studio
+  wrote) and prints the settings, each request's speed, the decode breakdown, and anything
+  that differs from the board runs (KV type, slots, a small expert cache, memory running low).
 - `fn-rev30-test.sh` measures the rev 30 presets, quality-exact, the fitted predictor
   (it runs `fn-pred-calibrate.sh` first if there is none; needs numpy), the mirror
   together with routing, and a 5000-token prompt with `--nvme-ubatch 4096`.
