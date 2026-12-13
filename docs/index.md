@@ -25,6 +25,20 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
+> **Test status (rev 30).** Not everything here has met the board yet:
+> - **Measured on the BC-250:**
+>   - everything up to rev 27;
+>   - the second-drive mirror (rev 28, after the 29.1 fix);
+>   - substitution routing (rev 29).
+> - **Built, but only checked in the sandbox** (software Vulkan, small test models):
+>   - the 29.1 and 29.2 mirror fixes, including USB auto-detection;
+>   - the rev 30 defaults: balanced and quality with substitution routing, `quality-exact`,
+>     and the q8_0 KV cache;
+>   - the fitted read-ahead predictor.
+>
+>   The rev 30 numbers in the table come from rev 29 runs with the same settings.
+>   `./fn-rev30-test.sh` is the board test that will confirm or overturn them.
+
 ## Results on the board
 
 Qwen3.8 Flash-Next IQ3_XXS on one BC-250 (Vulkan, RADV Mesa 26.3, NVMe). Decode speed in
@@ -226,11 +240,45 @@ built folder.
 
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
-board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the output of
-`./fn-rev27-test.sh` attached: board results are how defaults get changed around here.
+board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
+archive of `./fn-rev30-test.sh` attached: board results are how defaults get changed around here.
+As said at the top, rev 29.1 to rev 30 have not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
+
+## Credits
+
+This project stands on other people's work. It borrows ideas from all of the projects
+below; only llama.cpp's own code is in it.
+
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml** (ggml-org and
+  contributors): the whole base. That includes the MoE expert cache (`llama_moe_cache`)
+  that the NVMe streaming grew out of, the Vulkan backend, and `llama-server`.
+- **[N3komata](https://github.com/nyacom/n3komata)** (nyacom): the llama.cpp fork that
+  first streamed Qwen3.8 Flash-Next from the SSD on this board. Ideas taken from it:
+  - Dynamic K with its mass measured against the model's own top-K weight;
+  - presets with context and thinking caps;
+  - O_DIRECT expert reads;
+  - its numbers, the bar the early revisions chased.
+
+  No N3komata code is in these patches; the NVMe mode is a rewrite on upstream's cache.
+- **[AIEngineOnSmallUniMem](https://github.com/LaRazaDelSol/AIEngineOnSmallUniMem)**
+  (LaRazaDelSol): a Flash-Next engine for the PS5's sibling hardware. Ideas taken from it:
+  - substitution cache-aware routing, and its measure of displaced router weight (rev 29);
+  - routing only in the MTP draft (rev 29);
+  - the ridge-corrected read-ahead predictor (rev 30);
+  - the idea to try a q8_0 KV cache and bigger prompt batches.
+
+  Written anew here for llama.cpp; no code copied.
+- **[PreonStar](https://github.com/Trecto34/PreonStar)** (Trecto34): its fused Inkling-2
+  kernels and its barrier measurements on the BC-250 showed which Inkling ops were worth
+  fusing in llama.cpp (SITU, the short convolution, the loop gate, the depth mix).
+- **[cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)**
+  (filippor): the GPU clock governor that `--gpu-boost` talks to over D-Bus.
+- **[Unsloth Studio](https://github.com/unslothai/unsloth)**: the app this build drops
+  into, and whose launcher it has to get along with.
+- **Mesa RADV**, for driving a GPU that was never meant to be sold on its own.
 
 ## License
 

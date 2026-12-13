@@ -5,7 +5,7 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 30 — new defaults and a fitted read-ahead (2026-12-13)
+## rev 30 — new defaults and a fitted read-ahead (2026-12-13, not yet tested on the board)
 - **Presets.** The rev 29 board run measured these, so they are now defaults:
   - `balanced` routes with `--moe-route-bias 1`: 137 → 98 ms per token, KL 0.321 → 0.345.
   - `quality` routes with `--moe-route-bias 1`: 275 → 128 ms per token, KL 0.100 → 0.195.
@@ -43,7 +43,7 @@ measurements are in [docs/technical.md](docs/technical.md).
   - on synthetic data with a learnable correction, the fit raised top2-in-top6 from 0.65
     to 0.83.
 
-## rev 29.2 — the second drive finds itself (2026-12-12)
+## rev 29.2 — the second drive finds itself (2026-12-12, not yet tested on the board)
 - `--moe-mirror auto` is the new default. At start it looks at the mounted USB drives other
   than the model's, in this order:
   1. `<drive>/models`;
@@ -63,7 +63,7 @@ measurements are in [docs/technical.md](docs/technical.md).
 - This is a default the board has not measured yet. It is only active when a copy is
   plugged in. `fn-rev28-test.sh` on the ext4 drive decides whether it stays.
 
-## rev 29.1 — the second drive, fixed (2026-12-12)
+## rev 29.1 — the second drive, fixed (2026-12-12, board-tested: the ext4 mirror run)
 - `--moe-mirror` never read the copy when the model came from the Hugging Face cache. That
   cache links `snapshots/<rev>/<name>.gguf` to `blobs/<sha256>`, and rev 28 looked for the
   copy under the blob's name. The board's rev 28 test therefore read 0% from the copy; its
@@ -77,7 +77,7 @@ measurements are in [docs/technical.md](docs/technical.md).
 - Board disk test (rev 28): the copy reads only 161–235 MiB/s (random 256 KiB). The copy
   check streamed about 185 MiB/s. Both drives at once gave 1.29× the M.2 drive alone.
 
-## rev 29 — substitution routing (2026-12-12, experimental)
+## rev 29 — substitution routing (2026-12-12, board-tested)
 - `--moe-route-bias B` (default 0 = off): substitution cache-aware routing while decoding,
   after [AIEngineOnSmallUniMem](https://github.com/LaRazaDelSol/AIEngineOnSmallUniMem).
   - The router's top 16 candidates score log(weight) + B if they are in the GPU cache or the
@@ -98,7 +98,10 @@ measurements are in [docs/technical.md](docs/technical.md).
   - the KL divergence of each, decoding one sequence at a time.
 - Tested here on lavapipe: identical KL to rev 28 with B = 0. On the random-weight test model,
   B = 1 replaced 4.9% of the kept experts and cut misses by 4%; KL 0.288 → 0.309. MTP draft
-  routing left the output unchanged. Not measured on the board yet.
+  routing left the output unchanged.
+- On the board (fn-rev29-test), balanced went from 137 to 98 ms per token with B = 1
+  (KL 0.321 → 0.345), and quality from 275 to 128 ms (KL 0.100 → 0.195). Rev 30 makes B = 1
+  the default for both.
 
 ## rev 28 — a second drive (2026-12-12, experimental)
 - `--moe-mirror DIR` and `--moe-mirror-threads N` (default 2): copies of the model's GGUF
