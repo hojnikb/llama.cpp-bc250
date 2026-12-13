@@ -29,10 +29,16 @@ tokens per second for three 128-token chat replies, with the GPU governor in cha
 
 | preset | tok/s | KL divergence to all experts |
 |---|---|---|
+| `balanced` (default, rev 30) | 12.4 / 13.6 | 0.34 |
+| `quality` (rev 30) | 10.0 / 9.7 | 0.19 |
+| `quality-exact` (4–8 experts, no substitutions) | 3.8 / 4.2 | 0.10 |
 | `fast` (3 experts per token) | 7.0 / 11.3 / 9.9 | 0.47 |
-| `balanced` (default) | 6.9 / 9.2 / 8.1 | 0.31 |
-| `quality --moe-cache-aware 4` | 6.2 / 6.8 / 7.5 | 0.18 |
-| `quality` (4–8 experts per token) | 3.3 / 3.5 / 3.9 | 0.10 |
+
+Rev 30's `balanced` and `quality` substitute cached experts for uncached ones
+(`--moe-route-bias 1`); their rows were measured as rev 29 rows with that option. In the
+same rev 29 run, the old balanced (rank-3 drop, no substitutions) made 8.4 / 8.0 tok/s
+at KL 0.32. So the new `quality` beats the old `balanced` on speed *and* faithfulness.
+`quality-exact` is the old `quality` for when every expert should be the router's own pick.
 
 Prompts go in at 15–24 tok/s for short chats and up to ~70 tok/s for long ones. Before
 these patches, upstream's own expert uploads managed 1.5–2.4 tok/s on the same board, a
@@ -119,17 +125,23 @@ cd dist/llama.cpp-bc250
   - every layer runs on the GPU;
   - the routed experts are read from the GGUF with `O_DIRECT` into a GPU expert cache;
   - the cache is sized from the memory that is actually free.
-- **Presets** `fast`, `balanced` and `quality` (`--moe-preset`), for choosing how many
-  corners get cut:
+- **Presets** `fast`, `balanced`, `quality` and `quality-exact` (`--moe-preset`), for
+  choosing how many corners get cut. All of them keep the KV cache in q8_0 (`-ctk`/`-ctv`
+  to override), which leaves ~300 MiB more for experts at no measurable cost:
   - **Dynamic K:** a token stops recruiting experts once their router weight reaches a
     share of the model's top-K weight.
   - **Cache-aware routing:** the 4th and later experts are skipped if they aren't already
     in the cache. If they weren't home, they don't get a call.
+  - **Substitution routing** (balanced and quality, rev 30): an expert that is still on
+    the disk may be replaced by a cached runner-up with at least 37% of its router
+    weight. The understudy goes on with its own weight.
   - **Caps:** each preset sets a context cap and a thinking cap, so the model doesn't
     deliberate for 4,000 tokens over "hi".
 - **I/O engine:**
   - staged uploads through pinned memory;
-  - read-ahead of the next layer's predicted experts;
+  - read-ahead of the next layer's predicted experts. Since rev 30 the guesses can come
+    from a predictor fitted to your model (`fn-pred-calibrate.sh`, then
+    `--moe-predictor auto`), experimental;
   - the next GPU submission is recorded while the expert reads are still running.
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
   some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
@@ -199,6 +211,9 @@ built folder.
 - `fn-rev28-test.sh` (with `FN_MIRROR=/folder/with/copies`) tests a second drive. It runs
   `fn-disk-test.py`, compares the copy byte for byte, then measures the presets with and
   without the copy.
+- `fn-rev30-test.sh` measures the rev 30 presets, quality-exact, the fitted predictor
+  (it runs `fn-pred-calibrate.sh` first if there is none; needs numpy), the mirror
+  together with routing, and a 5000-token prompt with `--nvme-ubatch 4096`.
 - `fn-rev29-test.sh` measures substitution routing: speed with B = 1 and 2, q8_0 KV, a long
   prompt with `--nvme-ubatch 4096`, and the KL divergence of each.
 - `fn-all.sh` covers Inkling-2-Mini, Flash-Next and Qwen3.8-27B.

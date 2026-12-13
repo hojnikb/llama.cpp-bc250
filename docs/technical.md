@@ -42,8 +42,12 @@ separate entries (Studio refuses `--flag=value`):
 |---|---|
 | *(none)* | `--nvme-mode auto` + `balanced`: Flash-Next (too big for VRAM) streams from NVMe, everything else runs normally |
 | `--moe-preset fast` | Flash-Next: 3 experts/token, 32k context, thinking capped at 512 tokens |
-| `--moe-preset balanced` | 3..6 experts/token until 60% of the router mass, the 4th to 6th only if already in the GPU cache (rev 22), 32k context, thinking cap 1024 |
-| `--moe-preset quality` | 4..8 experts/token until 80% of the router mass, 64k context, no thinking cap |
+| `--moe-preset balanced` | 3..6 experts/token until 60% of the router mass, the 4th to 6th only if already in the GPU cache (rev 22), substitution routing B = 1 (rev 30), 32k context, thinking cap 1024 |
+| `--moe-preset quality` | 4..8 experts/token until 80% of the router mass, substitution routing B = 1 (rev 30), 64k context, no thinking cap |
+| `--moe-preset quality-exact` | rev 30: quality without substitution routing (the router's own experts), alias `exact` |
+| `--moe-predictor off\|auto\|FILE` | off | rev 30, experimental: read-ahead guesses from a predictor fitted to the model (`fn-pred-calibrate.sh` → `~/.cache/llama.cpp-bc250/<model>.fnpred`) instead of the next layer's router. Env `LLAMA_ARG_MOE_PREDICTOR`, `FLASHNEXT_PREDICTOR` |
+| `--moe-read-ahead N` | preset: balanced 2, others 0 | rev 30: experts of the next layer read ahead per layer while decoding. Env `LLAMA_ARG_MOE_READ_AHEAD`, `FLASHNEXT_PREFETCH_K` |
+| `-ctk`/`-ctv` | q8_0 in NVMe mode (rev 30) | the KV cache type; NVMe mode uses q8_0 with flash attention unless one is given (`FLASHNEXT_KV_Q8=0` keeps F16) |
 | `--moe-preset quality --moe-cache-aware 4` | quality, but the 5th to 8th expert only if already in the GPU cache: rev 22 measured ~166 vs 227 ms per token and a KL divergence of 0.17 (quality 0.10, balanced 0.30) |
 | `--nvme-mode off` | stock llama.cpp behaviour, even for a model that does not fit |
 | `--nvme-mode on` | NVMe mode even for a MoE model that would fit (useful to keep VRAM free) |
@@ -65,7 +69,7 @@ model Studio launches.
 | `--gpu-boost MHZ` | 2000 in NVMe mode (rev 27); `0` = off | while ubatches run, asks cyan-skillfish-governor for its performance mode at MHZ over D-Bus (needs `dbus.enabled = true`), and gives the clock back 3 s after the last one (`FLASHNEXT_GPU_BOOST_HOLD_MS`). Leaves the governor alone if performance mode is already on, and stays off where the governor does not answer. Rev 26 under the governor: balanced 6.95 / 9.24 / 8.13 tok/s with it, 5.41 / 6.82 / 5.74 without (pinned 2000 MHz: 6.86 / 8.97 / 7.99). Env `LLAMA_ARG_GPU_BOOST` (Unsloth Studio) or `FLASHNEXT_GPU_BOOST` |
 | `--nvme-spec` | off | keeps speculative decoding in NVMe mode (rev 25): `--spec-type draft-mtp` with a GGUF that has an MTP head (Qwen4-35B-A3B; the ISTA-DASLab Flash-Next GGUF has none), `--spec-type ngram-mod`, or a draft model. Without it NVMe mode turns speculative decoding off |
 | `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
-| `--moe-route-bias B` | 0 (off) | rev 29, experimental: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
+| `--moe-route-bias B` | preset: balanced and quality 1 (rev 30), fast and quality-exact 0 | rev 29: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
 | `--moe-route-bias-mtp B` | 0 (off) | rev 29: the same in the MTP draft context only (`--nvme-spec --spec-type draft-mtp`); the target verifies the drafts with exact routing, so the output does not change. `FLASHNEXT_ROUTE_BIAS_MTP` |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
 | `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
@@ -642,6 +646,38 @@ quality with B = 1, q8_0 KV (more room for the expert cache), a long prompt with
 `--nvme-ubatch 4096`, MTP draft routing if the GGUF has an MTP head, and the KL divergence of
 each. Its KL runs decode one sequence at a time (`-b` = context), because substitution
 routes single-token ubatches only, so their numbers do not compare with earlier revisions'.
+
+### Rev 30: the fitted read-ahead predictor (experimental)
+
+The read-ahead guesses layer l+1's experts from layer l's MoE input x_l, using the router
+of layer l+1: top-k of W_{l+1} x_l. The input changes between layers, so the guess misses
+a share of the time. AIEngineOnSmallUniMem (S15/S17) fits, per layer,
+P_l = W_{l+1}^T + M, with a ridge correction M = (XᵀX + λ·tr/H·I)⁻¹ Xᵀ(Z − X W_{l+1}ᵀ).
+Here X holds layer l's MoE inputs and Z the logits layer l+1 actually computed. They
+measured precision@10 going from 0.698 to 0.756.
+
+- **Dump** (`FLASHNEXT_PRED_DUMP=DIR`):
+  - The copy callback of every layer writes the layer's MoE input as F16, tagged by
+    ubatch: `moe-inputs.bin`.
+  - Each router is written once, as F32: `router.bin`.
+  - Capped by `FLASHNEXT_PRED_DUMP_MAX_MIB` (6144).
+- **Fit** (`fn-pred-fit.py`, numpy):
+  - Pairs layers l and l+1 by ubatch and holds out the last 20% of the tokens.
+  - Scores the router and λ ∈ {0.01 … 3} on three hit rates:
+    - top2-in-top6: what balanced reads ahead against its Dynamic K 3..6;
+    - top4-in-top8;
+    - prec@10.
+  - Refits the best λ on all tokens and writes FNPR: a header, then per layer
+    `u32 l` + F16 [n_expert][n_embd].
+- **Use** (`--moe-predictor`):
+  - The matrices go to the GPU (Flash-Next: 47 × 2560 × 512 × 2 B ≈ 120 MiB, taken off
+    the expert cache).
+  - The prediction graph multiplies by P_l instead of W_{l+1}. Nothing else changes.
+  - Without substitution routing the output is identical; only the reads change. With
+    routing, the read-ahead entries count as ready, so better guesses also mean more
+    substitutes.
+- **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
+  The calibration collects ~16k.
 
 ### Rev 28 on the board, and rev 29.1
 

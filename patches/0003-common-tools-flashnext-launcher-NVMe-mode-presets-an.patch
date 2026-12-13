@@ -1,4 +1,4 @@
-From 7cff3f5cf12ff5b1344090efc2dc14049ca3bb8d Mon Sep 17 00:00:00 2001
+From 4ffc0308743208dbd4326465cdaa1c9ffe771d54 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)
@@ -10,15 +10,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
- common/arg.cpp                  | 170 +++++++++++
- common/common.cpp               |  20 ++
- common/common.h                 |  47 +++
- common/flashnext.cpp            | 509 ++++++++++++++++++++++++++++++++
- common/flashnext.h              |  40 +++
+ common/arg.cpp                  | 191 +++++++++++
+ common/common.cpp               |  22 ++
+ common/common.h                 |  51 +++
+ common/flashnext.cpp            | 569 ++++++++++++++++++++++++++++++++
+ common/flashnext.h              |  42 +++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
- examples/fn-dump/fn-dump.cpp    | 117 ++++++++
- 9 files changed, 911 insertions(+)
+ examples/fn-dump/fn-dump.cpp    | 117 +++++++
+ 9 files changed, 1000 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -38,7 +38,7 @@ index c454f6bb3..9546bf32c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9..fa021f860 100644
+index bd8b7c4e9..ea4662072 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -47,7 +47,23 @@ index bd8b7c4e9..fa021f860 100644
  
  #include "build-info.h"
  #include "chat.h"
-@@ -2781,6 +2782,175 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2440,6 +2441,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         ),
+         [](common_params & params, const std::string & value) {
+             params.cache_type_k = kv_cache_type_from_str(value);
++            params.flashnext.kv_type_set = true;
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
+     add_opt(common_arg(
+@@ -2453,6 +2455,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         ),
+         [](common_params & params, const std::string & value) {
+             params.cache_type_v = kv_cache_type_from_str(value);
++            params.flashnext.kv_type_set = true;
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+     add_opt(common_arg(
+@@ -2781,6 +2784,194 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -63,11 +79,14 @@ index bd8b7c4e9..fa021f860 100644
 +        }
 +    ).set_env("LLAMA_ARG_NVME_MODE"));
 +    add_opt(common_arg(
-+        {"--moe-preset"}, "{fast,balanced,quality}",
-+        "flashnext: speed/quality preset for NVMe mode (default: balanced)\n"
-+        "fast     = 3 experts/token, 32k context, thinking capped at 512 tokens\n"
-+        "balanced = 3..6 experts/token until 60% of the router mass, 32k context, thinking capped at 1024 tokens\n"
-+        "quality  = 4..8 experts/token until 80% of the router mass, 64k context, no thinking cap",
++        {"--moe-preset"}, "{fast,balanced,quality,quality-exact}",
++        "flashnext: speed/quality preset for NVMe mode (default: balanced); all use a q8_0 KV cache unless -ctk/-ctv are given\n"
++        "fast          = 3 experts/token, 32k context, thinking capped at 512 tokens\n"
++        "balanced      = 3..6 experts/token until 60% of the router mass, substitution routing (--moe-route-bias 1),\n"
++        "                32k context, thinking capped at 1024 tokens\n"
++        "quality       = 4..8 experts/token until 80% of the router mass, substitution routing (--moe-route-bias 1),\n"
++        "                64k context, no thinking cap\n"
++        "quality-exact = quality with the router's own experts (no substitution): slowest, closest to the full model",
 +        [](common_params & params, const std::string & value) {
 +            params.flashnext.preset     = common_flashnext_parse_preset(value);
 +            params.flashnext.preset_set = true;
@@ -185,11 +204,27 @@ index bd8b7c4e9..fa021f860 100644
 +        "flashnext (experimental): substitution cache-aware routing while decoding. Of a token's top 16 router candidates the\n"
 +        "ones in the GPU expert cache score log(weight) + B, the others log(weight); the best keep their places, so an uncached\n"
 +        "expert is replaced by a cached one whose weight is at least e^-B of its own (B = 1: 37%), which gets its own weight.\n"
-+        "Changes the output (approximate); 0 = off (default: 0)",
++        "Changes the output (approximate); 0 = off (default: from --moe-preset: balanced and quality 1, fast and quality-exact 0)",
 +        [](common_params & params, const std::string & value) {
 +            params.flashnext.route_bias = std::stof(value);
 +        }
 +    ).set_env("LLAMA_ARG_MOE_ROUTE_BIAS"));
++    add_opt(common_arg(
++        {"--moe-read-ahead"}, "N",
++        "flashnext (NVMe mode): while decoding, read the N most likely experts of the next layer ahead (from the next layer's\n"
++        "router or --moe-predictor), 0 = off (default: from --moe-preset: balanced 2, others 0)",
++        [](common_params & params, int value) {
++            params.flashnext.prefetch_k = std::max(0, value);
++        }
++    ).set_env("LLAMA_ARG_MOE_READ_AHEAD"));
++    add_opt(common_arg(
++        {"--moe-predictor"}, "{off,auto,FILE}",
++        "flashnext (experimental): read-ahead with a predictor fitted to this model (fn-pred-calibrate.sh, fn-pred-fit.py)\n"
++        "instead of the next layer's router. auto = ~/.cache/llama.cpp-bc250/<model>.fnpred if it exists (default: off)",
++        [](common_params & params, const std::string & value) {
++            params.flashnext.predictor = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_PREDICTOR"));
 +    add_opt(common_arg(
 +        {"--moe-route-bias-mtp"}, "B",
 +        "flashnext (experimental): --moe-route-bias for the MTP draft context only (--nvme-spec with an MTP head); the target\n"
@@ -224,7 +259,7 @@ index bd8b7c4e9..fa021f860 100644
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/common/common.cpp b/common/common.cpp
-index f377f44c4..cb50f5e1f 100644
+index f377f44c4..502e34ba4 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -252,7 +287,7 @@ index f377f44c4..cb50f5e1f 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -1783,6 +1787,22 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1783,6 +1787,24 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -269,17 +304,19 @@ index f377f44c4..cb50f5e1f 100644
 +    cparams.moe_gpu_boost_mhz    = std::max(0, params.flashnext.gpu_boost);
 +    cparams.moe_mirror           = params.flashnext.mirror.empty() ? nullptr : params.flashnext.mirror.c_str();
 +    cparams.moe_mirror_threads   = params.flashnext.mirror_threads;
-+    cparams.moe_route_bias       = std::max(0.0f, params.flashnext.route_bias);
++    cparams.moe_route_bias       = params.flashnext.active ? std::max(0.0f, params.flashnext.route_bias) : 0.0f;
 +    cparams.moe_route_bias_mtp   = std::max(0.0f, params.flashnext.route_bias_mtp);
++    cparams.moe_predictor        = params.flashnext.active && !params.flashnext.predictor.empty() && params.flashnext.predictor != "off" &&
++                                   params.flashnext.predictor != "auto" ? params.flashnext.predictor.c_str() : nullptr;
 +
      return cparams;
  }
  
 diff --git a/common/common.h b/common/common.h
-index 6f13389fd..ea5fee929 100644
+index 6f13389fd..9c56be790 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -479,6 +479,51 @@ struct lr_opt {
+@@ -479,6 +479,55 @@ struct lr_opt {
  
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
@@ -295,6 +332,7 @@ index 6f13389fd..ea5fee929 100644
 +    COMMON_MOE_PRESET_FAST     = 1,
 +    COMMON_MOE_PRESET_BALANCED = 2,
 +    COMMON_MOE_PRESET_QUALITY  = 3,
++    COMMON_MOE_PRESET_QUALITY_EXACT = 4, // rev 30: quality without substitution routing
 +};
 +
 +struct common_params_flashnext {
@@ -319,7 +357,10 @@ index 6f13389fd..ea5fee929 100644
 +    std::string mirror = "auto";      // rev 28: folder with copies of the model files on another drive, rev 29.2: "auto" = USB
 +                                      // drives' <mount>/models, "off" (FLASHNEXT_MIRROR overrides)
 +    int32_t mirror_threads   = 2;     // rev 28: I/O threads reading them
-+    float   route_bias       = 0.0f;  // rev 29: substitution cache-aware routing bias, 0 = off (FLASHNEXT_ROUTE_BIAS overrides)
++    float   route_bias       = -1.0f; // rev 29: substitution cache-aware routing bias, 0 = off, -1 = the preset's (rev 30: balanced
++                                      // and quality 1) (FLASHNEXT_ROUTE_BIAS overrides)
++    bool    kv_type_set      = false;
++    std::string predictor    = "off"; // rev 30: fitted read-ahead predictor: off, auto (~/.cache/llama.cpp-bc250/<model>.fnpred) or a file // rev 30: -ctk/-ctv given; otherwise NVMe mode uses a q8_0 KV cache
 +    float   route_bias_mtp   = 0.0f;  // rev 29: the same for the MTP draft context only (FLASHNEXT_ROUTE_BIAS_MTP overrides)
 +    int32_t gpu_boost        = 2000;  // MHz asked from cyan-skillfish-governor while computing, 0 = off (rev 27: 2000; FLASHNEXT_GPU_BOOST overrides)
 +    int32_t cache_mib      = -1; // NVMe mode device cache, -1 = auto
@@ -331,7 +372,7 @@ index 6f13389fd..ea5fee929 100644
  struct common_params {
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
      int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-@@ -625,6 +670,8 @@ struct common_params {
+@@ -625,6 +674,8 @@ struct common_params {
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
@@ -342,10 +383,10 @@ index 6f13389fd..ea5fee929 100644
      // multimodal models (see tools/mtmd)
 diff --git a/common/flashnext.cpp b/common/flashnext.cpp
 new file mode 100644
-index 000000000..93f4ea8ef
+index 000000000..cc2add716
 --- /dev/null
 +++ b/common/flashnext.cpp
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,569 @@
 +#include "flashnext.h"
 +
 +#include "ggml-backend.h"
@@ -364,6 +405,8 @@ index 000000000..93f4ea8ef
 +#include <string>
 +#include <vector>
 +
++#include <sys/stat.h>
++
 +static const char * QWEN_BUDGET_MESSAGE =
 +    "Considering the limited time by the user, I have to give the solution based on the thinking directly now.";
 +
@@ -379,22 +422,38 @@ index 000000000..93f4ea8ef
 +static const common_flashnext_preset PRESETS[] = {
 +    // balanced keeps 3 experts per token and uses its 4th to 6th only if cached (rev 20-21 on the board: 137 vs 179 ms
 +    // per token, KL divergence to the full model 0.42 vs 0.41)
-+    /* NONE     */ { "none",     0, 0, 0.0f,  64, 16,     0,   -1, 0, 0 },
-+    /* FAST     */ { "fast",     3, 3, 1.0f,  64, 2048, 32768,  512, 0, 0 },
-+    /* BALANCED */ { "balanced", 3, 6, 0.60f, 64, 2048, 32768, 1024, 2, 3 },
-+    /* QUALITY  */ { "quality",  4, 8, 0.80f, 64, 1024, 65536,   -1, 0, 0 }, // ctx 64k: ub 2048 would not leave room
++    // rev 30: substitution routing B = 1 in balanced and quality (rev 29 on the board: balanced 137 -> 98 ms per token,
++    // KL 0.321 -> 0.345, same top token 76.5 -> 78.2%; quality 275 -> 128 ms, KL 0.100 -> 0.195); quality-exact keeps
++    // the router's own choice
++    /* NONE     */ { "none",          0, 0, 0.0f,  64, 16,     0,   -1, 0, 0, 0.0f },
++    /* FAST     */ { "fast",          3, 3, 1.0f,  64, 2048, 32768,  512, 0, 0, 0.0f },
++    /* BALANCED */ { "balanced",      3, 6, 0.60f, 64, 2048, 32768, 1024, 2, 3, 1.0f },
++    /* QUALITY  */ { "quality",       4, 8, 0.80f, 64, 1024, 65536,   -1, 0, 0, 1.0f }, // ctx 64k: ub 2048 would not leave room
++    /* Q_EXACT  */ { "quality-exact", 4, 8, 0.80f, 64, 1024, 65536,   -1, 0, 0, 0.0f },
 +};
 +
++// rev 30: where fn-pred-calibrate.sh puts the fitted predictor of a model: $XDG_CACHE_HOME (or ~/.cache)/llama.cpp-bc250/
++// <first GGUF file name without -0000N-of-0000M and .gguf>.fnpred
++std::string common_flashnext_predictor_path(const std::string & model_path) {
++    std::string base = model_path.substr(model_path.find_last_of('/') == std::string::npos ? 0 : model_path.find_last_of('/') + 1);
++    base = std::regex_replace(base, std::regex("(-[0-9]{5}-of-[0-9]{5})?\\.gguf$"), "");
++    const char * xdg  = getenv("XDG_CACHE_HOME");
++    const char * home = getenv("HOME");
++    const std::string dir = xdg && *xdg ? std::string(xdg) : std::string(home ? home : ".") + "/.cache";
++    return base.empty() ? "" : dir + "/llama.cpp-bc250/" + base + ".fnpred";
++}
++
 +const common_flashnext_preset & common_flashnext_get_preset(common_moe_preset preset) {
-+    return PRESETS[std::clamp((int) preset, 0, 3)];
++    return PRESETS[std::clamp((int) preset, 0, 4)];
 +}
 +
 +common_moe_preset common_flashnext_parse_preset(const std::string & value) {
 +    if (value == "fast")                       { return COMMON_MOE_PRESET_FAST; }
 +    if (value == "balanced" || value == "bal") { return COMMON_MOE_PRESET_BALANCED; }
 +    if (value == "quality")                    { return COMMON_MOE_PRESET_QUALITY; }
++    if (value == "quality-exact" || value == "exact") { return COMMON_MOE_PRESET_QUALITY_EXACT; }
 +    if (value == "none" || value == "off")     { return COMMON_MOE_PRESET_NONE; }
-+    throw std::invalid_argument("unknown MoE preset '" + value + "' (fast, balanced, quality, none)");
++    throw std::invalid_argument("unknown MoE preset '" + value + "' (fast, balanced, quality, quality-exact, none)");
 +}
 +
 +common_nvme_mode common_flashnext_parse_nvme_mode(const std::string & value) {
@@ -629,7 +688,7 @@ index 000000000..93f4ea8ef
 +    return m;
 +}
 +
-+size_t kv_bytes(const gguf_scan & s, int32_t n_ctx) {
++size_t kv_bytes(const gguf_scan & s, int32_t n_ctx, double bpe = 2.0) { // bpe: bytes per element (F16 2, q8_0 34/32)
 +    if (s.n_layer == 0 || n_ctx <= 0) {
 +        return 0;
 +    }
@@ -638,7 +697,7 @@ index 000000000..93f4ea8ef
 +    const uint32_t hv = s.n_embd_head_v ? s.n_embd_head_v : hk;
 +    const uint32_t n_main = s.n_layer - s.n_layer_mtp;
 +    const uint32_t n_attn = s.fa_interval > 1 ? (n_main + s.fa_interval - 1)/s.fa_interval : n_main;
-+    return (size_t) n_attn * (size_t) n_ctx * (size_t) n_head_kv * (hk + hv) * 2; // F16
++    return (size_t) ((double) n_attn * (double) n_ctx * (double) n_head_kv * (hk + hv) * bpe);
 +}
 +
 +constexpr size_t MiB = 1024*1024;
@@ -725,8 +784,39 @@ index 000000000..93f4ea8ef
 +    };
 +    const bool want_mtp = keep_spec && has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
 +    const bool use_mtp  = want_mtp && s.n_layer_mtp > 0 && s.bytes_mtp > 0;
-+    const size_t kv      = kv_bytes(s, n_ctx) + (use_mtp ? kv_bytes(s, n_ctx)/std::max<uint32_t>(1, s.n_layer - s.n_layer_mtp) : 0);
++    // rev 30: a q8_0 KV cache unless -ctk/-ctv were given (rev 29 on the board: KL to the full model unchanged, 0.2651 vs
++    // 0.2637, the expert cache ~300 MiB bigger, 137 -> 127 ms per token); a quantized V cache needs flash attention
++    const char * env_kvq = getenv("FLASHNEXT_KV_Q8");
++    // (q8_0 blocks of 32 must divide the head sizes)
++    const uint32_t hk_q8 = s.n_embd_head_k ? s.n_embd_head_k : (s.n_head ? s.n_embd/s.n_head : 0);
++    const uint32_t hv_q8 = s.n_embd_head_v ? s.n_embd_head_v : hk_q8;
++    const bool kv_q8 = !fn.kv_type_set && (env_kvq ? atoi(env_kvq) != 0 : true) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
++                       hk_q8 > 0 && hk_q8 % 32 == 0 && hv_q8 % 32 == 0;
++    const double kv_bpe = kv_q8 ? 34.0/32.0 : (ggml_type_size(params.cache_type_k) + ggml_type_size(params.cache_type_v))/
++                                              (double) (ggml_blck_size(params.cache_type_k) + ggml_blck_size(params.cache_type_v));
++    const size_t kv      = kv_bytes(s, n_ctx, kv_bpe) + (use_mtp ? kv_bytes(s, n_ctx, kv_bpe)/std::max<uint32_t>(1, s.n_layer - s.n_layer_mtp) : 0);
 +    const size_t dense   = s.dense() + (use_mtp ? s.bytes_mtp - s.bytes_mtp_exps : 0);
++    // rev 30: the fitted read-ahead predictor (--moe-predictor auto|FILE) takes device memory from the expert cache
++    size_t pred_bytes = 0;
++    if (!fn.predictor.empty() && fn.predictor != "off") {
++        std::string pp = fn.predictor;
++        if (pp == "auto") {
++            pp = common_flashnext_predictor_path(params.model.path);
++        }
++        struct stat st {};
++        if (!pp.empty() && stat(pp.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
++            fn.predictor = pp;
++            pred_bytes = (size_t) st.st_size;
++            LOG_INF("flashnext: read-ahead predictor %s (%.0f MiB)\n", pp.c_str(), pred_bytes/(double) MiB);
++        } else {
++            if (fn.predictor != "auto") {
++                LOG_WRN("flashnext: --moe-predictor %s: no such file, the read-ahead uses the next layer's router\n", fn.predictor.c_str());
++            } else {
++                LOG_INF("flashnext: --moe-predictor auto: no %s (fn-pred-calibrate.sh makes one)\n", pp.c_str());
++            }
++            fn.predictor = "off";
++        }
++    }
 +    // compute buffers (larger with big prompt ubatches), the pinned staging buffer, the driver, and on a
 +    // shared-memory board like the BC-250 the page cache that the experts are read through
 +    // (measured at 32k tokens). Rev 13 quality (64k) went down to 741 MiB free, 560 MiB less than balanced: above
@@ -757,7 +847,7 @@ index 000000000..93f4ea8ef
 +    if (fn.cache_mib >= 0) {
 +        cache = (size_t) fn.cache_mib*MiB;
 +    } else {
-+        const size_t used  = dense + kv + reserve;
++        const size_t used  = dense + kv + reserve + pred_bytes;
 +        size_t avail = mem.free > used ? mem.free - used : 0;
 +        // shared memory: what the GPU takes, Linux loses. The OOM kills while loading (rev 7 fast, rev 10 quality)
 +        // came from the dense weights' pages staying mapped after their upload (~3.2 GiB); the loader now
@@ -839,6 +929,14 @@ index 000000000..93f4ea8ef
 +    if (fn.cache_aware_rank < 0) {
 +        fn.cache_aware_rank = pr.cache_aware_rank;
 +    }
++    if (fn.route_bias < 0.0f) {
++        fn.route_bias = pr.route_bias;
++    }
++    if (kv_q8) {
++        params.cache_type_k = GGML_TYPE_Q8_0;
++        params.cache_type_v = GGML_TYPE_Q8_0;
++        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    }
 +
 +    LOG_INF("flashnext: NVMe mode for %s (%s): %.1f GiB weights, %.1f GiB routed experts streamed from disk, %.1f GiB on the GPU, "
 +            "%.1f GiB input embeddings read on the CPU, %.1f GiB MTP %s; %.1f GiB free on %d device(s)\n",
@@ -846,21 +944,24 @@ index 000000000..93f4ea8ef
 +        dense/1024.0/MiB, s.bytes_host/1024.0/MiB, s.bytes_mtp/1024.0/MiB, use_mtp ? "loaded for drafting" : "not loaded", mem.free/1024.0/MiB, mem.n);
 +    const char * env_pf = getenv("FLASHNEXT_PREFETCH_K");
 +    LOG_INF("flashnext: preset %s: experts/token %u..%u @ %.2f (model %u), batch %d/%d, ctx %d, expert cache %.0f MiB, thinking cap %d, "
-+            "read-ahead %d predicted experts/layer, cache-aware routing %s%s\n",
++            "read-ahead %d predicted experts/layer, cache-aware routing %s, substitution routing %s, KV %s%s\n",
 +        pr.name, fn.dyn_k_min, fn.dyn_k_max, fn.dyn_k_mass, s.n_expert_used, params.n_batch, params.n_ubatch, params.n_ctx,
 +        cache/(double) MiB, params.sampling.reasoning_budget_tokens, env_pf ? std::max(0, atoi(env_pf)) : fn.prefetch_k,
 +        [&]() { static char b[48]; const char * e = getenv("FLASHNEXT_CACHE_AWARE_RANK"); const int r = e ? std::max(0, atoi(e)) : fn.cache_aware_rank;
 +                if (r > 0) { snprintf(b, sizeof(b), "keeps %d", r); } else { snprintf(b, sizeof(b), "off"); } return (const char *) b; }(),
++        [&]() { static char b[32]; const char * e = getenv("FLASHNEXT_ROUTE_BIAS"); const float r = e ? (float) atof(e) : fn.route_bias;
++                if (r > 0.0f) { snprintf(b, sizeof(b), "bias %.2f", r); } else { snprintf(b, sizeof(b), "off"); } return (const char *) b; }(),
++        params.cache_type_k == params.cache_type_v ? ggml_type_name(params.cache_type_k) : "mixed",
 +        !had_spec ? "" : keep_spec ? [&]() { static std::string b; b = ", speculative decoding kept (--nvme-spec):";
 +                for (auto t : params.speculative.types) { b += " "; b += common_speculative_type_to_str(t); } return b.c_str(); }()
 +                                   : ", speculative decoding off (--nvme-spec keeps it)");
 +}
 diff --git a/common/flashnext.h b/common/flashnext.h
 new file mode 100644
-index 000000000..cb4bf9e42
+index 000000000..252f35b70
 --- /dev/null
 +++ b/common/flashnext.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +// flashnext: NVMe expert streaming mode and MoE speed/quality presets
 +//
 +//   --nvme-mode auto|on|off
@@ -869,7 +970,7 @@ index 000000000..cb4bf9e42
 +//              through a device cache (upstream llama_moe_cache, fed by flashnext's I/O engine)
 +//       auto : on for a MoE model whose weights do not fit the free device memory, off otherwise
 +//
-+//   --moe-preset fast|balanced|quality   (NVMe mode)
++//   --moe-preset fast|balanced|quality|quality-exact   (NVMe mode)
 +//   --moe-dynamic-k MIN:MAX:MASS|off      (any mode, overrides the preset)
 +//   --moe-io-threads N, --nvme-cache-mib N, --nvme-ctx-cap N
 +#pragma once
@@ -889,10 +990,12 @@ index 000000000..cb4bf9e42
 +    int32_t      reasoning_budget; // default thinking cap, -1 = none
 +    int32_t      prefetch_k;       // next-layer experts read ahead per layer while decoding (O_DIRECT reads only)
 +    int32_t      cache_aware_rank; // decoding: uncached experts after the first N of a token are not loaded, 0 = off
++    float        route_bias;       // rev 30: substitution cache-aware routing bias (--moe-route-bias), 0 = off
 +};
 +
 +const common_flashnext_preset & common_flashnext_get_preset(common_moe_preset preset);
 +common_moe_preset               common_flashnext_parse_preset(const std::string & value);
++std::string                     common_flashnext_predictor_path(const std::string & model_path); // rev 30
 +common_nvme_mode                common_flashnext_parse_nvme_mode(const std::string & value);
 +
 +// parses MIN:MAX:MASS (MASS optional, default 1.0 = fixed K of MAX), or "off"

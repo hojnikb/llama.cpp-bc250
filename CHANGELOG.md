@@ -5,6 +5,44 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 30 — new defaults and a fitted read-ahead (2026-12-13)
+- **Presets.** The rev 29 board run measured these, so they are now defaults:
+  - `balanced` routes with `--moe-route-bias 1`: 137 → 98 ms per token, KL 0.321 → 0.345.
+  - `quality` routes with `--moe-route-bias 1`: 275 → 128 ms per token, KL 0.100 → 0.195.
+  - The new **`quality-exact`** (alias `exact`) is the old quality without substitutions.
+  - `fast` is unchanged.
+- **q8_0 KV cache** in NVMe mode, unless `-ctk`/`-ctv` are given. Flash attention is
+  switched on for it (only if q8_0 blocks divide the head sizes), and the cache estimate
+  counts the smaller KV. In rev 29: KL 0.2651
+  vs 0.2637, and the expert cache was ~300 MiB bigger. `FLASHNEXT_KV_Q8=0` turns it off.
+- **Fitted read-ahead predictor** (experimental, off by default), after
+  AIEngineOnSmallUniMem's S15/S17 predictor:
+  - `fn-pred-calibrate.sh` runs the model on 40 varied chats, with
+    `FLASHNEXT_PRED_DUMP` writing every layer's MoE input. It takes ~25 min and writes a
+    ~3 GB dump, deleted afterwards.
+  - `fn-pred-fit.py` (numpy) fits per layer P_l = W_{l+1}^T + M, with a ridge
+    correction M so that x_l P_l matches the logits layer l+1 computes. It reports
+    held-out hit rates and writes `~/.cache/llama.cpp-bc250/<model>.fnpred` (~120 MiB
+    F16 for Flash-Next), only if the fit is not worse than the router.
+  - `--moe-predictor auto|FILE` uses it in place of the next layer's router for the
+    read-ahead. The launcher takes its size off the expert cache.
+- `--moe-read-ahead N` (`LLAMA_ARG_MOE_READ_AHEAD`) sets the number of experts read ahead
+  per layer. It was only an environment variable before.
+- `fn-bench.sh rev30` / `fn-rev30-test.sh` (calibrates first if needed) measure:
+  - the presets, plus B = 0.5, without routing, and F16 KV;
+  - the predictor, for balanced and for quality with 2 read ahead;
+  - the mirror with routing;
+  - a ~5000-token prompt with `--nvme-ubatch 4096` (rev 29's 816-token prompt was shorter
+    than one batch);
+  - the KL divergence of each.
+- Lavapipe checks:
+  - the presets log their settings;
+  - `-ctk f16` keeps F16;
+  - the dump → fit → load cycle works, with identical output when no routing reads the
+    guesses;
+  - on synthetic data with a learnable correction, the fit raised top2-in-top6 from 0.65
+    to 0.83.
+
 ## rev 29.2 — the second drive finds itself (2026-12-12)
 - `--moe-mirror auto` is the new default. At start it looks at the mounted USB drives other
   than the model's, in this order:

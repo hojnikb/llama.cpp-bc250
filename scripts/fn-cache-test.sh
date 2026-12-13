@@ -47,7 +47,7 @@ if [ "$avail" -lt 13000 ]; then
 fi
 d=$(fn_gpu_dir)
 if [ -n "$d" ]; then
-    say "  GPU clock now: $(sed -n 's/^[0-9]*: *\([0-9]*\)[Mm]hz.*\*.*/\1/p' "$d/pp_dpm_sclk" 2>/dev/null | head -1) MHz ($(case "$bench_mode" in rev2[6-9]) true;; *) false;; esac && echo "leave the governor in charge, do not pin" || echo "pin it for comparable numbers"))"
+    say "  GPU clock now: $(sed -n 's/^[0-9]*: *\([0-9]*\)[Mm]hz.*\*.*/\1/p' "$d/pp_dpm_sclk" 2>/dev/null | head -1) MHz ($(case "$bench_mode" in rev2[6-9]|rev3[0-9]) true;; *) false;; esac && echo "leave the governor in charge, do not pin" || echo "pin it for comparable numbers"))"
 fi
 say "  free during the run is logged in $name.mem; the watchdog kills a llama process below ${FN_MIN_FREE_MIB:-700} MiB"
 fn_watchdog "$here" "$here/$name.watchdog"
@@ -68,7 +68,8 @@ pack() {
     kill $memlog 2>/dev/null
     local files
     files=$( { find . -maxdepth 1 -newer "$marker" -type f \( -name "fn-bench-$bench_mode-*" -o -name "$name.*" \) ! -name '*.bin' ! -name '*.tar.gz'
-               [ -n "$prev_run" ] && find . -maxdepth 1 -type f -name "$prev_run*" ! -name '*.bin' ! -name '*.tar.gz'; } | sort -u)
+               [ -n "$prev_run" ] && find . -maxdepth 1 -type f -name "$prev_run*" ! -name '*.bin' ! -name '*.tar.gz'
+               for x in ${FN_PACK_EXTRA:-}; do [ -f "$x" ] && echo "./$(basename "$x")"; done; } | sort -u)
     rm -f "$marker"
     tar czf "$name.tar.gz" $files
     say "results: $here/$name.tar.gz (upload this one file)"
