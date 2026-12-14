@@ -5,6 +5,17 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 33 (test build) — one wait per MoE layer (2026-12-14)
+- **Per-layer readbacks through pinned memory.** For each MoE layer the copy callback read up to four small tensors from
+  the GPU: the selection, the read-ahead prediction, and the routing candidates and their weights. On Vulkan, a read into
+  plain memory is a submit and a wait of its own, so balanced paid four GPU round trips per layer, about 200 per token.
+  The reads now go into a small pinned buffer and share one wait. The slot map of a layer without misses is uploaded
+  from the same buffer, with a barrier, instead of a synchronous upload. Exact: the KL divergence is unchanged in the
+  sandbox, with and without the UMA paths. `FLASHNEXT_AUX=0` is the rev 32 way. The exit log has a "pinned readbacks" line.
+- `fn-rev33-test.sh` (~50 min) runs balanced, quality and quality-exact old and new, with the GPU replay too, and the KL
+  divergence of quality-exact old / new / replay (must be identical) and with an F16 KV cache.
+- Ideas from tandem.cpp (MIT) under study: layer-major prompts, a warm-start expert list, its Qwen3.8 MTP head.
+
 ## rev 32.1 — GPU replay on integrated GPUs; rev 32 board results (2026-12-14)
 - **GPU replay fixed for the BC-250.** On the board, rev 32 replayed 0% of the graphs. Every
   capture was dropped because it contained host-side work. With UMA (an integrated GPU),

@@ -20,7 +20,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -479,6 +479,60 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev33)
+    # rev 33: the per-layer readbacks (selection, prediction, routing candidates) go through a pinned buffer with one
+    # wait per layer, and the slot map is uploaded from pinned memory (before: up to 4 submits and waits per layer).
+    # FLASHNEXT_AUX=0 is the rev 32 way. Rows alternate old/new; the output must not change
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; [ -n "$cpu_gov_saved" ] && fn_cpu_gov_restore "$cpu_gov_saved"; on_exit' EXIT
+    FLASHNEXT_AUX=0 server_run "balanced-old"      --nvme-mode on --moe-preset balanced
+    server_run                 "balanced"          --nvme-mode on --moe-preset balanced
+    server_run                 "balanced-replay"   --nvme-mode on --moe-preset balanced --moe-gpu-replay on
+    FLASHNEXT_AUX=0 server_run "quality-old"       --nvme-mode on --moe-preset quality
+    server_run                 "quality"           --nvme-mode on --moe-preset quality
+    server_run                 "quality-replay"    --nvme-mode on --moe-preset quality --moe-gpu-replay on
+    FLASHNEXT_AUX=0 server_run "quality-exact-old" --nvme-mode on --moe-preset quality-exact
+    server_run                 "quality-exact"     --nvme-mode on --moe-preset quality-exact
+    echo "# the greedy replies (quality-exact has no routing, so they must match)"
+    same_text quality-exact-old quality-exact
+    echo "# summary (ms/token from the TSV, runs 1 and 2)"
+    rev32_summary balanced-old balanced balanced-replay quality-old quality quality-replay quality-exact-old quality-exact || true
+    for l in balanced-old balanced quality-old quality quality-exact-old quality-exact; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        echo "#   $l: $(grep -h "flashnext decode: [0-9]" "$f" | tail -n 1 | sed 's/.*flashnext decode: //')"
+    done
+    for l in balanced-replay quality-replay; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        g=$(grep -h "GPU replay: [0-9]" "$f" 2>/dev/null | tail -n 1 | sed 's/.*GPU replay: //' || true)
+        echo "#   $l: ${g:-no replay line}"
+    done
+    if [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one sequence decoded one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset quality-exact --moe-dynamic-k off --moe-cache-aware 0 -ctk f16 -ctv f16 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(-b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence)
+            FLASHNEXT_AUX=0 kld_run quality-exact-old --moe-preset quality-exact "${kb[@]}"
+            kld_run quality-exact        --moe-preset quality-exact "${kb[@]}"
+            kld_run quality-exact-replay --moe-preset quality-exact --moe-gpu-replay on "${kb[@]}"
+            kld_run quality-exact-f16kv  --moe-preset quality-exact -ctk f16 -ctv f16 "${kb[@]}"
+            kld_table quality-exact-old quality-exact quality-exact-replay quality-exact-f16kv || true
+            for l in quality-exact quality-exact-replay; do
+                a=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-quality-exact-old.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+                b=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-$l.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+                [ "$a" = "$b" ] && echo "    $l: the same KL divergence as quality-exact-old, chunk by chunk (as it must be)" \
+                                || echo "    $l: DIFFERENT KL divergence from quality-exact-old"
+            done
+            g=$(grep -h "GPU replay: [0-9]" "$out.kld-quality-exact-replay.log" 2>/dev/null | tail -n 1 | sed 's/.*GPU replay: //' || true)
+            echo "    quality-exact-replay: ${g:-no replay line}"
+        fi
+        rm -f "$kl_base"
+    fi
     ;;
 rev32-replay)
     # rev 32.1: the GPU replay only (rev 32 spoiled every capture on the BC-250: with UMA, memsets of host-visible
