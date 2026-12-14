@@ -5,6 +5,45 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 32.1 — GPU replay on integrated GPUs; rev 32 board results (2026-12-14)
+- **GPU replay fixed for the BC-250.** On the board, rev 32 replayed 0% of the graphs. Every
+  capture was dropped because it contained host-side work. With UMA (an integrated GPU),
+  `ggml_vk_buffer_memset_async` clears a host-visible buffer with a CPU memset at submit
+  time; every graph does this for the RMS-norm partial sums.
+  - A capture now keeps each submit's CPU memsets and staging copies and repeats them
+    before replaying it. Only copies back to the host still spoil a capture.
+  - A capture whose last nodes record nothing (views) now submits the open context itself.
+  - The log line counts why captures were dropped. `GGML_VK_TEST_UMA=1` turns on the UMA
+    paths on a non-integrated device (sandbox testing).
+  - Sandbox with UMA forced on: 97% of the decode graphs replayed. The KL divergence and
+    300-token greedy replies were identical to the runs without it.
+  - `fn-replay-test.sh` (~40 min) measures it on the board.
+- **Rev 32 on the board** (`fn-rev32-test.sh`, 72 min):
+  - **Prompt batch 2048 for quality:** a 4780-token prompt went in at 56.8 tok/s against
+    39.3 at 1024 (+45%). The expert cache was 5501–5705 MiB, and MemAvailable never dropped
+    below 1049 MiB. Kept.
+  - **CPU governor `performance` vs schedutil:** `balanced` 69.4 → 66.1 ms per token,
+    `quality` 95.9 → 88.0 ms. "Between layers" fell from 41.9 to 38.0 ms and from 46.8 to
+    39.8 ms. Recommended in the README; it needs root, so it is not a default.
+  - **Routing limits**, KL divergence (2 × 512 tokens) and ms per token:
+
+    | variant | displaced weight | KL | ms per token |
+    |---|---|---|---|
+    | quality | 18.8% | 0.178 | 96 |
+    | protect 2 | 16.0% | 0.172 | 110 |
+    | cap 0.10 | 4.2% | 0.108 | 194 |
+    | cap 0.06 | 0.02% | 0.104 | 234 |
+    | quality-exact | — | 0.102 | 227 |
+
+    Both KL and speed scale with the displaced weight, so neither limit finds a cheap
+    middle. Both stay off. Quality's own KL varied 0.178–0.191 between identical runs,
+    because routing follows what is cached at the time.
+  - **USB copy with quality-exact:** 21% of the bytes came from the copy, and I/O rose from
+    745 to 815–901 MiB/s. Per-token time stayed within run-to-run noise (201–237 ms against
+    227). Prompts went from 15 to 18.6 tok/s.
+  - **GPU replay:** 0% replayed (see 32.1). Replies and KL divergence were identical with
+    the option on and off, as they must be when nothing is replayed.
+
 ## rev 32 — quality's prompt batch, routing limits, GPU replay (2026-12-13)
 - **quality and quality-exact use prompt batch 2048** (was 1024). The q8_0 KV cache (rev 30)
   freed ~800 MiB at their 64k context. With an F16 KV cache above 32k tokens they keep 1024.

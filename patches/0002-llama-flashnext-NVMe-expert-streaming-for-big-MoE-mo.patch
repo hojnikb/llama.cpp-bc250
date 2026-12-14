@@ -1,4 +1,4 @@
-From 9f8e7bf65d3882f14435486c586bd0b9d2c9c72d Mon Sep 17 00:00:00 2001
+From 390f4eeeaeb06d8e51befae6f9fd7a1990b142b1 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 2/3] llama: flashnext NVMe expert streaming for big MoE models

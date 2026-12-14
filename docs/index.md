@@ -25,12 +25,11 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 32).** Everything up to rev 30 has been measured on the BC-250,
-> including a USB copy found with `--moe-mirror auto` together with substitution routing.
-> Rev 31 is the same code on llama.cpp b13235. Rev 32 adds prompt batch 2048 for the quality
-> presets, two limits for substitution routing and a GPU replay experiment. Rev 31 and 32 have
-> been checked in the sandbox only; `scripts/fn-rev32-test.sh` measures every rev 32 change
-> on the board. The results are in the table below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md).
+> **Test status (rev 32.1).** Everything up to rev 32 has been measured on the BC-250
+> (rev 32: `fn-rev32-test.sh`, results below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md)). On the
+> board, rev 32's GPU replay never replayed anything: it gave up on every graph. Rev 32.1
+> fixes that and has been checked in the sandbox only; `scripts/fn-replay-test.sh`
+> (~40 minutes) measures it.
 
 ## Results on the board
 
@@ -55,6 +54,16 @@ these patches, upstream's own expert uploads managed 1.5–2.4 tok/s on the same
 pace best described as "contemplative". The `fast` and `quality` rows were measured with
 the clock pinned at 2000 MHz (rev 23); the rest under the governor with `--gpu-boost`,
 which gets the same speed as the pinned clock (rev 26).
+
+Rev 32 on the board:
+- Quality's prompt batch went from 1024 to 2048, so a ~4800-token prompt now goes in at
+  57 tok/s instead of 39.
+- The CPU governor `performance` (instead of schedutil) took `balanced` from 69 to 66 ms
+  per token and `quality` from 96 to 88. Most of the gain is time between layers. To keep it:
+  `sudo cpupower frequency-set -g performance`, or your distribution's equivalent.
+- Capping substitution routing at 10% of the router weight (`--moe-route-cap 0.1`) gives a
+  KL divergence of 0.108 at 194 ms per token. That is nearly `quality-exact`'s 0.102, about
+  15% faster, but half `quality`'s speed.
 
 The KL divergence column is how far each preset's answers drift from the full model's.
 Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.
@@ -189,14 +198,23 @@ cd dist/llama.cpp-bc250
     model checks anyway, so the output stays exact.
 - **Limits for substitution routing (experimental, rev 32).** `--moe-route-cap F` lets a
   token give away at most a share F of its kept router weight per layer (0.1 = 10%), and
-  `--moe-route-protect N` never replaces the router's top N experts. Both are off until the
-  board says which one buys back quality at the smallest price.
-- **GPU replay (experiment, rev 32).** Every MoE layer of a decode step is its own GPU
-  submission, and recording those commands again for every token costs CPU time between
-  layers. `--moe-gpu-replay on` (or `GGML_VK_REPLAY=1`) records a layer's Vulkan command
-  buffers once and submits them again for as long as the graph stays the same. Nothing is
-  computed differently: the same commands, just not typed out again. Off by default until
-  the board shows what it saves.
+  `--moe-route-protect N` never replaces the router's top N experts. On the board both the
+  KL divergence and the time per token went almost linearly with the displaced weight:
+  - cap 0.1: 4% displaced, KL 0.108, 194 ms;
+  - protect 2: 16% displaced, KL 0.172, 110 ms;
+  - quality: 19% displaced, KL 0.178, 96 ms.
+
+  So there is no free middle; both stay off.
+- **GPU replay (experiment, rev 32, fixed in 32.1).** Every MoE layer of a decode step is
+  its own GPU submission, and recording those commands again for every token costs CPU
+  time between layers. `--moe-gpu-replay on` (or `GGML_VK_REPLAY=1`) records a layer's
+  Vulkan command buffers once and submits them again for as long as the graph stays the
+  same. Nothing is computed differently: the same commands, just not typed out again.
+  - **Rev 32:** on the BC-250 every capture was given up, because on an integrated GPU some
+    buffer clears are done by the CPU.
+  - **Rev 32.1:** repeats those CPU-side clears and copies before each replayed submit.
+
+  Off by default until the board shows what it saves.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short

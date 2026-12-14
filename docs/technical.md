@@ -718,8 +718,23 @@ ms per token "between layers", of which the CPU recording and submitting ~27 ms.
   evicted.
 
 In the sandbox (software Vulkan, test MoE): 92% of the decode graphs replayed, and the KL
-divergence and greedy replies matched the runs without it exactly. The time it saves on
-the BC-250 is for `fn-rev32-test.sh` to say.
+divergence and greedy replies matched the runs without it exactly.
+
+**Rev 32.1.** On the BC-250, rev 32 spoiled every capture (282 graphs, 0 replayed). The
+BC-250 is an integrated GPU (`device->uma`), so `ggml_vk_buffer_memset_async` on a
+host-visible buffer becomes a deferred CPU memset run at submit time. Every graph clears
+the RMS-norm partial sums that way.
+
+- A capture keeps each submit's memsets and staging copies (`vk_replay_submit.memsets`,
+  `.memcpys`) and runs them again before each replayed submit, as the recorded path does.
+  Copies back to the host still spoil it.
+- A graph whose last nodes record nothing leaves its commands in an open context. The
+  capture now submits that context itself.
+- The log line counts the reasons a capture was spoiled: wait, host copy, other context,
+  left open, empty, buffers freed.
+- `GGML_VK_TEST_UMA=1` makes a non-integrated device take the UMA paths. With it, the
+  sandbox reproduced the board's 0% and, after the fix, replayed 97% with an identical KL
+  table and greedy replies.
 
 ### Rev 28 on the board, and rev 29.1
 
