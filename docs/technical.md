@@ -73,10 +73,10 @@ model Studio launches.
 | `--moe-route-bias-mtp B` | 0 (off) | rev 29: the same in the MTP draft context only (`--nvme-spec --spec-type draft-mtp`); the target verifies the drafts with exact routing, so the output does not change. `FLASHNEXT_ROUTE_BIAS_MTP` |
 | `--moe-route-cap F` | 0 (no cap) | rev 32, experimental: substitution routing displaces at most a share F of a token's kept router weight per layer (the weakest kept experts go first, so it stops at the first pair over the cap). `FLASHNEXT_ROUTE_CAP` |
 | `--moe-route-protect N` | 0 | rev 32, experimental: the router's top N experts are never displaced. `FLASHNEXT_ROUTE_PROTECT`. The exit log counts the pairs stopped by the cap or the protection |
-| `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped |
-| `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK |
-| `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST` |
-| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe). `FLASHNEXT_LAYER_MAJOR` |
+| `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped. Board: −3% (rev 32.1), −4.5% with the CPU boost (rev 34) |
+| `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK. Board: balanced −11% ms per token, quality −4.5% |
+| `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST`. Board: the first reply 8.5 → 14.0 tok/s, load +15.5 s (6.6 GiB at 430 MiB/s) |
+| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe). `FLASHNEXT_LAYER_MAJOR`. Board: N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
 | `--moe-mtp auto\|FILE` | off | rev 34 experiment: MTP drafting with an MTP-only GGUF as the draft model, resident on the GPU, sized out of the expert cache; `auto` searches the Hugging Face cache, the model's folder, `~/models` and `<USB drive>/models` |
 | `FLASHNEXT_AUX=0` | (1) | rev 33/34: the per-layer readbacks one by one, as before (for comparison) |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
@@ -689,6 +689,12 @@ measured precision@10 going from 0.698 to 0.756.
   and are not recorded).
 
 ### Rev 34: CPU boost, one wait per layer, and three ideas from tandem.cpp
+
+Board results (2026-12-15) are in the CHANGELOG. In short:
+- the CPU boost gave −11% (balanced) and −4.5% (quality) ms per token;
+- one wait per layer −1%;
+- warm start: 8.5 → 14.0 tok/s for the first reply;
+- layer-major (1-layer windows) +35–49% prompt speed on 9,500 tokens; 2-layer windows ran out of memory.
 
 **One wait per MoE layer.** `copy()` (`src/llama-moe-cache.cpp`) reads up to four tensors for
 each MoE layer:

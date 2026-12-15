@@ -22,14 +22,15 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 34).** Everything up to rev 32.1 has been measured on the BC-250
-> (results below and in [CHANGELOG.md](CHANGELOG.md)). Rev 34 has been checked in the sandbox
-> only:
-> - two new defaults: the CPU boost, and one GPU wait per MoE layer;
-> - three experiments ported from or inspired by tandem.cpp: warm start, layer-major prompts
->   and MTP drafting with a separate MTP head.
+> **Test status (rev 34).** Rev 34's speeds were measured on the BC-250 on 2026-12-15
+> (results below and in [CHANGELOG.md](CHANGELOG.md)):
+> - the CPU boost (on by default) made decoding 5–11% faster;
+> - warm start (`--moe-warm on`) made the first reply after a load 64% faster;
+> - layer-major prompts (`--moe-layer-major 1`) made a 9,500-token prompt 35–49% faster.
 >
-> `scripts/fn-rev34-test.sh` measures all of it on the board.
+> The test stopped before its output checks (the KL divergence of layer-major prompts on the
+> board) and the MTP rows, because of a bug in the test script. That is fixed:
+> `FN_SKIP_SPEED=1 scripts/fn-rev34-test.sh` runs only those.
 
 ## Results on the board
 
@@ -38,9 +39,9 @@ tokens per second for three 128-token chat replies, with the GPU governor in cha
 
 | preset | tok/s | KL divergence to all experts |
 |---|---|---|
-| `balanced` (default, rev 30) | 14.3 / 15.5 | 0.33 |
-| `quality` (rev 30) | 10.2 / 11.1 | 0.19 |
-| `quality-exact` (4–8 experts, no substitutions) | 4.3 / 4.8 | 0.10 |
+| `balanced` (default) | 16.2 / 18.6 | 0.33 |
+| `quality` | 11.1 / 11.7 | 0.19 |
+| `quality-exact` (4–8 experts, no substitutions) | 4.4 / 4.9 | 0.10 |
 | `fast` (3 experts per token) | 7.0 / 11.3 / 9.9 | 0.47 |
 
 Rev 30's `balanced` and `quality` substitute cached experts for uncached ones
@@ -49,20 +50,20 @@ tok/s with the same KL (0.327), so substitution costs nothing measurable there.
 `--moe-route-bias 0.5` is the more faithful middle: KL 0.29, about 11 tok/s.
 `quality-exact` is the old `quality` for when every expert should be the router's own pick.
 
-Prompts go in at 15–24 tok/s for short chats and up to ~70 tok/s for long ones. Before
+Prompts go in at 15–24 tok/s for short chats, about 60 tok/s for long ones, and 80–90
+tok/s with layer-major prompts. Before
 these patches, upstream's own expert uploads managed 1.5–2.4 tok/s on the same board, a
-pace best described as "contemplative". The `fast` and `quality` rows were measured with
-the clock pinned at 2000 MHz (rev 23); the rest under the governor with `--gpu-boost`,
-which gets the same speed as the pinned clock (rev 26).
+pace best described as "contemplative". The `balanced`, `quality` and `quality-exact` rows are rev 34 (2026-12-15), under the
+governor with `--gpu-boost` and the CPU boost. The `fast` row was measured with the clock
+pinned at 2000 MHz (rev 23).
 
 Rev 32 on the board:
 - Quality's prompt batch went from 1024 to 2048, so a ~4800-token prompt now goes in at
   57 tok/s instead of 39.
 - **The CPU governor `performance`** made decoding 10–14% faster. Rev 34 gets the same effect
   without root: a utilization clamp asks schedutil for full speed while llama.cpp's own
-  threads run (`--moe-cpu-boost`, on by default). The board run will show whether it
-  matches.
-  Measured: `balanced` went from 73 to 63 ms per token, `quality` from 102 to 92. Most of
+  threads run (`--moe-cpu-boost`, on by default); see rev 34 below.
+  Measured with the governor: `balanced` went from 73 to 63 ms per token, `quality` from 102 to 92. Most of
   the gain is time between layers. Without the clamp (an older kernel), set the governor
   yourself: `sudo cpupower frequency-set -g performance`.
 - Capping substitution routing at 10% of the router weight (`--moe-route-cap 0.1`) gives a
@@ -70,6 +71,47 @@ Rev 32 on the board:
   0.102 and about 15% faster, but half `quality`'s speed.
 - A copy of the model on a USB drive took `quality-exact` from 234 to 206 ms per token, and
   its prompts from 12.7 to 18.5 tok/s (rev 32.1 run).
+
+Rev 34 on the board (2026-12-15). The ms per token come from the server's own decode
+breakdown and include the first, cold reply:
+
+| row | tok/s (first / 2nd / 3rd reply) | ms per token | of which between layers | expert I/O | cache hits |
+|---|---|---|---|---|---|
+| balanced (CPU boost on) | 8.5 / 16.2 / 18.6 | 80.9 | 37.1 | 37.0 | 93.6% |
+| balanced, CPU boost off | 8.3 / 15.6 / 12.7 | 91.0 | 43.0 | 39.4 | 93.0% |
+| balanced, rev 32 readbacks, boost off | 7.8 / 14.6 / 14.1 | 92.1 | 43.6 | 38.8 | 93.5% |
+| balanced + GPU replay | 8.9 / 18.3 / 18.2 | 77.3 | 29.9 | 39.6 | 93.7% |
+| balanced + warm start | **14.0** / 14.6 / 16.8 | 72.0 | 36.2 | 29.2 | 95.7% |
+| quality | 7.5 / 11.1 / 11.7 | 112.7 | 39.1 | 66.8 | 91.6% |
+| quality, CPU boost off | 7.0 / 9.7 / 12.5 | 118.0 | 46.3 | 62.6 | 91.9% |
+| quality-exact | 4.1 / 4.4 / 4.9 | 236.0 | 46.6 | 181.5 | 76.9% |
+
+- **The CPU boost works:** balanced 91.0 → 80.9 ms per token (−11%), quality 118.0 →
+  112.7 (−4.5%). The time between layers fell by 14–16%, about as much as the
+  `performance` governor gave.
+- **One GPU wait per MoE layer:** 92.1 → 91.0 ms (−1%), with the wait for the GPU 5.3 →
+  3.9 ms. Small, but it stays.
+- **The GPU replay** gained 4.5% on top (80.9 → 77.3 ms; 93.7% of graphs replayed). In
+  rev 32.1 it gained about 3%. It stays opt-in for now.
+- **Warm start:** the first reply after a load went from 8.5 to 14.0 tok/s, and its prompt
+  from 15.0 to 19.1 tok/s. All 3,988 experts in the list (6.6 GiB) were loaded in 15.5 s,
+  so the server took 25 s to load instead of 9.
+- **Layer-major prompts** on a ~9,500-token prompt (quality):
+
+  | | prompt tok/s (1st / 2nd / 3rd) |
+  |---|---|
+  | token-major | 55.0 / 61.0 / 61.0 |
+  | `--moe-layer-major 1` | 77.7 / 82.1 / 91.0 |
+
+  - About 7,400 tokens of each prompt ran layer-major, in 64–76 s, with 59% of the expert
+    copies skipped because the expert was already there.
+  - Two of the three replies were identical to token-major. The third diverged a few words
+    in. The expert cache was 330 MiB smaller (the reserve for the carried activations), and
+    substitution routing depends on what is cached.
+  - The lowest free memory seen was 713 MiB instead of 944.
+  - With 2-layer windows, the server ran out of memory and the watchdog stopped it. That row
+    is now opt-in (`FN_LM2=1`).
+- No MTP head was installed, so the MTP rows did not run.
 
 The KL divergence column is how far each preset's answers drift from the full model's.
 Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.
@@ -230,11 +272,14 @@ cd dist/llama.cpp-bc250
   share one. `FLASHNEXT_AUX=0` restores the old behaviour.
 - **CPU boost (rev 34, default).** A utilization clamp (`uclamp.min`) on llama.cpp's own
   threads makes schedutil clock the CPU up when they run, without root. On the board the
-  `performance` governor gave 10–14%. `--moe-cpu-boost off` turns the clamp off.
+  `performance` governor gave 10–14%, and the clamp gave 5–11% (rev 34 board run).
+  `--moe-cpu-boost off` turns the clamp off.
 - **Warm start (rev 34).** The list of cached experts is saved to
   `~/.cache/llama.cpp-bc250/<model>.hot` now and then and at exit. With `--moe-warm on` it is
   read back into the cache at start, so the first reply after a load doesn't start cold.
-  On the board the first reply ran at about half speed. The idea comes from tandem.cpp.
+  Without it, the first reply on the board ran at about half speed. With it, the first
+  reply went from 8.5 to 14.0 tok/s, at the cost of 15 s more load time. The idea comes
+  from tandem.cpp.
 - **Layer-major prompts (rev 34, experiment).** `--moe-layer-major 1` runs every 2048-token
   batch of a long prompt through one layer before moving to the next, so each layer's
   experts are read once per prompt instead of once per batch. Long prompts are
@@ -242,7 +287,9 @@ cd dist/llama.cpp-bc250
   from tandem.cpp (MIT). In the sandbox the output matched the normal path; the largest
   per-token KL divergence was 9·10⁻⁶. With it on, the server takes the prompt in batches of
   8192 tokens instead of 2048. It still sends the last 2052 tokens of a prompt on their own
-  (for its context checkpoints), so only the part before them runs layer-major.
+  (for its context checkpoints), so only the part before them runs layer-major. On the
+  board a 9,500-token prompt went in 35–49% faster (61 → 82–91 tok/s). Use 1-layer
+  windows: 2 ran out of memory.
 - **MTP drafting with a separate MTP head (rev 34, experiment).** `--moe-mtp auto` finds
   an MTP-only GGUF and drafts with it. For Qwen3.8 that is `ewhacc/qwen38-mtp-outq4_K-expsq4_K`
   (2.5 GiB; `hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K`). The head stays on the GPU,
@@ -280,6 +327,15 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev34-test.sh` tests rev 34, in about an hour:
+  - the CPU boost and the one-wait readbacks against the old behaviour;
+  - the GPU replay;
+  - warm start;
+  - layer-major prompts on a ~9,500-token prompt;
+  - MTP drafting, if an MTP head is found;
+  - the KL divergence checks.
+
+  `FN_SKIP_SPEED=1` runs only the MTP rows and the checks.
 - `fn-rev32-test.sh` tests every rev 32 change: prompt batch 2048 against 1024 for quality,
   the routing cap and protection (speed and KL divergence), the GPU replay (its replies and
   KL divergence must match the runs without it), quality-exact with a USB copy, and the
@@ -306,8 +362,9 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev32-test.sh` attached: board results are how defaults get changed around here.
-As said at the top, rev 34 has not been run on the board yet.
+archive of `./fn-rev34-test.sh` attached: board results are how defaults get changed around here.
+Rev 34's speeds have been measured on the board. Its output checks are still to run
+(`FN_SKIP_SPEED=1 ./fn-rev34-test.sh`).
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

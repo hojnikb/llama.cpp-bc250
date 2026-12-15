@@ -72,6 +72,52 @@ Scripts:
     layer-major against token-major prompts must be ~0.
 - `fn-log-summary.sh` shows the CPU boost, warm start, layer-major and draft acceptance lines.
 
+### Rev 34 on the board (fn-rev34-test 2026-12-15 17:09, 30 min)
+
+Speeds are tok/s for the first, second and third reply. The ms per token come from the final "decode per token"
+line and include the cold first reply.
+
+| row | tok/s | ms/token | between layers | expert I/O | hits | cache MiB |
+|---|---|---|---|---|---|---|
+| balanced | 8.52 / 16.22 / 18.57 | 80.9 | 37.1 | 37.0 | 93.56% | 6339 |
+| balanced-noboost | 8.27 / 15.56 / 12.68 | 91.0 | 43.0 | 39.4 | 92.99% | 6591 |
+| balanced-old (`FLASHNEXT_AUX=0`, no boost) | 7.82 / 14.62 / 14.10 | 92.1 | 43.6 | 38.8 | 93.48% | 6689 |
+| balanced-replay | 8.85 / 18.33 / 18.24 | 77.3 | 29.9 | 39.6 | 93.65% | 6696 |
+| balanced-warm | 13.99 / 14.57 / 16.75 | 72.0 | 36.2 | 29.2 | 95.70% | 6716 |
+| quality | 7.45 / 11.14 / 11.69 | 112.7 | 39.1 | 66.8 | 91.57% | 5791 |
+| quality-noboost | 7.02 / 9.66 / 12.48 | 118.0 | 46.3 | 62.6 | 91.94% | 5815 |
+| quality-exact | 4.06 / 4.35 / 4.91 | 236.0 | 46.6 | 181.5 | 76.86% | 5835 |
+
+- **CPU boost:** the log shows "CPU boost on (utilization clamp, governor schedutil)".
+  - balanced −11% ms per token, quality −4.5%;
+  - the time between layers is −14% for balanced and −16% for quality.
+  - It stays the default.
+- **One wait per MoE layer:** −1% (92.1 → 91.0 ms), with the GPU wait 5.3 → 3.9 ms per token. It stays the default.
+- **GPU replay:** 93.7% of graphs replayed.
+  - −4.5% on top of the boost (80.9 → 77.3 ms), with the time between layers 37.1 → 29.9.
+  - Rev 32.1 measured −3%.
+  - It is a candidate default.
+- **Warm start:**
+  - All 3,988 listed experts (6,640 MiB) were loaded in 15.5 s, at 430 MiB/s; the normal reads run at ~745.
+  - Server load took 24.9 s instead of 9.3.
+  - First reply 8.52 → 13.99 tok/s, and its prompt 15.0 → 19.1 tok/s.
+  - The whole row's decode went 80.9 → 72.0 ms per token, with hits 93.6 → 95.7%.
+  - It is a candidate default.
+- **Layer-major prompts** (quality, ~9,500-token prompt, 16 tokens generated):
+  - prompt speed: token-major 54.98 / 61.03 / 60.96 tok/s, `--moe-layer-major 1` 77.68 / 82.11 / 91.02 (+35 to +49%);
+  - each request ran 7,377–7,410 tokens layer-major (4 ubatches) in 64–76 s, of which the carries took 3.3–3.5 s;
+  - expert copies: ~63,500 made, ~92,000 skipped;
+  - the first and third replies were identical to token-major; the second diverged after a few words (the cache was
+    5,515 vs 5,843 MiB because of the carry reserve, and substitution routing depends on the cache);
+  - lowest MemAvailable 713 MiB (token-major 944), with one elastic shrink (5,515 → 5,219 MiB).
+  - `--moe-layer-major 2`: MemAvailable fell to 628 MiB during the first prompt, and the watchdog stopped the server.
+    Two windows keep two layers of expert copies. The row is now opt-in (`FN_LM2=1`).
+- **Not run:** the MTP rows (no head installed) and the KL checks.
+  - The script exited after the failed lm2 row, because three new `x=$(grep … | …)` summary lines failed under
+    `set -euo pipefail` when the log had no match.
+  - Fixed. `FN_SKIP_SPEED=1 ./fn-rev34-test.sh` runs only the MTP rows (with a quality-exact reference if needed) and
+    the KL checks.
+
 ### Rev 32.1 on the board (fn-rev32-test 2026-12-14 22:39, 73 min)
 - **GPU replay works:** 93.7% of the server graphs and 98.5% of the KL runs' graphs were
   replayed. quality-exact's replies and KL divergence were identical with and without it.

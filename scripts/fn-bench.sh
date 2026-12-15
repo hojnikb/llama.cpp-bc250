@@ -490,6 +490,8 @@ rev34)
     echo "# CPU governor: $(fn_cpu_gov_info)"
     mtp=${FN_MTP:-}
     trap 'restore_gov; on_exit' EXIT
+    # FN_SKIP_SPEED=1: only the MTP rows and the KL checks (after a run that stopped before them)
+    if [ "${FN_SKIP_SPEED:-0}" != 1 ]; then
     server_run                 "balanced"            --nvme-mode on --moe-preset balanced
     echo "#   $(grep -h "flashnext: CPU boost" "$out.balanced.log" | head -n 1 | sed 's/.*flashnext: //')"
     server_run                 "balanced-noboost"    --nvme-mode on --moe-preset balanced --moe-cpu-boost off
@@ -501,22 +503,29 @@ rev34)
     server_run                 "quality"             --nvme-mode on --moe-preset quality
     server_run                 "quality-noboost"     --nvme-mode on --moe-preset quality --moe-cpu-boost off
     server_run                 "quality-exact"       --nvme-mode on --moe-preset quality-exact
-    # layer-major prompts: a ~9600-token prompt, token-major against 1- and 2-layer windows. The server sends the
+    # layer-major prompts: a ~9600-token prompt, token-major against 1-layer windows. The server sends the
     # last ubatch + 4 tokens of a prompt as separate batches (for its context checkpoints), so only the part before
     # them runs layer-major: here ~7500 tokens in batches of 4 ubatches (with layer-major on, the logical batch is 8192)
     FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long"     --nvme-mode on --moe-preset quality
     FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long-lm1" --nvme-mode on --moe-preset quality --moe-layer-major 1
-    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long-lm2" --nvme-mode on --moe-preset quality --moe-layer-major 2
+    # 2-layer windows keep two layers of expert copies at once: on the board (rev 34) MemAvailable fell to 628 MiB and
+    # the watchdog stopped the server, so this row is opt-in
+    if [ "${FN_LM2:-0}" = 1 ]; then
+        FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long-lm2" --nvme-mode on --moe-preset quality --moe-layer-major 2
+    fi
     if [ "${FN_XLONG:-0}" = 1 ]; then
         FN_PROMPT_SENTENCES=1500 n_gen=16 server_run "quality-xlong"     --nvme-mode on --moe-preset quality
         FN_PROMPT_SENTENCES=1500 n_gen=16 server_run "quality-xlong-lm1" --nvme-mode on --moe-preset quality --moe-layer-major 1
     fi
     for l in quality-long-lm1 quality-long-lm2 quality-xlong-lm1; do
         [ -f "$out.$l.log" ] || continue
-        lm=$(grep -h "flashnext layer-major: [0-9]" "$out.$l.log" | tail -n 1 | sed 's/.*flashnext layer-major: //')
+        lm=$(grep -h "flashnext layer-major: [0-9]" "$out.$l.log" | tail -n 1 | sed 's/.*flashnext layer-major: //' || true)
         echo "#   $l: ${lm:-layer-major did not run (no prompt batch longer than one ubatch)}"
-        grep -qh "layer-major: not eligible\|memory type not supported" "$out.$l.log" && echo "#   $l: $(grep -h "layer-major: not eligible\|memory type not supported" "$out.$l.log" | head -n 1 | sed 's/.*layer-major: //')"
+        if grep -qh "layer-major: not eligible\|memory type not supported" "$out.$l.log"; then
+            echo "#   $l: $(grep -h "layer-major: not eligible\|memory type not supported" "$out.$l.log" | head -n 1 | sed 's/.*layer-major: //')"
+        fi
     done
+    fi
     # MTP drafting with a separate MTP head
     if [ -z "$mtp" ]; then
         mtp=$(ls -1 "$HOME"/.cache/huggingface/hub/models--*[mM][tT][pP]*/snapshots/*/*.gguf "$HOME"/models/*mtp*.gguf 2>/dev/null | head -n 1 || true)
@@ -525,6 +534,8 @@ rev34)
         echo "# MTP head: $mtp"
         server_run "balanced-mtp2"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 2
         server_run "balanced-mtp1"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 1
+        # the reference replies for the output check (FN_SKIP_SPEED=1 skipped the row)
+        [ -s "$out.quality-exact.1.txt" ] || server_run "quality-exact" --nvme-mode on --moe-preset quality-exact
         server_run "quality-exact-mtp2" --nvme-mode on --moe-preset quality-exact --moe-mtp "$mtp" --spec-draft-n-max 2
         for l in balanced-mtp2 balanced-mtp1 quality-exact-mtp2; do
             echo "#   $l: $(grep -h "MTP head .* for drafting" "$out.$l.log" | tail -n 1 | sed 's/.*for drafting/drafting/'); $(grep -h "draft acceptance" "$out.$l.log" | tail -n 1 | sed 's/.*draft acceptance/draft acceptance/' | cut -c1-120)"
@@ -540,8 +551,8 @@ rev34)
     rev32_summary "${rows[@]}" || true
     for l in balanced balanced-old; do
         f=$(latest "$l.log"); [ -n "$f" ] || continue
-        d=$(grep -h "flashnext decode: [0-9]" "$f" | tail -n 1 | sed 's/.*flashnext decode: //')
-        p=$(grep -h "flashnext pinned readbacks: " "$f" | tail -n 1 | sed 's/.*flashnext pinned readbacks: //')
+        d=$(grep -h "flashnext decode: [0-9]" "$f" | tail -n 1 | sed 's/.*flashnext decode: //' || true)
+        p=$(grep -h "flashnext pinned readbacks: " "$f" | tail -n 1 | sed 's/.*flashnext pinned readbacks: //' || true)
         echo "#   $l: ${d:-no decode stats logged}${p:+; pinned readbacks $p}"
     done
     for l in balanced balanced-warm; do
