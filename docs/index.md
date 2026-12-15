@@ -25,15 +25,19 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 34).** Rev 34's speeds were measured on the BC-250 on 2026-12-15
+> **Test status (rev 34).** Rev 34's speeds were measured on the BC-250 twice on 2026-12-15
 > (results below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md)):
-> - the CPU boost (on by default) made decoding 5–11% faster;
-> - warm start (`--moe-warm on`) made the first reply after a load 64% faster;
-> - layer-major prompts (`--moe-layer-major 1`) made a 9,500-token prompt 35–49% faster.
+> - the CPU boost (on by default) made decoding 5–12% faster;
+> - warm start (`--moe-warm on`) made the first reply after a load 50–64% faster;
+> - layer-major prompts (`--moe-layer-major 1`) made a 9,500-token prompt 35–62% faster.
 >
-> The test stopped before its output checks (the KL divergence of layer-major prompts on the
-> board) and the MTP rows, because of a bug in the test script. That is fixed:
-> `FN_SKIP_SPEED=1 scripts/fn-rev34-test.sh` runs only those.
+> Still open: the KL divergence check of layer-major prompts on the board, and the MTP rows.
+> In the second run both ran out of memory and the watchdog stopped them:
+> - the KL check needed the logits of 3,072 tokens (2.9 GiB);
+> - the MTP head's buffers took ~450 MiB more than rev 34 sets aside for them.
+>
+> The test script now fits both. `FN_SKIP_SPEED=1 scripts/fn-rev34-test.sh` runs only
+> those.
 
 ## Results on the board
 
@@ -115,6 +119,18 @@ breakdown and include the first, cold reply:
   - With 2-layer windows, the server ran out of memory and the watchdog stopped it. That row
     is now opt-in (`FN_LM2=1`).
 - No MTP head was installed, so the MTP rows did not run.
+- **The second run** agreed:
+  - CPU boost: balanced 70.7 → 62.5 ms per token and quality 92.0 → 82.5 (TSV, replies 2 and 3);
+  - replay −5%;
+  - warm start: first reply 8.7 → 13.0 tok/s, with its 6.0 GiB loaded in 7.9 s (762 MiB/s);
+  - layer-major: prompts 52 / 57 / 61 → 84 / 91 / 91 tok/s, with all three replies identical to token-major.
+- **The MTP head** (`ewhacc/qwen38-mtp-outq4_K-expsq4_K`) took 2.6 GiB:
+  - 1.9 GiB of weights;
+  - 0.57 GiB of GPU compute buffer and 0.13 GiB of host compute buffer.
+  
+  Rev 34 took only 2.2 GiB of that out of the expert cache, leaving the cache at 4.3 GiB. The
+  watchdog stopped all three MTP rows at 560–670 MiB free. Until rev 35 counts the buffers, the
+  test keeps 768 MiB more free for those rows (`FN_MTP_RESERVE_MIB`).
 
 The KL divergence column is how far each preset's answers drift from the full model's.
 Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.

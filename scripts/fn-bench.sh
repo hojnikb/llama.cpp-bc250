@@ -532,11 +532,15 @@ rev34)
     fi
     if [ -n "$mtp" ]; then
         echo "# MTP head: $mtp"
-        server_run "balanced-mtp2"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 2
-        server_run "balanced-mtp1"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 1
         # the reference replies for the output check (FN_SKIP_SPEED=1 skipped the row)
         [ -s "$out.quality-exact.1.txt" ] || server_run "quality-exact" --nvme-mode on --moe-preset quality-exact
+        # rev 34 counts 256 MiB for the draft context's buffers, but on the board they took ~700 (GPU compute 570 MiB,
+        # host compute 133) and the watchdog stopped all three rows; keep the difference free until rev 35 counts it
+        export FLASHNEXT_HOST_RESERVE_MIB=${FN_MTP_RESERVE_MIB:-768}
+        server_run "balanced-mtp2"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 2
+        server_run "balanced-mtp1"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 1
         server_run "quality-exact-mtp2" --nvme-mode on --moe-preset quality-exact --moe-mtp "$mtp" --spec-draft-n-max 2
+        unset FLASHNEXT_HOST_RESERVE_MIB
         for l in balanced-mtp2 balanced-mtp1 quality-exact-mtp2; do
             echo "#   $l: $(grep -h "MTP head .* for drafting" "$out.$l.log" | tail -n 1 | sed 's/.*for drafting/drafting/'); $(grep -h "draft acceptance" "$out.$l.log" | tail -n 1 | sed 's/.*draft acceptance/draft acceptance/' | cut -c1-120)"
         done
@@ -575,16 +579,19 @@ rev34)
                             || echo "    quality-exact: DIFFERENT KL divergence with the rev 32 and the rev 33 readbacks"
         fi
         rm -f "$kl_base"
-        # layer-major against token-major prompt processing: 2 x 3072 tokens in ubatches of 1024
-        echo "# layer-major prompts against token-major: 2 x 3072 tokens, ubatches of 1024 (the KL divergence must be ~0)"
+        # layer-major against token-major prompt processing: 2 x 1024 tokens in ubatches of 256. llama-perplexity keeps
+        # the logits of every token (n_ctx x 248k vocab x 4 bytes): at 3072 that was 2.9 GiB and the watchdog stopped
+        # both runs (rev 34 board), so 1024 tokens (0.95 GiB), with 1 GiB kept free from the expert cache for them
+        echo "# layer-major prompts against token-major: 2 x 1024 tokens, ubatches of 256 (the KL divergence must be ~0)"
         lm_base="$out.kld-lmbase.bin"
-        kld_run lm-off --moe-preset quality-exact -c 3072 -b 3072 --nvme-ubatch 1024 --kl-divergence-base "$lm_base"
+        lmr=FLASHNEXT_HOST_RESERVE_MIB=${FN_LM_RESERVE_MIB:-1024}
+        kld_run lm-off "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
         if [ -s "$lm_base" ]; then
-            kld_run lm1 --moe-preset quality-exact -c 3072 -b 3072 --nvme-ubatch 1024 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+            kld_run lm1 "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
             kld_table lm1 || true
             echo "    lm1: $(grep -h "flashnext layer-major: [0-9]" "$out.kld-lm1.log" | tail -n 1 | sed 's/.*flashnext layer-major: //')"
             pt() { grep -ho "[0-9.]* seconds per pass" "$1" 2>/dev/null | head -n 1 | sed 's/ seconds per pass/ s/'; }
-            echo "    time per pass (prompt of 3072 tokens): token-major $(pt "$out.kld-lm-off.log"), layer-major $(pt "$out.kld-lm1.log")"
+            echo "    time per pass (prompt of 1024 tokens): token-major $(pt "$out.kld-lm-off.log"), layer-major $(pt "$out.kld-lm1.log")"
         fi
         rm -f "$lm_base"
     fi

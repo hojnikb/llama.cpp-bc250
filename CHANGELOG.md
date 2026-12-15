@@ -118,6 +118,38 @@ line and include the cold first reply.
   - Fixed. `FN_SKIP_SPEED=1 ./fn-rev34-test.sh` runs only the MTP rows (with a quality-exact reference if needed) and
     the KL checks.
 
+### Rev 34 on the board, second run (fn-rev34-test 2026-12-15 21:20, 44 min, with an MTP head installed)
+
+| row | tok/s first/2nd/3rd | ms/token (TSV, 2nd+3rd) | decode per token (final) | hits |
+|---|---|---|---|---|
+| balanced | 8.65 / 16.96 / 15.03 | 62.5 | 83.3 | 93.13% |
+| balanced-noboost | 8.26 / 15.30 / 12.98 | 70.7 | 90.9 | 92.94% |
+| balanced-old | 6.49 / 14.08 / 14.13 | 70.9 | 105.6 | 93.61% |
+| balanced-replay | 8.86 / 17.76 / 15.81 | 59.6 | 81.0 | 93.12% |
+| balanced-warm | 13.03 / 16.89 / 14.70 | 63.3 | 70.6 | 95.64% |
+| quality | 7.39 / 10.57 / 13.67 | 82.5 | 110.3 | 91.87% |
+| quality-noboost | 6.95 / 9.61 / 12.12 | 92.0 | 119.6 | 91.86% |
+| quality-exact | 2.77 / 4.31 / 4.86 | 218.1 | 275.4 | 76.64% |
+
+- **CPU boost:** −12% (balanced) and −10% (quality) by the TSV; between layers 42.7 → 37.4 and 47.0 → 38.9 ms.
+- **Replay:** −5% (62.5 → 59.6), with 93.7% replayed.
+- **Warm start:** 3,626 experts (6,037 MiB) loaded in 7.9 s at 762 MiB/s (430 MiB/s in the first run). The server
+  load took 16.2 s instead of 8.6, and the first reply went 8.65 → 13.03 tok/s.
+- **Layer-major (quality, ~9,500 tokens):** prompt 51.7 / 57.4 / 61.0 → 83.6 / 91.4 / 90.8 tok/s. All three replies
+  were identical. The cache was 5,474 vs 5,770 MiB, and the lowest MemAvailable 704 vs 991 MiB.
+- **KL:** quality-exact 0.102342 with both readback paths (identical).
+- **The layer-major KL check failed:** the watchdog stopped both llama-perplexity runs (609 and 670 MiB free).
+  - At -c 3072 -b 3072, perplexity holds 3,072 × 248,320 logits (2.9 GiB), which flashnext's sizing does not know about.
+  - The test now uses -c 1024 -b 1024 --nvme-ubatch 256 (4 ubatches, 0.95 GiB of logits), with
+    `FLASHNEXT_HOST_RESERVE_MIB=1024` for both runs.
+- **The MTP rows failed:** the watchdog stopped all three servers during the first prompt (562–669 MiB free).
+  - The draft context took 1,887 MiB of weights, 570 MiB of GPU compute buffer, 133 MiB of host compute buffer and
+    80 MiB of KV (F16, not the target's q8_0).
+  - Rev 34 counted the weights plus 256 MiB and took 2.27 GiB out of the expert cache (6,569 → 4,299 MiB), which
+    left ~450 MiB uncounted.
+  - The test now keeps 768 MiB more free for the MTP rows (`FN_MTP_RESERVE_MIB`). Rev 35 will count the draft
+    context's buffers and use the target's KV type.
+
 ### Rev 32.1 on the board (fn-rev32-test 2026-12-14 22:39, 73 min)
 - **GPU replay works:** 93.7% of the server graphs and 98.5% of the KL runs' graphs were
   replayed. quality-exact's replies and KL divergence were identical with and without it.
