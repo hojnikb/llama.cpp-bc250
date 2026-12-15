@@ -74,6 +74,11 @@ model Studio launches.
 | `--moe-route-cap F` | 0 (no cap) | rev 32, experimental: substitution routing displaces at most a share F of a token's kept router weight per layer (the weakest kept experts go first, so it stops at the first pair over the cap). `FLASHNEXT_ROUTE_CAP` |
 | `--moe-route-protect N` | 0 | rev 32, experimental: the router's top N experts are never displaced. `FLASHNEXT_ROUTE_PROTECT`. The exit log counts the pairs stopped by the cap or the protection |
 | `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped |
+| `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK |
+| `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST` |
+| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe). `FLASHNEXT_LAYER_MAJOR` |
+| `--moe-mtp auto\|FILE` | off | rev 34 experiment: MTP drafting with an MTP-only GGUF as the draft model, resident on the GPU, sized out of the expert cache; `auto` searches the Hugging Face cache, the model's folder, `~/models` and `<USB drive>/models` |
+| `FLASHNEXT_AUX=0` | (1) | rev 33/34: the per-layer readbacks one by one, as before (for comparison) |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
 | `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
 | `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap |
@@ -682,6 +687,79 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 34: CPU boost, one wait per layer, and three ideas from tandem.cpp
+
+**One wait per MoE layer.** `copy()` (`src/llama-moe-cache.cpp`) reads up to four tensors for
+each MoE layer:
+- the selection;
+- the read-ahead prediction (balanced);
+- the routing candidates and their weights (substitution routing).
+
+Before, only the selection went through `get_async` plus one synchronize. The rest were
+`ggml_backend_tensor_get` calls, and on Vulkan with a destination in plain memory each of
+them is a submit and a wait (`ggml_vk_buffer_read` → submit_sync). All four now go into a
+per-device pinned buffer of 256 KiB (192 KiB of readbacks, then the slot map) with
+`get_async`, followed by one `ggml_backend_synchronize`. The slot map of a layer without
+misses is uploaded from the same buffer, followed by `ggml_backend_vk_record_barrier`; before,
+it was a synchronous upload from plain memory.
+
+**CPU boost.** `sched_setattr(0, {SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
+util_min = 1024})` in `common_flashnext_apply`, before the model loads, so the I/O pool, the
+threadpool and the server's threads inherit it. schedutil takes the clamp into account when
+it picks a frequency, so the per-layer bursts between GPU and disk waits run at full clock.
+The `performance` governor measured 10–14% on the board.
+
+**Warm start.**
+- **Saving:** the cache's active slots are written as `FNHOT1 <n_layer> <rows>` followed by
+  `layer expert crf` lines. This happens at exit and every 2048 decode layer calls if a
+  minute has passed. The write goes to a temporary file, then a rename.
+- **Loading** (`--moe-warm on`): the context reads the list when it is created (the target
+  context only).
+  - Rows are sorted by CRF, and each group takes as many as it has free slots.
+  - For each layer, `plan()` runs with the ids as single-expert tokens.
+  - The uploads go through the staged I/O path, while the elastic cache is marked busy.
+  - The log line: "warm start: N experts (X MiB) of M in the hot list loaded in T s".
+
+**Layer-major prompts** (ported from tandem.cpp, MIT):
+- `llama_context::decode_layer_major` applies every ubatch of a long prompt to the memory
+  first. The memory context's `lm_save(i)` keeps what ubatch i's graph inputs read:
+  - the KV cache: n_kv and n_kv_rows;
+  - recurrent: head, n, rs_z, the cells' src0 and rs_rep, and the pending rollback indices;
+  - hybrid-idx: the k-pool state and layout.
+- Then, for each window of N layers and for each ubatch, `lm_select(i)` runs and the
+  window's graph is built. The graph params' il0/il1/carry make the builder build only
+  layers [il0, il1). It takes the residual stream from `carry_in()` and hands it on with
+  `carry_out()`: pinned host copies, read back after each window graph.
+- The last window extracts logits, sampler outputs and the MTP hidden state as the
+  token-major loop does.
+- **Expert copies:** a window's host-weight copies are flagged input and output while
+  layer-major runs (`ggml_backend_sched_set_keep_host_copies`), so ggml-alloc neither frees
+  nor moves them within or between the window's graphs. `sched_copy_experts` remembers,
+  per weight, which experts the copy already holds (and at which address), and copies only
+  the new ones.
+- **Batch size:** the server passes one logical batch per `llama_decode`, by default 2048
+  tokens, which is one ubatch. With layer-major on, `common_flashnext_apply` raises it to 4
+  ubatches (capped by the context) when it is not already larger. The reserve gains
+  n_batch × n_embd × hc × 4 bytes for the carries (hc = 4 for qwen4exp). The server still cuts
+  a prompt before its last ubatch + 4 tokens (context checkpoints), so that tail is token-major.
+- **KV sizes:** `lm_select(i)` sets n_kv and the kv_rows count from the final state, not
+  from ubatch i's apply. The kv_rows lists are built from the cells as they are when the
+  window runs, so they include the later ubatches' cells (causally masked).
+- **Fallback:** a memory type without support, or another architecture, falls back to
+  token-major.
+- **Inputs:** a window without attention or recurrent layers leaves the inputs of the other
+  kind unallocated, so `set_input` checks for a buffer.
+
+**MTP head in a separate file.** `common_flashnext_resolve_mtp` runs right after argument
+parsing, because the server decides whether to load a draft model before the launcher runs.
+- It sets draft-mtp, the draft model path and n_max 2, and the draft's KV type to the
+  target's.
+- `common_flashnext_apply` adds the head's size, minus its input embeddings (on the CPU),
+  plus 256 MiB of compute buffer, to the dense part. That size is taken from the expert
+  cache.
+- `auto` searches for an MTP-only GGUF (`nextn_predict_layers` > 0, no `blk.0.`) of the
+  model's architecture.
 
 ### Rev 32: limits for substitution routing, GPU replay (experimental)
 

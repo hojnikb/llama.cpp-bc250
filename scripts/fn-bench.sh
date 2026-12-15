@@ -20,7 +20,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -479,6 +479,104 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev34)
+    # rev 34: the new defaults (CPU boost through a utilization clamp, one wait per MoE layer from rev 33), and three
+    # experiments from tandem.cpp: warm start (--moe-warm on), layer-major prompts (--moe-layer-major N) and MTP drafting
+    # with a separate MTP head (--moe-mtp auto). The output checks: quality-exact old/new readbacks, layer-major prompts
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    mtp=${FN_MTP:-}
+    trap 'restore_gov; on_exit' EXIT
+    server_run                 "balanced"            --nvme-mode on --moe-preset balanced
+    echo "#   $(grep -h "flashnext: CPU boost" "$out.balanced.log" | head -n 1 | sed 's/.*flashnext: //')"
+    server_run                 "balanced-noboost"    --nvme-mode on --moe-preset balanced --moe-cpu-boost off
+    FLASHNEXT_AUX=0 server_run "balanced-old"        --nvme-mode on --moe-preset balanced --moe-cpu-boost off
+    server_run                 "balanced-replay"     --nvme-mode on --moe-preset balanced --moe-gpu-replay on
+    # warm start: the rows before wrote the hot list (always written); this one reads it back at start
+    server_run                 "balanced-warm"       --nvme-mode on --moe-preset balanced --moe-warm on
+    echo "#   $(grep -h "warm start: [0-9]" "$out.balanced-warm.log" | tail -n 1 | sed 's/.*warm start: //')"
+    server_run                 "quality"             --nvme-mode on --moe-preset quality
+    server_run                 "quality-noboost"     --nvme-mode on --moe-preset quality --moe-cpu-boost off
+    server_run                 "quality-exact"       --nvme-mode on --moe-preset quality-exact
+    # layer-major prompts: a ~9600-token prompt, token-major against 1- and 2-layer windows. The server sends the
+    # last ubatch + 4 tokens of a prompt as separate batches (for its context checkpoints), so only the part before
+    # them runs layer-major: here ~7500 tokens in batches of 4 ubatches (with layer-major on, the logical batch is 8192)
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long"     --nvme-mode on --moe-preset quality
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long-lm1" --nvme-mode on --moe-preset quality --moe-layer-major 1
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=16 server_run "quality-long-lm2" --nvme-mode on --moe-preset quality --moe-layer-major 2
+    if [ "${FN_XLONG:-0}" = 1 ]; then
+        FN_PROMPT_SENTENCES=1500 n_gen=16 server_run "quality-xlong"     --nvme-mode on --moe-preset quality
+        FN_PROMPT_SENTENCES=1500 n_gen=16 server_run "quality-xlong-lm1" --nvme-mode on --moe-preset quality --moe-layer-major 1
+    fi
+    for l in quality-long-lm1 quality-long-lm2 quality-xlong-lm1; do
+        [ -f "$out.$l.log" ] || continue
+        lm=$(grep -h "flashnext layer-major: [0-9]" "$out.$l.log" | tail -n 1 | sed 's/.*flashnext layer-major: //')
+        echo "#   $l: ${lm:-layer-major did not run (no prompt batch longer than one ubatch)}"
+        grep -qh "layer-major: not eligible\|memory type not supported" "$out.$l.log" && echo "#   $l: $(grep -h "layer-major: not eligible\|memory type not supported" "$out.$l.log" | head -n 1 | sed 's/.*layer-major: //')"
+    done
+    # MTP drafting with a separate MTP head
+    if [ -z "$mtp" ]; then
+        mtp=$(ls -1 "$HOME"/.cache/huggingface/hub/models--*[mM][tT][pP]*/snapshots/*/*.gguf "$HOME"/models/*mtp*.gguf 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -n "$mtp" ]; then
+        echo "# MTP head: $mtp"
+        server_run "balanced-mtp2"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 2
+        server_run "balanced-mtp1"      --nvme-mode on --moe-preset balanced      --moe-mtp "$mtp" --spec-draft-n-max 1
+        server_run "quality-exact-mtp2" --nvme-mode on --moe-preset quality-exact --moe-mtp "$mtp" --spec-draft-n-max 2
+        for l in balanced-mtp2 balanced-mtp1 quality-exact-mtp2; do
+            echo "#   $l: $(grep -h "MTP head .* for drafting" "$out.$l.log" | tail -n 1 | sed 's/.*for drafting/drafting/'); $(grep -h "draft acceptance" "$out.$l.log" | tail -n 1 | sed 's/.*draft acceptance/draft acceptance/' | cut -c1-120)"
+        done
+        same_text quality-exact quality-exact-mtp2
+    else
+        echo "# no MTP head found: no MTP rows. For Qwen3.8 (2.5 GiB):"
+        echo "#   hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K   (or FN_MTP=/path/to/the.gguf)"
+    fi
+    echo "# summary (ms/token from the TSV, runs 1 and 2)"
+    rows=(balanced balanced-noboost balanced-old balanced-replay balanced-warm quality quality-noboost quality-exact
+          quality-long quality-long-lm1 quality-long-lm2 quality-xlong quality-xlong-lm1 balanced-mtp2 balanced-mtp1 quality-exact-mtp2)
+    rev32_summary "${rows[@]}" || true
+    for l in balanced balanced-old; do
+        f=$(latest "$l.log"); [ -n "$f" ] || continue
+        d=$(grep -h "flashnext decode: [0-9]" "$f" | tail -n 1 | sed 's/.*flashnext decode: //')
+        p=$(grep -h "flashnext pinned readbacks: " "$f" | tail -n 1 | sed 's/.*flashnext pinned readbacks: //')
+        echo "#   $l: ${d:-no decode stats logged}${p:+; pinned readbacks $p}"
+    done
+    for l in balanced balanced-warm; do
+        f=$(latest "$l.warm.txt"); [ -n "$f" ] || continue
+        echo "#   $l: first request $(awk -F'\t' -v l="$l" '$1==l && $2=="warm" {print $5" tok/s"}' "$out")"
+    done
+    if [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one sequence decoded one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset quality-exact --moe-dynamic-k off --moe-cache-aware 0 -ctk f16 -ctv f16 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kb=(-b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run quality-exact-old FLASHNEXT_AUX=0 --moe-preset quality-exact "${kb[@]}"
+            kld_run quality-exact     --moe-preset quality-exact "${kb[@]}"
+            kld_table quality-exact-old quality-exact || true
+            a=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-quality-exact-old.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+            b=$( { grep -hE "^ +[0-9]+ +[0-9.]+ ±|Mean +KLD" "$out.kld-quality-exact.log" 2>/dev/null || true; } | md5sum | cut -c1-12)
+            [ "$a" = "$b" ] && echo "    quality-exact: the same KL divergence with the rev 32 and the rev 33 readbacks (as it must be)" \
+                            || echo "    quality-exact: DIFFERENT KL divergence with the rev 32 and the rev 33 readbacks"
+        fi
+        rm -f "$kl_base"
+        # layer-major against token-major prompt processing: 2 x 3072 tokens in ubatches of 1024
+        echo "# layer-major prompts against token-major: 2 x 3072 tokens, ubatches of 1024 (the KL divergence must be ~0)"
+        lm_base="$out.kld-lmbase.bin"
+        kld_run lm-off --moe-preset quality-exact -c 3072 -b 3072 --nvme-ubatch 1024 --kl-divergence-base "$lm_base"
+        if [ -s "$lm_base" ]; then
+            kld_run lm1 --moe-preset quality-exact -c 3072 -b 3072 --nvme-ubatch 1024 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+            kld_table lm1 || true
+            echo "    lm1: $(grep -h "flashnext layer-major: [0-9]" "$out.kld-lm1.log" | tail -n 1 | sed 's/.*flashnext layer-major: //')"
+            pt() { grep -ho "[0-9.]* seconds per pass" "$1" 2>/dev/null | head -n 1 | sed 's/ seconds per pass/ s/'; }
+            echo "    time per pass (prompt of 3072 tokens): token-major $(pt "$out.kld-lm-off.log"), layer-major $(pt "$out.kld-lm1.log")"
+        fi
+        rm -f "$lm_base"
+    fi
     ;;
 rev33)
     # rev 33: the per-layer readbacks (selection, prediction, routing candidates) go through a pinned buffer with one

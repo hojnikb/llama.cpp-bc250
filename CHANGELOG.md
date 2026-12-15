@@ -5,16 +5,97 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 33 (test build) — one wait per MoE layer (2026-12-14)
-- **Per-layer readbacks through pinned memory.** For each MoE layer the copy callback read up to four small tensors from
-  the GPU: the selection, the read-ahead prediction, and the routing candidates and their weights. On Vulkan, a read into
-  plain memory is a submit and a wait of its own, so balanced paid four GPU round trips per layer, about 200 per token.
-  The reads now go into a small pinned buffer and share one wait. The slot map of a layer without misses is uploaded
-  from the same buffer, with a barrier, instead of a synchronous upload. Exact: the KL divergence is unchanged in the
-  sandbox, with and without the UMA paths. `FLASHNEXT_AUX=0` is the rev 32 way. The exit log has a "pinned readbacks" line.
-- `fn-rev33-test.sh` (~50 min) runs balanced, quality and quality-exact old and new, with the GPU replay too, and the KL
-  divergence of quality-exact old / new / replay (must be identical) and with an F16 KV cache.
-- Ideas from tandem.cpp (MIT) under study: layer-major prompts, a warm-start expert list, its Qwen3.8 MTP head.
+## rev 34 — CPU boost, one wait per layer, warm start, layer-major prompts, MTP head (2026-12-15)
+New defaults:
+- **One GPU wait per MoE layer** (rev 33 test build). For each MoE layer the copy callback
+  read up to four small tensors from the GPU: the selection, the read-ahead prediction, and
+  the routing candidates with their weights. On Vulkan, a read into plain memory is a submit
+  and a wait of its own, so balanced paid four GPU round trips per layer, about 200 per token.
+  - The reads now go into a small pinned buffer and share one wait.
+  - The slot map of a layer without misses is uploaded from the same buffer, with a barrier.
+  - Output is exactly the same. `FLASHNEXT_AUX=0` restores the old path; the exit log has a
+    "pinned readbacks" line.
+- **CPU boost** (`--moe-cpu-boost`, on). On the board the `performance` governor made
+  decoding 10–14% faster than schedutil (rev 32.1 run below), but it needs root. A
+  utilization clamp (`sched_setattr` with `uclamp.min` = 1024) on the main thread, inherited
+  by every thread created after it, makes schedutil clock up whenever those threads run, and
+  needs no privileges. It needs a kernel with CONFIG_UCLAMP_TASK; otherwise the log says
+  "not available".
+
+Experiments (off by default), after [tandem.cpp](https://github.com/ewhacc/tandem.cpp) (ewhacc, MIT):
+- **Warm start** (`--moe-warm on|save|off`, default save). The cached experts (layer,
+  expert, CRF) are written to `~/.cache/llama.cpp-bc250/<model>.hot` every minute or so of
+  decoding and at exit. With `on`, the context reads them back into the cache when it is
+  created: the highest CRF first, as many as each group has free slots. On the board the
+  first reply after a load ran at about half the speed of the later ones.
+- **Layer-major prompts** (`--moe-layer-major N`, layers per window; ported from tandem.cpp's
+  `LLAMA_LAYER_MAJOR`). A prompt longer than one ubatch is applied to the memory ubatch by
+  ubatch first. Then each window of N layers runs for every ubatch before the next window,
+  with the residual stream carried between windows in pinned host memory.
+  - With NVMe streaming, a 2048-token ubatch uses nearly every expert of a layer, so a prompt
+    of k ubatches read the experts k times. On the board, a 4780-token prompt read about 58
+    GB, with 40 GiB of experts in the model.
+  - The scheduler now keeps a window's copies of host weights for the whole graph
+    (`ggml_backend_sched_set_keep_host_copies`), at the same address from one ubatch to the
+    next. The expert copy callback skips experts that are already there.
+  - The server hands llama.cpp one logical batch at a time, and the default (2048 tokens) is one
+    ubatch, so with layer-major on the logical batch is 4 ubatches (8192 tokens, less with a
+    short context). The reserve takes the carried residual stream of those tokens. The server
+    still sends a prompt's last ubatch + 4 tokens separately, for its context checkpoints.
+  - The windows use the KV sizes of the final state (all ubatches applied). With ubatch i's
+    own row count, the server's unified KV overflowed the kv_rows list (an assert, found in
+    the sandbox through the server).
+  - Memory: `lm_save`/`lm_select` for the KV cache, recurrent, hybrid and hybrid-idx
+    contexts.
+  - Graph windows: qwen4exp (Flash-Next) and qwen35moe (the sandbox test model).
+  - Sandbox: the perplexity is identical. The KL divergence against the token-major run is
+    0.000000, with a largest per-token value of 9·10⁻⁶. 71% of the expert copies were
+    skipped.
+- **MTP drafting with a separate MTP head** (`--moe-mtp auto|FILE`). It finds an MTP-only
+  GGUF of the model's architecture in the Hugging Face cache, next to the model, in
+  `~/models` or on a USB drive (`<drive>/models`), and sets draft-mtp with it as the draft
+  model (2 tokens per step unless `--spec-draft-n-max` says otherwise). The head stays on
+  the GPU, all of it except its input embeddings, and its size comes out of the expert
+  cache budget. For Qwen3.8 the head is `ewhacc/qwen38-mtp-outq4_K-expsq4_K` (2.5 GiB),
+  which tandem.cpp's author made. In the sandbox, drafting runs with a test head;
+  acceptance on the real model is for the board.
+
+Scripts:
+- `fn-rev34-test.sh` (~2 h, more with an MTP head) runs these rows:
+  - CPU boost on and off;
+  - old and new readbacks;
+  - replay with the new readbacks;
+  - warm start (the first reply's speed and the load time);
+  - layer-major prompts on a ~9600-token prompt (token-major, 1- and 2-layer windows);
+  - MTP rows if a head is found;
+  - KL checks: quality-exact with the old and new readbacks must be identical, and
+    layer-major against token-major prompts must be ~0.
+- `fn-log-summary.sh` shows the CPU boost, warm start, layer-major and draft acceptance lines.
+
+### Rev 32.1 on the board (fn-rev32-test 2026-12-14 22:39, 73 min)
+- **GPU replay works:** 93.7% of the server graphs and 98.5% of the KL runs' graphs were
+  replayed. quality-exact's replies and KL divergence were identical with and without it.
+  - The "between layers" time fell: balanced 43.3 → 35.3 ms, quality 47.4 → 38.0, quality-exact
+    59.5 → 42.9.
+  - The expert I/O wait grew by almost the same amount: with overlap the disk reads ran
+    while the split was recorded, so the recording was hidden behind them.
+  - Per token: balanced 73.3 → 70.9 ms, quality 101.5 → 100.2. The KL runs took the same time
+    (230 s both). It stays off.
+- **CPU governor `performance`:** balanced 73.3 → 62.7 ms (−14%), quality 101.5 → 91.6 ms
+  (−10%), quality-exact with the USB copy and replay 205 → 196 ms. Hence the CPU boost
+  above.
+- **Routing limits, second run.** Neither has a cheap middle point; both stay off.
+
+  | variant | KL | ms per token |
+  |---|---|---|
+  | quality | 0.197 | 101.5 |
+  | protect 2 | 0.193 | 114.7 |
+  | cap 0.10 | 0.110 | 201.0 |
+  | cap 0.06 | 0.104 | 290.3 |
+  | quality-exact | 0.102 | 234.2 |
+
+- **Prompt batch 2048:** 53.6 tok/s against 39.4 at 1024 on a 4780-token prompt.
+- **USB copy with quality-exact:** 234 → 206 ms per token, prompts 12.7 → 18.5 tok/s.
 
 ## rev 32.1 — GPU replay on integrated GPUs; rev 32 board results (2026-12-14)
 - **GPU replay fixed for the BC-250.** On the board, rev 32 replayed 0% of the graphs. Every

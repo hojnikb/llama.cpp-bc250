@@ -22,11 +22,14 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 32.1).** Everything up to rev 32 has been measured on the BC-250
-> (rev 32: `fn-rev32-test.sh`, results below and in [CHANGELOG.md](CHANGELOG.md)). On the
-> board, rev 32's GPU replay never replayed anything: it gave up on every graph. Rev 32.1
-> fixes that and has been checked in the sandbox only; `scripts/fn-replay-test.sh`
-> (~40 minutes) measures it.
+> **Test status (rev 34).** Everything up to rev 32.1 has been measured on the BC-250
+> (results below and in [CHANGELOG.md](CHANGELOG.md)). Rev 34 has been checked in the sandbox
+> only:
+> - two new defaults: the CPU boost, and one GPU wait per MoE layer;
+> - three experiments ported from or inspired by tandem.cpp: warm start, layer-major prompts
+>   and MTP drafting with a separate MTP head.
+>
+> `scripts/fn-rev34-test.sh` measures all of it on the board.
 
 ## Results on the board
 
@@ -55,12 +58,18 @@ which gets the same speed as the pinned clock (rev 26).
 Rev 32 on the board:
 - Quality's prompt batch went from 1024 to 2048, so a ~4800-token prompt now goes in at
   57 tok/s instead of 39.
-- The CPU governor `performance` (instead of schedutil) took `balanced` from 69 to 66 ms
-  per token and `quality` from 96 to 88. Most of the gain is time between layers. To keep it:
-  `sudo cpupower frequency-set -g performance`, or your distribution's equivalent.
+- **The CPU governor `performance`** made decoding 10–14% faster. Rev 34 gets the same effect
+  without root: a utilization clamp asks schedutil for full speed while llama.cpp's own
+  threads run (`--moe-cpu-boost`, on by default). The board run will show whether it
+  matches.
+  Measured: `balanced` went from 73 to 63 ms per token, `quality` from 102 to 92. Most of
+  the gain is time between layers. Without the clamp (an older kernel), set the governor
+  yourself: `sudo cpupower frequency-set -g performance`.
 - Capping substitution routing at 10% of the router weight (`--moe-route-cap 0.1`) gives a
-  KL divergence of 0.108 at 194 ms per token. That is nearly `quality-exact`'s 0.102, about
-  15% faster, but half `quality`'s speed.
+  KL divergence of 0.108–0.110 at 194–201 ms per token. That is nearly `quality-exact`'s
+  0.102 and about 15% faster, but half `quality`'s speed.
+- A copy of the model on a USB drive took `quality-exact` from 234 to 206 ms per token, and
+  its prompts from 12.7 to 18.5 tok/s (rev 32.1 run).
 
 The KL divergence column is how far each preset's answers drift from the full model's.
 Lower is closer. `fast` is the friend who skims the book; `quality` read it twice.
@@ -211,7 +220,34 @@ cd dist/llama.cpp-bc250
     buffer clears are done by the CPU.
   - **Rev 32.1:** repeats those CPU-side clears and copies before each replayed submit.
 
-  Off by default until the board shows what it saves.
+  - **Rev 32.1 on the board:** 94–98% of the graphs replayed, with identical output. The
+    CPU time between layers dropped 8–17 ms per token, but the time waiting for the disk
+    grew by nearly as much, because the reads had been running under that recording time.
+    Net gain: about 3% for balanced and nothing for the disk-bound presets. It stays off.
+- **One GPU wait per MoE layer (rev 33/34, default).** Each MoE layer reads back the
+  selected experts, the read-ahead prediction and the routing candidates. On Vulkan each
+  of those reads was a GPU round trip of its own; now they go through pinned memory and
+  share one. `FLASHNEXT_AUX=0` restores the old behaviour.
+- **CPU boost (rev 34, default).** A utilization clamp (`uclamp.min`) on llama.cpp's own
+  threads makes schedutil clock the CPU up when they run, without root. On the board the
+  `performance` governor gave 10–14%. `--moe-cpu-boost off` turns the clamp off.
+- **Warm start (rev 34).** The list of cached experts is saved to
+  `~/.cache/llama.cpp-bc250/<model>.hot` now and then and at exit. With `--moe-warm on` it is
+  read back into the cache at start, so the first reply after a load doesn't start cold.
+  On the board the first reply ran at about half speed. The idea comes from tandem.cpp.
+- **Layer-major prompts (rev 34, experiment).** `--moe-layer-major 1` runs every 2048-token
+  batch of a long prompt through one layer before moving to the next, so each layer's
+  experts are read once per prompt instead of once per batch. Long prompts are
+  disk-bound: a 4800-token prompt read 58 GB, with 40 GiB of experts in the model. Ported
+  from tandem.cpp (MIT). In the sandbox the output matched the normal path; the largest
+  per-token KL divergence was 9·10⁻⁶. With it on, the server takes the prompt in batches of
+  8192 tokens instead of 2048. It still sends the last 2052 tokens of a prompt on their own
+  (for its context checkpoints), so only the part before them runs layer-major.
+- **MTP drafting with a separate MTP head (rev 34, experiment).** `--moe-mtp auto` finds
+  an MTP-only GGUF and drafts with it. For Qwen3.8 that is `ewhacc/qwen38-mtp-outq4_K-expsq4_K`
+  (2.5 GiB; `hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K`). The head stays on the GPU,
+  and its memory comes out of the expert cache. Whether that trade pays off on 16 GB is
+  for the board to say.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
@@ -271,7 +307,7 @@ This project has been built and tested on exactly one board: a BC-250, CachyOS, 
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
 archive of `./fn-rev32-test.sh` attached: board results are how defaults get changed around here.
-As said at the top, rev 31 and 32 have not been run on the board yet.
+As said at the top, rev 34 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
@@ -279,11 +315,15 @@ and the board has not been asked how it feels about any of this.
 ## Credits
 
 This project stands on other people's work. It borrows ideas from all of the projects
-below; only llama.cpp's own code is in it.
+below. Code from llama.cpp is in it, and since rev 34 the layer-major prompt code ported
+from tandem.cpp (MIT).
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml** (ggml-org and
   contributors): the whole base. That includes the MoE expert cache (`llama_moe_cache`)
   that the NVMe streaming grew out of, the Vulkan backend, and `llama-server`.
+- **[tandem.cpp](https://github.com/ewhacc/tandem.cpp)** (ewhacc, MIT): layer-major prompt
+  processing (ported in rev 34), and the ideas for warm start (the hot list), the Qwen3.8 MTP
+  head, and reading a layer's routing results back in one go (rev 33/34).
 - **[N3komata](https://github.com/nyacom/n3komata)** (nyacom): the llama.cpp fork that
   first streamed Qwen3.8 Flash-Next from the SSD on this board. Ideas taken from it:
   - Dynamic K with its mass measured against the model's own top-K weight;

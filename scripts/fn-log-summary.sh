@@ -60,6 +60,10 @@ g "flashnext mirror: [0-9.]* MiB" | strip | tail -n 1 | sed 's/^/  /'
 g "flashnext elastic cache: [0-9]* shrinks" | strip | tail -n 1 | sed 's/^/  /'
 g "flashnext prefetch: [0-9]* predicted" | strip | tail -n 1 | cut -c1-160 | sed 's/^/  /'
 g "GPU replay: [0-9]* graphs" | strip | tail -n 1 | fold -s -w 118 | sed 's/^/  /'
+g "flashnext: CPU boost" | strip | tail -n 1 | sed 's/^/  /'
+g "warm start: [0-9]" | strip | tail -n 1 | fold -s -w 118 | sed 's/^/  /'
+g "flashnext layer-major: [0-9]" | strip | tail -n 2 | fold -s -w 118 | sed 's/^/  /'
+g "draft acceptance" | strip | tail -n 1 | sed 's/^/  /'
 
 echo
 echo "== checks"

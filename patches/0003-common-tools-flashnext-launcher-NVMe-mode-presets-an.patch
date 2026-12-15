@@ -1,4 +1,4 @@
-From 13cb50721ed3aa49fea71bd798d1f46354c683d6 Mon Sep 17 00:00:00 2001
+From 69e1f42fe9d54e202b067b60b0cc3f7c52043e69 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)
@@ -10,15 +10,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
- common/arg.cpp                  | 214 ++++++++++++
- common/common.cpp               |  24 ++
- common/common.h                 |  54 +++
- common/flashnext.cpp            | 589 ++++++++++++++++++++++++++++++++
- common/flashnext.h              |  42 +++
+ common/arg.cpp                  | 255 +++++++++++
+ common/common.cpp               |  28 ++
+ common/common.h                 |  60 +++
+ common/flashnext.cpp            | 769 ++++++++++++++++++++++++++++++++
+ common/flashnext.h              |  44 ++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
- examples/fn-dump/fn-dump.cpp    | 117 +++++++
- 9 files changed, 1048 insertions(+)
+ examples/fn-dump/fn-dump.cpp    | 117 +++++
+ 9 files changed, 1281 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -38,7 +38,7 @@ index c454f6bb3..9546bf32c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c413878..124bbd395 100644
+index 84c413878..7d18e69d8 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -47,7 +47,17 @@ index 84c413878..124bbd395 100644
  
  #include "build-info.h"
  #include "chat.h"
-@@ -2440,6 +2441,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -584,6 +585,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params
+         }
+     }
+ 
++    // flashnext rev 34: --moe-mtp: the MTP head file and draft-mtp, before anything decides on speculative decoding
++    common_flashnext_resolve_mtp(params);
++
+     // infer the speculative type from the draft GGUF metadata when none is requested
+     // note: reads only the first split - sharded drafts need an explicit --spec-type
+     if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
+@@ -2440,6 +2444,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_k = kv_cache_type_from_str(value);
@@ -55,7 +65,7 @@ index 84c413878..124bbd395 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -2453,6 +2455,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2453,6 +2458,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_v = kv_cache_type_from_str(value);
@@ -63,7 +73,7 @@ index 84c413878..124bbd395 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -2781,6 +2784,217 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2781,6 +2787,255 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -257,6 +267,44 @@ index 84c413878..124bbd395 100644
 +        }
 +    ).set_env("LLAMA_ARG_MOE_GPU_REPLAY"));
 +    add_opt(common_arg(
++        {"--moe-cpu-boost"}, "{on,off}",
++        "flashnext: ask the CPU frequency governor (schedutil) for full speed while this process's threads run, through a\n"
++        "utilization clamp (no root needed); the board measured the 'performance' governor 10-14% faster per token (default: on)",
++        [](common_params & params, const std::string & value) {
++            params.flashnext.cpu_boost = value == "on" || value == "1" || value == "true";
++        }
++    ).set_env("LLAMA_ARG_MOE_CPU_BOOST"));
++    add_opt(common_arg(
++        {"--moe-warm"}, "{on,save,off}",
++        "flashnext warm start: the cached experts are written to ~/.cache/llama.cpp-bc250/<model>.hot now and then and at\n"
++        "exit; 'on' also reads them back into the expert cache at start, so the first reply does not start cold\n"
++        "(default: save)",
++        [](common_params & params, const std::string & value) {
++            if (value != "on" && value != "save" && value != "off") {
++                throw std::invalid_argument("--moe-warm: on, save or off");
++            }
++            params.flashnext.warm = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_WARM"));
++    add_opt(common_arg(
++        {"--moe-mtp"}, "{off,auto,FILE}",
++        "flashnext (experiment): MTP drafting in NVMe mode with a separate MTP head GGUF (e.g. Qwen3.8's\n"
++        "ewhacc/qwen38-mtp-outq4_K-expsq4_K). The head stays on the GPU, taken from the expert cache's memory. 'auto'\n"
++        "looks in the Hugging Face cache, next to the model, ~/models and <USB drive>/models (default: off)",
++        [](common_params & params, const std::string & value) {
++            params.flashnext.mtp = value;
++        }
++    ).set_env("LLAMA_ARG_MOE_MTP"));
++    add_opt(common_arg(
++        {"--moe-layer-major"}, "N",
++        "flashnext (experiment): prompts longer than one ubatch run layer-major, every ubatch through a window of N layers,\n"
++        "then the next window, so each layer's experts are read about once per prompt instead of once per ubatch\n"
++        "(qwen4exp, qwen35/qwen35moe; 0 = off, default: 0)",
++        [](common_params & params, int value) {
++            params.flashnext.layer_major = std::max(0, value);
++        }
++    ).set_env("LLAMA_ARG_MOE_LAYER_MAJOR"));
++    add_opt(common_arg(
 +        {"--nvme-cache-mib"}, "N",
 +        "flashnext: GPU expert cache size in NVMe mode, -1 = the free device memory left after the dense weights and the KV cache (default: -1)",
 +        [](common_params & params, int value) {
@@ -282,7 +330,7 @@ index 84c413878..124bbd395 100644
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/common/common.cpp b/common/common.cpp
-index 5cd1fcbb9..8d86fdd75 100644
+index 5cd1fcbb9..443fdeb01 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -310,7 +358,7 @@ index 5cd1fcbb9..8d86fdd75 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -1784,6 +1788,26 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1784,6 +1788,30 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -331,6 +379,10 @@ index 5cd1fcbb9..8d86fdd75 100644
 +    cparams.moe_route_bias_mtp   = std::max(0.0f, params.flashnext.route_bias_mtp);
 +    cparams.moe_route_cap        = std::max(0.0f, params.flashnext.route_cap);
 +    cparams.moe_route_protect    = std::max(0, params.flashnext.route_protect);
++    cparams.moe_hot_list         = params.flashnext.active && params.flashnext.warm != "off" && !params.flashnext.hot_path.empty() ?
++                                   params.flashnext.hot_path.c_str() : nullptr;
++    cparams.moe_warm             = params.flashnext.warm == "on";
++    cparams.moe_layer_major      = params.flashnext.active ? std::max(0, params.flashnext.layer_major) : 0;
 +    cparams.moe_predictor        = params.flashnext.active && !params.flashnext.predictor.empty() && params.flashnext.predictor != "off" &&
 +                                   params.flashnext.predictor != "auto" ? params.flashnext.predictor.c_str() : nullptr;
 +
@@ -338,10 +390,10 @@ index 5cd1fcbb9..8d86fdd75 100644
  }
  
 diff --git a/common/common.h b/common/common.h
-index 84b507d8d..832ab2c20 100644
+index 84b507d8d..a9a77b153 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -479,6 +479,58 @@ struct lr_opt {
+@@ -479,6 +479,64 @@ struct lr_opt {
  
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
@@ -390,6 +442,12 @@ index 84b507d8d..832ab2c20 100644
 +    float   route_cap        = 0.0f;  // rev 32: max displaced share of the kept router weight per token and layer, 0 = no cap
 +    int32_t route_protect    = 0;     // rev 32: the router's top N experts are never displaced
 +    bool    gpu_replay       = false; // rev 32 experiment: replay recorded Vulkan command buffers (GGML_VK_REPLAY overrides)
++    std::string warm         = "save";
++    std::string hot_path;
++    std::string mtp          = "off";
++    int32_t layer_major      = 0;     // rev 34 experiment: layer-major prompts, layers per window (0 = off)  // rev 34: separate MTP head GGUF for drafting in NVMe mode: off, auto or a file              // rev 34: set by common_flashnext_apply: ~/.cache/llama.cpp-bc250/<model>.hot // rev 34: warm start: save (write the hot list only), on (also load it at start), off
++    bool    cpu_boost        = true;  // rev 34: ask the CPU frequency governor for full speed for this process's threads
++                                      // (utilization clamp, no root needed; FLASHNEXT_CPU_BOOST=0 turns it off)
 +    int32_t gpu_boost        = 2000;  // MHz asked from cyan-skillfish-governor while computing, 0 = off (rev 27: 2000; FLASHNEXT_GPU_BOOST overrides)
 +    int32_t cache_mib      = -1; // NVMe mode device cache, -1 = auto
 +    int32_t ctx_cap        = -1; // NVMe mode context cap, -1 = from preset, 0 = none
@@ -400,7 +458,7 @@ index 84b507d8d..832ab2c20 100644
  struct common_params {
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
      int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-@@ -625,6 +677,8 @@ struct common_params {
+@@ -625,6 +683,8 @@ struct common_params {
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
@@ -411,10 +469,10 @@ index 84b507d8d..832ab2c20 100644
      // multimodal models (see tools/mtmd)
 diff --git a/common/flashnext.cpp b/common/flashnext.cpp
 new file mode 100644
-index 000000000..19868dee7
+index 000000000..e2a0691dd
 --- /dev/null
 +++ b/common/flashnext.cpp
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,769 @@
 +#include "flashnext.h"
 +
 +#include "ggml-backend.h"
@@ -434,6 +492,12 @@ index 000000000..19868dee7
 +#include <vector>
 +
 +#include <sys/stat.h>
++#include <glob.h>
++#if defined(__linux__)
++#include <cerrno>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
 +
 +static const char * QWEN_BUDGET_MESSAGE =
 +    "Considering the limited time by the user, I have to give the solution based on the thinking directly now.";
@@ -464,12 +528,23 @@ index 000000000..19868dee7
 +// rev 30: where fn-pred-calibrate.sh puts the fitted predictor of a model: $XDG_CACHE_HOME (or ~/.cache)/llama.cpp-bc250/
 +// <first GGUF file name without -0000N-of-0000M and .gguf>.fnpred
 +std::string common_flashnext_predictor_path(const std::string & model_path) {
++    return common_flashnext_cache_path(model_path, ".fnpred");
++}
++
++// rev 34: the same place, with another extension (.hot: the warm-start hot list)
++std::string common_flashnext_cache_path(const std::string & model_path, const char * ext) {
 +    std::string base = model_path.substr(model_path.find_last_of('/') == std::string::npos ? 0 : model_path.find_last_of('/') + 1);
 +    base = std::regex_replace(base, std::regex("(-[0-9]{5}-of-[0-9]{5})?\\.gguf$"), "");
 +    const char * xdg  = getenv("XDG_CACHE_HOME");
 +    const char * home = getenv("HOME");
 +    const std::string dir = xdg && *xdg ? std::string(xdg) : std::string(home ? home : ".") + "/.cache";
-+    return base.empty() ? "" : dir + "/llama.cpp-bc250/" + base + ".fnpred";
++    if (base.empty()) {
++        return "";
++    }
++    const std::string d = dir + "/llama.cpp-bc250";
++    mkdir(dir.c_str(), 0755);
++    mkdir(d.c_str(), 0755);
++    return d + "/" + base + ext;
 +}
 +
 +const common_flashnext_preset & common_flashnext_get_preset(common_moe_preset preset) {
@@ -733,6 +808,121 @@ index 000000000..19868dee7
 +
 +} // namespace
 +
++// rev 34: a utilization clamp (uclamp.min = 1024) on the calling thread, inherited by every thread created after it.
++// schedutil then runs the CPU at full speed whenever these threads run: the per-layer bursts between GPU and disk
++// waits no longer start at a low clock. Linux >= 5.3 with CONFIG_UCLAMP_TASK; no privileges needed. Returns a message.
++static std::string flashnext_cpu_boost() {
++#if defined(__linux__) && defined(SYS_sched_setattr)
++    struct {
++        uint32_t size;
++        uint32_t sched_policy;
++        uint64_t sched_flags;
++        int32_t  sched_nice;
++        uint32_t sched_priority;
++        uint64_t sched_runtime;
++        uint64_t sched_deadline;
++        uint64_t sched_period;
++        uint32_t sched_util_min;
++        uint32_t sched_util_max;
++    } attr = {};
++    attr.size           = sizeof(attr);
++    attr.sched_flags    = 0x08 /* KEEP_POLICY */ | 0x10 /* KEEP_PARAMS */ | 0x20 /* UTIL_CLAMP_MIN */;
++    attr.sched_util_min = 1024;
++    if (syscall(SYS_sched_setattr, 0, &attr, 0) == 0) {
++        std::string gov;
++        if (FILE * f = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "r")) {
++            char b[64] = {};
++            if (fgets(b, sizeof(b), f)) {
++                gov = b;
++                gov.erase(gov.find_last_not_of(" \n") + 1);
++            }
++            fclose(f);
++        }
++        return "on (utilization clamp, governor " + (gov.empty() ? std::string("?") : gov) + ")";
++    }
++    return std::string("not available: ") + strerror(errno) + " (kernel without CONFIG_UCLAMP_TASK?)";
++#else
++    return "not available on this system";
++#endif
++}
++
++// rev 34: a separate MTP head for the model (--moe-mtp auto): an MTP-only GGUF of the same architecture
++static std::string flashnext_find_mtp(const std::string & model_path, const std::string & arch) {
++    std::vector<std::string> dirs;
++    const char * home = getenv("HOME");
++    const std::string h = home ? home : ".";
++    const char * hf = getenv("HF_HUB_CACHE");
++    const std::string hub = hf && *hf ? std::string(hf) : h + "/.cache/huggingface/hub";
++    std::vector<std::string> patterns = {
++        hub + "/models--*mtp*/snapshots/*/*.gguf",
++        hub + "/models--*MTP*/snapshots/*/*.gguf",
++        hub + "/models--*/snapshots/*/MTP/*.gguf",
++        model_path.substr(0, model_path.find_last_of('/') + 1) + "*mtp*.gguf",
++        h + "/models/*mtp*.gguf",
++        h + "/models/*/*mtp*.gguf",
++        "/run/media/*/*/models/*mtp*.gguf",
++        "/media/*/*/models/*mtp*.gguf",
++        "/mnt/*/models/*mtp*.gguf",
++    };
++    for (const auto & pat : patterns) {
++        glob_t g = {};
++        if (glob(pat.c_str(), 0, nullptr, &g) == 0) {
++            for (size_t i = 0; i < g.gl_pathc; ++i) {
++                const std::string p = g.gl_pathv[i];
++                const gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++                gguf_context_ptr ctx(gguf_init_from_file(p.c_str(), ip));
++                if (!ctx || kv_str(ctx.get(), "general.architecture") != arch ||
++                        kv_u32(ctx.get(), arch + ".nextn_predict_layers") == 0) {
++                    continue;
++                }
++                // MTP-only: no first trunk layer
++                bool trunk = false;
++                for (int64_t t = 0; t < gguf_get_n_tensors(ctx.get()) && !trunk; ++t) {
++                    trunk = strncmp(gguf_get_tensor_name(ctx.get(), t), "blk.0.", 6) == 0;
++                }
++                if (!trunk) {
++                    globfree(&g);
++                    return p;
++                }
++            }
++        }
++        globfree(&g);
++    }
++    return "";
++}
++
++// rev 34: --moe-mtp FILE|auto: drafting with a separate MTP head (an MTP-only GGUF) in NVMe mode. Resolved right after the
++// arguments are parsed: the server decides whether it loads a draft model before the launcher runs
++void common_flashnext_resolve_mtp(common_params & params) {
++    auto & fn = params.flashnext;
++    if (fn.mtp.empty() || fn.mtp == "off" || fn.nvme_mode == COMMON_NVME_MODE_OFF) {
++        return;
++    }
++    std::string arch;
++    if (!params.model.path.empty()) {
++        const gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++        gguf_context_ptr ctx(gguf_init_from_file(params.model.path.c_str(), ip));
++        if (ctx) {
++            arch = kv_str(ctx.get(), "general.architecture");
++        }
++    }
++    std::string mtp_file = fn.mtp == "auto" ? flashnext_find_mtp(params.model.path, arch) : fn.mtp;
++    struct stat st_m = {};
++    if (mtp_file.empty() || stat(mtp_file.c_str(), &st_m) != 0) {
++        LOG_WRN("flashnext: --moe-mtp %s: no MTP head found%s, no MTP drafting\n", fn.mtp.c_str(),
++            fn.mtp == "auto" ? " (for Qwen3.8: hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K)" : "");
++        fn.mtp = "off";
++        return;
++    }
++    fn.spec = true;
++    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
++    params.speculative.draft.mparams.path = mtp_file;
++    if (params.speculative.draft.n_max == common_params().speculative.draft.n_max) {
++        params.speculative.draft.n_max = 2; // start low: every drafted token widens the verify's expert reads
++    }
++    LOG_INF("flashnext: --moe-mtp: drafting with %s\n", mtp_file.c_str());
++}
++
 +void common_flashnext_apply(common_params & params) {
 +    auto & fn = params.flashnext;
 +    fn.active = false;
@@ -813,6 +1003,13 @@ index 000000000..19868dee7
 +    };
 +    const bool want_mtp = keep_spec && has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
 +    const bool use_mtp  = want_mtp && s.n_layer_mtp > 0 && s.bytes_mtp > 0;
++    // rev 34: an MTP head in a file of its own (a draft model): all of it but the input embeddings on the GPU
++    const bool use_mtp_file = want_mtp && !use_mtp && params.speculative.has_dft();
++    gguf_scan sd;
++    if (use_mtp_file) {
++        sd = scan_model({ params.speculative.draft.mparams.path });
++    }
++    const size_t mtp_file_gpu = use_mtp_file ? sd.bytes_total - sd.bytes_host + 256*MiB /* its compute buffer */ : 0;
 +    // rev 30: a q8_0 KV cache unless -ctk/-ctv were given (rev 29 on the board: KL to the full model unchanged, 0.2651 vs
 +    // 0.2637, the expert cache ~300 MiB bigger, 137 -> 127 ms per token); a quantized V cache needs flash attention
 +    const char * env_kvq = getenv("FLASHNEXT_KV_Q8");
@@ -823,8 +1020,8 @@ index 000000000..19868dee7
 +                       hk_q8 > 0 && hk_q8 % 32 == 0 && hv_q8 % 32 == 0;
 +    const double kv_bpe = kv_q8 ? 34.0/32.0 : (ggml_type_size(params.cache_type_k) + ggml_type_size(params.cache_type_v))/
 +                                              (double) (ggml_blck_size(params.cache_type_k) + ggml_blck_size(params.cache_type_v));
-+    const size_t kv      = kv_bytes(s, n_ctx, kv_bpe) + (use_mtp ? kv_bytes(s, n_ctx, kv_bpe)/std::max<uint32_t>(1, s.n_layer - s.n_layer_mtp) : 0);
-+    const size_t dense   = s.dense() + (use_mtp ? s.bytes_mtp - s.bytes_mtp_exps : 0);
++    const size_t kv      = kv_bytes(s, n_ctx, kv_bpe) + (use_mtp || use_mtp_file ? kv_bytes(s, n_ctx, kv_bpe)/std::max<uint32_t>(1, s.n_layer - s.n_layer_mtp) : 0);
++    const size_t dense   = s.dense() + (use_mtp ? s.bytes_mtp - s.bytes_mtp_exps : 0) + mtp_file_gpu;
 +    // rev 30: the fitted read-ahead predictor (--moe-predictor auto|FILE) takes device memory from the expert cache
 +    size_t pred_bytes = 0;
 +    if (!fn.predictor.empty() && fn.predictor != "off") {
@@ -865,6 +1062,24 @@ index 000000000..19868dee7
 +        const uint32_t n_main = s.n_layer - s.n_layer_mtp;
 +        const uint32_t n_attn = s.fa_interval > 1 ? (n_main + s.fa_interval - 1)/s.fa_interval : n_main;
 +        reserve += (size_t) n_attn*extra*s.idx_key_len*2 + (extra + 32767)/32768*256*MiB;
++    }
++    // layer-major prompts (rev 34): the server hands llama_decode one logical batch at a time, and the default
++    // batch (2048) is one ubatch, so layer-major never ran there. With it on, the logical batch becomes 4 ubatches
++    // (less with a short context), and the reserve takes the carried residual stream (F32, up to 4 hyper-connection
++    // copies) of every token of the batch, held in pinned memory between windows
++    const char * env_lm = getenv("FLASHNEXT_LAYER_MAJOR");
++    const int lm_n = env_lm ? std::max(0, atoi(env_lm)) : fn.layer_major;
++    if (lm_n > 0 && params.n_batch <= n_ub) {
++        const int32_t nb = std::max(n_ub, std::min(4*n_ub, n_ctx));
++        if (nb > params.n_batch) {
++            LOG_INF("flashnext: layer-major prompts: logical batch %d -> %d tokens (%d ubatches of %d)\n",
++                params.n_batch, nb, (nb + n_ub - 1)/n_ub, n_ub);
++            params.n_batch = nb;
++        }
++    }
++    if (lm_n > 0) {
++        const size_t hc = s.arch == "qwen4exp" ? 4 : 1;
++        reserve += (size_t) std::max(params.n_batch, n_ub)*s.n_embd*hc*sizeof(float);
 +    }
 +
 +    if (fn.nvme_mode == COMMON_NVME_MODE_AUTO) {
@@ -935,7 +1150,14 @@ index 000000000..19868dee7
 +    // a draft or MTP pass streams the experts of more tokens per step: off unless --nvme-spec (rev 25)
 +    const bool had_spec = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
 +        [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
-+    if (had_spec && keep_spec && want_mtp && !use_mtp) {
++    if (use_mtp_file) {
++        params.speculative.draft.n_gpu_layers = 999;
++        params.speculative.draft.cache_type_k = params.cache_type_k;
++        params.speculative.draft.cache_type_v = params.cache_type_v;
++        LOG_INF("flashnext: MTP head %s for drafting (%d tokens per step): %.2f GiB on the GPU, taken from the expert cache\n",
++            params.speculative.draft.mparams.path.c_str(), params.speculative.draft.n_max, mtp_file_gpu/1024.0/MiB);
++    }
++    if (had_spec && keep_spec && want_mtp && !use_mtp && !use_mtp_file) {
 +        LOG_WRN("flashnext: --nvme-spec with draft-mtp, but %s has no MTP block (nextn_predict_layers = %u, %.1f GiB): "
 +                "draft-mtp removed\n", s.name.empty() ? "the model" : s.name.c_str(), s.n_layer_mtp, s.bytes_mtp/1024.0/MiB);
 +        params.speculative.types.erase(std::remove(params.speculative.types.begin(), params.speculative.types.end(),
@@ -969,6 +1191,22 @@ index 000000000..19868dee7
 +    }
 +    if (fn.route_bias < 0.0f) {
 +        fn.route_bias = pr.route_bias;
++    }
++    // rev 34: warm start hot list
++    if (fn.warm != "off") {
++        fn.hot_path = common_flashnext_cache_path(params.model.path, ".hot");
++        struct stat st_hot = {};
++        LOG_INF("flashnext: warm start %s: hot list %s%s\n", fn.warm == "on" ? "on" : "off (the hot list is still written)",
++            fn.hot_path.c_str(), stat(fn.hot_path.c_str(), &st_hot) == 0 ? "" : " (not there yet)");
++    }
++    // rev 34: CPU boost, before the model loads so that the I/O pool, the threadpool and the server threads inherit it
++    {
++        const char * e = getenv("FLASHNEXT_CPU_BOOST");
++        if (e ? atoi(e) != 0 : fn.cpu_boost) {
++            LOG_INF("flashnext: CPU boost %s\n", flashnext_cpu_boost().c_str());
++        } else {
++            LOG_INF("flashnext: CPU boost off\n");
++        }
 +    }
 +    // rev 32 experiment: Vulkan command buffer replay, read by the Vulkan backend at its first graph
 +    if (fn.gpu_replay) {
@@ -1006,10 +1244,10 @@ index 000000000..19868dee7
 +}
 diff --git a/common/flashnext.h b/common/flashnext.h
 new file mode 100644
-index 000000000..252f35b70
+index 000000000..e89bc78f0
 --- /dev/null
 +++ b/common/flashnext.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,44 @@
 +// flashnext: NVMe expert streaming mode and MoE speed/quality presets
 +//
 +//   --nvme-mode auto|on|off
@@ -1044,6 +1282,8 @@ index 000000000..252f35b70
 +const common_flashnext_preset & common_flashnext_get_preset(common_moe_preset preset);
 +common_moe_preset               common_flashnext_parse_preset(const std::string & value);
 +std::string                     common_flashnext_predictor_path(const std::string & model_path); // rev 30
++std::string                     common_flashnext_cache_path(const std::string & model_path, const char * ext); // rev 34
++void                            common_flashnext_resolve_mtp(common_params & params); // rev 34
 +common_nvme_mode                common_flashnext_parse_nvme_mode(const std::string & value);
 +
 +// parses MIN:MAX:MASS (MASS optional, default 1.0 = fixed K of MAX), or "off"

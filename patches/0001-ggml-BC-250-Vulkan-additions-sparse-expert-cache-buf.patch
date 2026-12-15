@@ -1,4 +1,4 @@
-From 6e891cacf0fb660eb821c8eec6f261d8bb5a9935 Mon Sep 17 00:00:00 2001
+From 88a4a652475c870a5bc0879985283556a775b759 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 1/3] ggml: BC-250 Vulkan additions (sparse expert-cache
@@ -9,9 +9,10 @@ Vulkan sparse-residency buffers with commit/release for the elastic expert cache
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
+ ggml/include/ggml-backend.h                   |   2 +
  ggml/include/ggml-vulkan.h                    |  18 +
  ggml/include/ggml.h                           | 116 +++
- ggml/src/ggml-backend.cpp                     |  82 ++
+ ggml/src/ggml-backend.cpp                     |  92 ++-
  ggml/src/ggml-cpu/ggml-cpu.c                  |   5 +
  ggml/src/ggml-cpu/ops.cpp                     | 432 ++++++++++
  ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp  | 200 ++++-
@@ -30,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
  .../vulkan-shaders/ssm_conv_split.comp        |  76 ++
  .../vulkan-shaders/vulkan-shaders-gen.cpp     |  12 +-
  ggml/src/ggml.c                               | 322 +++++++-
- 21 files changed, 2686 insertions(+), 29 deletions(-)
+ 22 files changed, 2697 insertions(+), 30 deletions(-)
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/depth_mix.comp
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/depth_score.comp
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/l2_norm_clip.comp
@@ -41,6 +42,19 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_res.comp
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ssm_conv_split.comp
 
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index d5f7a9d83..aba4b738c 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -391,6 +391,8 @@ extern "C" {
+ 
+     // Set a callback to be called for each resulting node during graph compute
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
++    // flashnext rev 34: keep the split copies of host weights alive for the whole graph and at stable addresses
++    GGML_API void                 ggml_backend_sched_set_keep_host_copies(ggml_backend_sched_t sched, bool keep);
+ 
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
 index ed5ea5f79..4203c29ac 100644
 --- a/ggml/include/ggml-vulkan.h
@@ -219,10 +233,30 @@ index f1a3b11b1..f7fd771a4 100644
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 560dc94d6..a240e9b79 100644
+index 560dc94d6..96d6224f5 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -2226,6 +2226,35 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -1207,6 +1207,10 @@ struct ggml_backend_sched_split {
+ };
+ 
+ struct ggml_backend_sched {
++    // flashnext rev 34: the copies of host weights are kept for the whole graph (layer-major prompts reuse them in the
++    // next graph of the same layer window)
++    bool keep_host_copies = false;
++
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+ 
+@@ -1882,7 +1886,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                             } else {
+                                 ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
+                             }
+-                            if (sched->n_copies > 1) {
++                            if (sched->n_copies > 1 || (is_split_host_copy && sched->keep_host_copies)) {
+                                 ggml_set_input(tensor_copy);
+                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                             }
+@@ -2226,6 +2230,35 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
  }
  
  // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
@@ -258,7 +292,7 @@ index 560dc94d6..a240e9b79 100644
  static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
      const int split_backend_id = split->backend_id;
      ggml_backend_t split_backend = sched->backends[split_backend_id];
-@@ -2264,11 +2293,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2264,11 +2297,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
      }
  
      // wait for the split backend to finish using the input before overwriting it
@@ -274,7 +308,7 @@ index 560dc94d6..a240e9b79 100644
  
      if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
          sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
-@@ -2354,6 +2387,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2354,6 +2391,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      GGML_ASSERT(sched);
      struct ggml_backend_sched_split * splits = sched->splits;
  
@@ -289,7 +323,7 @@ index 560dc94d6..a240e9b79 100644
      int prev_backend_id = -1;
  
      for (int split_id = 0; split_id < sched->n_splits; split_id++) {
-@@ -2373,6 +2414,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2373,6 +2418,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
          // copy the input tensors to the split backend
          // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
@@ -297,7 +331,7 @@ index 560dc94d6..a240e9b79 100644
          bool host_read_pending = false;
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id].tensor;
-@@ -2387,12 +2429,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2387,12 +2433,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
          ggml_backend_sched_prefetch_inputs(sched, split_id);
@@ -324,7 +358,7 @@ index 560dc94d6..a240e9b79 100644
  
          if (!sched->callback_eval) {
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-@@ -2433,6 +2489,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2433,6 +2493,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -335,7 +369,7 @@ index 560dc94d6..a240e9b79 100644
          // record the event of this split
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-@@ -2441,6 +2501,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2441,6 +2505,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          prev_backend_id = split_backend_id;
      }
  
@@ -364,6 +398,17 @@ index 560dc94d6..a240e9b79 100644
      return GGML_STATUS_SUCCESS;
  }
  
+@@ -2699,6 +2785,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     }
+ }
+ 
++void ggml_backend_sched_set_keep_host_copies(ggml_backend_sched_t sched, bool keep) {
++    sched->keep_host_copies = keep;
++}
++
+ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_eval = callback;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
 index 2dcb345ae..f17f74c30 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
