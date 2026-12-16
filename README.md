@@ -22,19 +22,18 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 34).** Rev 34's speeds were measured on the BC-250 twice on 2026-12-15
-> (results below and in [CHANGELOG.md](CHANGELOG.md)):
-> - the CPU boost (on by default) made decoding 5–12% faster;
-> - warm start (`--moe-warm on`) made the first reply after a load 50–64% faster;
-> - layer-major prompts (`--moe-layer-major 1`) made a 9,500-token prompt 35–62% faster.
+> **Test status (rev 35).** Rev 35 is checked in the sandbox only. It moves to llama.cpp b13358
+> and fixes two problems from the field:
+> - **Inkling-2-Mini ran in NVMe mode.** The memory estimate counted the KV cache of all 48 of its
+>   layers at the full context. Only 8 of them keep the full context; the other 40 keep a 1,024-token
+>   window. Auto mode then thought the model didn't fit, streamed its experts from the disk at less
+>   than half the speed, and capped the context at 32k. It runs in regular mode again. From 64k
+>   tokens up it switches to a q8_0 KV cache, and asked for 128k it gets about 126k.
+> - **Flash-Next ignored a `-c` above its preset's cap.** A context above 64k is now honored. The
+>   expert cache shrinks to make room, but not below 3 GiB.
 >
-> Still open: the KL divergence check of layer-major prompts on the board, and the MTP rows.
-> In the second run both ran out of memory and the watchdog stopped them:
-> - the KL check needed the logits of 3,072 tokens (2.9 GiB);
-> - the MTP head's buffers took ~450 MiB more than rev 34 sets aside for them.
->
-> The test script now fits both. `FN_SKIP_SPEED=1 scripts/fn-rev34-test.sh` runs only
-> those.
+> `scripts/fn-rev35-test.sh` measures both on the board. Rev 34's speeds were measured there on
+> 2026-12-15 (below and in [CHANGELOG.md](CHANGELOG.md)).
 
 ## Results on the board
 
@@ -167,10 +166,13 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
-./build.sh                      # clones llama.cpp b13235, applies the patches, builds
+./build.sh                      # clones llama.cpp b13358, applies the patches, builds
 ```
 
-Now make a coffee: the Vulkan shaders take a while to compile. The result lands in
+Now make a coffee: since b13358 llama.cpp builds its own Shaderc (with glslang and SPIRV-Tools,
+downloaded from GitHub during the build), which takes a while. The Vulkan shaders are now
+compiled when they are first used, so the first reply after each start takes a few seconds
+longer. The result lands in
 `dist/llama.cpp-bc250`, holding the llama.cpp binaries and libraries plus the benchmark
 scripts. `./build.sh --ref latest` tries the newest llama.cpp release instead; if the
 patches no longer apply there, the script says so and points you back to the tested one.
@@ -180,15 +182,21 @@ What the build needs:
 
 | distribution | packages |
 |---|---|
-| Arch / CachyOS | `git cmake base-devel vulkan-headers vulkan-icd-loader shaderc spirv-headers` |
-| Debian / Ubuntu 24.04+ | `git cmake build-essential libvulkan-dev glslc spirv-headers` |
-| Fedora | `git cmake gcc-c++ vulkan-headers vulkan-loader-devel glslc spirv-headers-devel` |
+| Arch / CachyOS | `git cmake base-devel vulkan-headers vulkan-icd-loader` |
+| Debian / Ubuntu 24.04+ | `git cmake build-essential libvulkan-dev` |
+| Fedora | `git cmake gcc-c++ vulkan-headers vulkan-loader-devel` |
+
+Plus network access during the build (for Shaderc). Without it, pass a Shaderc checkout:
+`./build.sh --cmake "-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc"`.
 
 ### Unsloth Studio
 
 Point Studio → Settings → llama.cpp → custom folder at `dist/llama.cpp-bc250`, or set
 `UNSLOTH_LLAMA_CPP_PATH`. Load the model as usual. A MoE model that does not fit notices
-by itself, switches to NVMe mode and picks the `balanced` preset. No paperwork.
+by itself, switches to NVMe mode and picks the `balanced` preset. No paperwork. A model
+that fits, such as Inkling-2-Mini, stays in regular mode at full speed. If its weights fit
+but the context you set doesn't, it gets a q8_0 KV cache, or the largest context that fits;
+the log says which.
 
 To pick another preset, add it to the model's extra llama-server arguments, with the flag
 and the value as separate entries: `--moe-preset` `fast`. Or set it once for every model
@@ -219,7 +227,11 @@ cd dist/llama.cpp-bc250
     the disk may be replaced by a cached runner-up with at least 37% of its router
     weight. The understudy goes on with its own weight.
   - **Caps:** each preset sets a context cap and a thinking cap, so the model doesn't
-    deliberate for 4,000 tokens over "hi".
+    deliberate for 4,000 tokens over "hi". The context caps are 32k for `fast` and
+    `balanced` and 64k for `quality`. Since rev 35, a context above 64k set with `-c` (Studio's
+    Context Length) is honored. The expert cache gives up the memory for it, so decoding is
+    slower, and it stops at 3 GiB (`FLASHNEXT_MIN_CACHE_MIB`). Studio's Auto context (64k)
+    keeps the preset's cap. `--nvme-ctx-cap N` sets the cap yourself (0 = none).
   - **Prompt batch:** 2048 tokens. Since rev 32 that includes quality and quality-exact,
     because the q8_0 KV cache left room for it at 64k context. With an F16 KV cache above
     32k they drop back to 1024.
@@ -323,15 +335,17 @@ Every option, its default and the measurements behind it are in
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout b13235                         # the release in patches/BASE
+git checkout b13358                         # the release in patches/BASE
 git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The three patches:
-1. **ggml:** the Vulkan backend and the scheduler.
-2. **llama:** the expert cache, the graph and the models.
-3. **common/tools:** the launcher and the options.
+The four patches:
+1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
+   cache replaces.
+2. **ggml:** the Vulkan backend and the scheduler.
+3. **llama:** the expert cache, the graph and the models.
+4. **common/tools:** the launcher and the options.
 
 Apply them together; they aren't designed to be served à la carte. They are made for
 Vulkan. On CUDA they replace upstream's in-graph expert-cache lookup with this project's
@@ -343,6 +357,11 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev35-test.sh` tests rev 35 in about 50 minutes:
+  - Inkling-2-Mini at 32k, 64k and 128k context, and in NVMe mode for comparison;
+  - Flash-Next at 64k (preset cap) and 128k;
+  - the MTP head, if installed;
+  - the KL divergence checks.
 - `fn-rev34-test.sh` tests rev 34, in about an hour:
   - the CPU boost and the one-wait readbacks against the old behaviour;
   - the GPU replay;
@@ -378,9 +397,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev34-test.sh` attached: board results are how defaults get changed around here.
-Rev 34's speeds have been measured on the board. Its output checks are still to run
-(`FN_SKIP_SPEED=1 ./fn-rev34-test.sh`).
+archive of `./fn-rev35-test.sh` attached: board results are how defaults get changed around here.
+Rev 35 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

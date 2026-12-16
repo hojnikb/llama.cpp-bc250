@@ -1,7 +1,7 @@
-From 69e1f42fe9d54e202b067b60b0cc3f7c52043e69 Mon Sep 17 00:00:00 2001
+From 69e9fba6b7b526e8581972a5b70fb0f36cb26f40 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 3/3] common, tools: flashnext launcher (NVMe mode, presets)
+Subject: [PATCH 4/4] common, tools: flashnext launcher (NVMe mode, presets)
  and options
 
 NVMe mode decision from the GGUF header, --moe-preset fast|balanced|quality, the flashnext command-line options, llama-fn-dump.
@@ -10,15 +10,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
- common/arg.cpp                  | 255 +++++++++++
- common/common.cpp               |  28 ++
+ common/arg.cpp                  | 255 +++++++++
+ common/common.cpp               |  28 +
  common/common.h                 |  60 +++
- common/flashnext.cpp            | 769 ++++++++++++++++++++++++++++++++
+ common/flashnext.cpp            | 904 ++++++++++++++++++++++++++++++++
  common/flashnext.h              |  44 ++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
  examples/fn-dump/fn-dump.cpp    | 117 +++++
- 9 files changed, 1281 insertions(+)
+ 9 files changed, 1416 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -469,10 +469,10 @@ index 84b507d8d..a9a77b153 100644
      // multimodal models (see tools/mtmd)
 diff --git a/common/flashnext.cpp b/common/flashnext.cpp
 new file mode 100644
-index 000000000..e2a0691dd
+index 000000000..d786702b1
 --- /dev/null
 +++ b/common/flashnext.cpp
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,904 @@
 +#include "flashnext.h"
 +
 +#include "ggml-backend.h"
@@ -609,6 +609,13 @@ index 000000000..e2a0691dd
 +    uint32_t    n_ctx_train   = 0;
 +    uint32_t    n_layer_mtp   = 0; // trailing MTP/NextN blocks, not loaded without MTP drafting
 +    uint32_t    idx_key_len   = 0; // attention indexer: one F16 key of this size per token and attention layer
++    // rev 35: sliding-window layers keep only the window in their KV cache (Inkling-2: 40 of 48 layers), and looped
++    // models (inkling2_loop) give the layers of the loop core one cache slot per pass
++    uint32_t    n_swa         = 0;
++    std::vector<bool> swa;         // per physical layer
++    uint32_t    loop_start    = 0;
++    uint32_t    loop_end      = 0;
++    uint32_t    loop_count    = 0;
 +    size_t      bytes_total   = 0;
 +    size_t      bytes_experts = 0; // routed experts of the main layers
 +    size_t      bytes_host    = 0; // input embeddings, read from the mapping on the CPU (token_embd, per_layer_token_embd)
@@ -684,6 +691,27 @@ index 000000000..e2a0691dd
 +        s.n_ctx_train   = kv_u32(ctx.get(), a + ".context_length");
 +        s.n_layer_mtp   = std::min(s.n_layer, kv_u32(ctx.get(), a + ".nextn_predict_layers"));
 +        s.idx_key_len   = kv_u32(ctx.get(), a + ".attention.indexer.key_length");
++        s.n_swa         = kv_u32(ctx.get(), a + ".attention.sliding_window");
++        s.loop_start    = kv_u32(ctx.get(), a + ".loop.start");
++        s.loop_end      = kv_u32(ctx.get(), a + ".loop.end");
++        s.loop_count    = kv_u32(ctx.get(), a + ".loop.count");
++        if (s.n_swa > 0) {
++            // the pattern: a bool per layer, or a period (every N-th layer has full attention, as llama's set_swa_pattern)
++            const int64_t id = gguf_find_key(ctx.get(), (a + ".attention.sliding_window_pattern").c_str());
++            s.swa.assign(s.n_layer, false);
++            if (id >= 0 && gguf_get_kv_type(ctx.get(), id) == GGUF_TYPE_ARRAY && gguf_get_arr_type(ctx.get(), id) == GGUF_TYPE_BOOL) {
++                const size_t n = std::min<size_t>(gguf_get_arr_n(ctx.get(), id), s.n_layer);
++                const int8_t * d = (const int8_t *) gguf_get_arr_data(ctx.get(), id);
++                for (size_t i = 0; i < n; ++i) {
++                    s.swa[i] = d[i] != 0;
++                }
++            } else {
++                const uint32_t period = id >= 0 ? kv_u32(ctx.get(), a + ".attention.sliding_window_pattern") : 0;
++                for (uint32_t i = 0; i < s.n_layer && period > 1; ++i) {
++                    s.swa[i] = i % period < period - 1;
++                }
++            }
++        }
 +
 +        // the other shards of a split model
 +        const uint16_t n_split = (uint16_t) kv_u32(ctx.get(), "split.count");
@@ -789,10 +817,14 @@ index 000000000..e2a0691dd
 +            m.shared = true;
 +        }
 +    }
++    // test hook: pretend this much device memory is free (checks of the mode decision off the board)
++    if (const char * e = getenv("FLASHNEXT_TEST_FREE_MIB")) {
++        m.free = (size_t) std::max(0, atoi(e)) << 20;
++    }
 +    return m;
 +}
 +
-+size_t kv_bytes(const gguf_scan & s, int32_t n_ctx, double bpe = 2.0) { // bpe: bytes per element (F16 2, q8_0 34/32)
++size_t kv_bytes(const gguf_scan & s, int32_t n_ctx, double bpe = 2.0, int32_t n_ubatch = 2048) { // bpe: bytes per element (F16 2, q8_0 34/32)
 +    if (s.n_layer == 0 || n_ctx <= 0) {
 +        return 0;
 +    }
@@ -800,8 +832,23 @@ index 000000000..e2a0691dd
 +    const uint32_t hk = s.n_embd_head_k ? s.n_embd_head_k : (s.n_head ? s.n_embd/s.n_head : 0);
 +    const uint32_t hv = s.n_embd_head_v ? s.n_embd_head_v : hk;
 +    const uint32_t n_main = s.n_layer - s.n_layer_mtp;
-+    const uint32_t n_attn = s.fa_interval > 1 ? (n_main + s.fa_interval - 1)/s.fa_interval : n_main;
-+    return (size_t) ((double) n_attn * (double) n_ctx * (double) n_head_kv * (hk + hv) * bpe);
++    const double per_cell = (double) n_head_kv * (hk + hv) * bpe;
++    if (s.fa_interval > 1) {
++        const uint32_t n_attn = (n_main + s.fa_interval - 1)/s.fa_interval;
++        return (size_t) (n_attn * (double) n_ctx * per_cell);
++    }
++    // rev 35: per layer, a sliding-window layer holds the window plus a ubatch (llama's iSWA cache, rounded up to 256),
++    // a layer of a loop core one cache slot per pass. Before, every layer counted the whole context: Inkling-2-Mini at
++    // 32k tokens came to 9.8 + 6.0 GiB instead of 9.8 + 1.2, and auto mode streamed its experts from the disk
++    const bool loop = s.loop_count > 1 && s.loop_start < s.loop_end && s.loop_end <= n_main;
++    const double swa_cells = std::min<double>(n_ctx, (double) ((s.n_swa + n_ubatch + 255)/256*256));
++    double cells = 0.0;
++    for (uint32_t il = 0; il < n_main; ++il) {
++        const double mult = loop && il >= s.loop_start && il < s.loop_end ? s.loop_count : 1.0;
++        const bool   swa  = s.n_swa > 0 && il < s.swa.size() && s.swa[il];
++        cells += mult * (swa ? swa_cells : (double) n_ctx);
++    }
++    return (size_t) (cells * per_cell);
 +}
 +
 +constexpr size_t MiB = 1024*1024;
@@ -987,10 +1034,72 @@ index 000000000..e2a0691dd
 +
 +    const common_flashnext_preset & pr = common_flashnext_get_preset(fn.preset);
 +
++    // auto: regular mode when the model and its KV cache fit in device memory
++    if (fn.nvme_mode == COMMON_NVME_MODE_AUTO) {
++        const std::string mname = s.name.empty() ? s.arch : s.name;
++        const size_t  w_gpu   = s.bytes_total - s.bytes_mtp - s.bytes_host;
++        const size_t  margin  = 1536*MiB;
++        const int32_t n_train = s.n_ctx_train > 0 ? (int32_t) std::min<uint32_t>(s.n_ctx_train, INT32_MAX) : INT32_MAX;
++        const int32_t req     = params.n_ctx > 0 ? std::min(params.n_ctx, n_train) : std::min(n_train, 32768);
++        const int32_t ub_reg  = params.n_ubatch > 0 ? params.n_ubatch : 512;
++        const double  bpe_usr = (ggml_type_size(params.cache_type_k) + ggml_type_size(params.cache_type_v))/
++                                (double) (ggml_blck_size(params.cache_type_k) + ggml_blck_size(params.cache_type_v));
++        const uint32_t hk = s.n_embd_head_k ? s.n_embd_head_k : (s.n_head ? s.n_embd/s.n_head : 0);
++        const uint32_t hv = s.n_embd_head_v ? s.n_embd_head_v : hk;
++        const bool    q8_ok   = !fn.kv_type_set && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
++                                hk > 0 && hk % 32 == 0 && hv % 32 == 0 && bpe_usr > 34.0/32.0;
++        auto fits = [&](int32_t ctx, double bpe) { return w_gpu + kv_bytes(s, ctx, bpe, ub_reg) + margin <= mem.free; };
++        if (fits(req, bpe_usr)) {
++            LOG_INF("flashnext: regular mode: %s fits in device memory (%.1f GiB weights, KV %.2f GiB at %d tokens, %.1f GiB free)\n",
++                mname.c_str(), w_gpu/1024.0/MiB, kv_bytes(s, req, bpe_usr, ub_reg)/1024.0/MiB, req, mem.free/1024.0/MiB);
++            regular("model fits");
++            return;
++        }
++        // rev 35: the weights fit but the KV cache of the context does not: stay in regular mode (streaming the experts
++        // of a model that fits halves its speed) with a q8_0 KV cache (Inkling-2: <= 2% slower), else a smaller context
++        const double bpe_best = q8_ok ? 34.0/32.0 : bpe_usr;
++        if (params.n_ctx > 0 && fits(std::min(req, 8192), bpe_best)) {
++            int32_t ctx = req;
++            if (!fits(ctx, bpe_best)) {
++                int32_t lo = std::min(req, 8192), hi = req;
++                while (hi - lo > 1024) {
++                    const int32_t mid = lo + (hi - lo)/2;
++                    (fits(mid, bpe_best) ? lo : hi) = mid;
++                }
++                ctx = lo/1024*1024 >= 8192 ? lo/1024*1024 : lo;
++            }
++            if (q8_ok && !fits(ctx, bpe_usr)) {
++                params.cache_type_k    = GGML_TYPE_Q8_0;
++                params.cache_type_v    = GGML_TYPE_Q8_0;
++                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++            }
++            if (ctx < req) {
++                LOG_WRN("flashnext: regular mode: %s with %d tokens of context does not fit in device memory (%.1f GiB weights, "
++                        "%.1f GiB free); the context is %d tokens%s. --nvme-mode on streams the experts from the disk and "
++                        "allows more, at a fraction of the speed\n", mname.c_str(), req, w_gpu/1024.0/MiB, mem.free/1024.0/MiB,
++                        ctx, q8_ok ? " with a q8_0 KV cache" : "");
++                params.n_ctx = ctx;
++            } else {
++                LOG_INF("flashnext: regular mode: %s fits in device memory with a q8_0 KV cache at %d tokens "
++                        "(-ctk/-ctv to choose another type)\n", mname.c_str(), ctx);
++            }
++            regular("model fits");
++            return;
++        }
++    }
++
++
 +    // the context NVMe mode would run with
 +    int32_t ctx_cap = fn.ctx_cap >= 0 ? fn.ctx_cap : pr.ctx_cap;
 +    int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : (int32_t) s.n_ctx_train;
-+    if (ctx_cap > 0 && (n_ctx <= 0 || n_ctx > ctx_cap)) {
++    if (s.n_ctx_train > 0 && n_ctx > 0) {
++        n_ctx = (int32_t) std::min<uint32_t>((uint32_t) n_ctx, s.n_ctx_train);
++    }
++    // rev 35: a context above 64k asked with -c is honored; the expert cache gives up the room for its KV cache and buffers,
++    // down to FLASHNEXT_MIN_CACHE_MIB (below). Studio's Auto context on unified memory is 64k, so Auto keeps the preset's
++    // cap (balanced 32k), which the presets were measured at; --nvme-ctx-cap N sets the cap (0 = none)
++    const bool ctx_lift = fn.ctx_cap < 0 && ctx_cap > 0 && params.n_ctx > 65536 && n_ctx > ctx_cap;
++    if (!ctx_lift && ctx_cap > 0 && (n_ctx <= 0 || n_ctx > ctx_cap)) {
 +        n_ctx = ctx_cap;
 +    }
 +
@@ -1082,16 +1191,6 @@ index 000000000..e2a0691dd
 +        reserve += (size_t) std::max(params.n_batch, n_ub)*s.n_embd*hc*sizeof(float);
 +    }
 +
-+    if (fn.nvme_mode == COMMON_NVME_MODE_AUTO) {
-+        const size_t full_kv = kv_bytes(s, params.n_ctx > 0 ? params.n_ctx : std::min<int32_t>((int32_t) s.n_ctx_train, 32768));
-+        if (s.bytes_total - s.bytes_mtp - s.bytes_host + full_kv + 1536*MiB <= mem.free) {
-+            LOG_INF("flashnext: regular mode: %s fits in device memory (%.1f GiB weights, %.1f GiB free)\n",
-+                s.name.empty() ? s.arch.c_str() : s.name.c_str(), s.bytes_total/1024.0/MiB, mem.free/1024.0/MiB);
-+            regular("model fits");
-+            return;
-+        }
-+    }
-+
 +    // NVMe mode
 +    fn.active = true;
 +    shared_limits(true);
@@ -1124,6 +1223,39 @@ index 000000000..e2a0691dd
 +        }
 +        const size_t floor = std::min<size_t>(512*MiB, s.bytes_experts);
 +        cache = std::min(avail, s.bytes_experts + 256*MiB); // room for the slot alignment and the zero slots
++        // rev 35: a context above the preset's cap may not take the expert cache below FLASHNEXT_MIN_CACHE_MIB (3 GiB)
++        const char * env_mc = getenv("FLASHNEXT_MIN_CACHE_MIB");
++        const size_t min_cache = std::min(s.bytes_experts, (size_t) std::max(0, env_mc ? atoi(env_mc) : 3072)*MiB);
++        if (ctx_lift && cache < min_cache) {
++            // what the context costs besides the cache: its KV cache (+ the MTP layer's) and the buffers that grow with it
++            const uint32_t n_main = s.n_layer - s.n_layer_mtp;
++            const uint32_t n_attn = s.fa_interval > 1 ? (n_main + s.fa_interval - 1)/s.fa_interval : n_main;
++            auto cost = [&](int32_t c) {
++                size_t r = kv_bytes(s, c, kv_bpe) + (use_mtp || use_mtp_file ? kv_bytes(s, c, kv_bpe)/std::max<uint32_t>(1, n_main) : 0);
++                if ((size_t) n_ub*c > (size_t) 2048*32768) {
++                    r += ((size_t) n_ub*c - (size_t) 2048*32768)*2;
++                }
++                if (c > 32768) {
++                    r += (size_t) n_attn*(c - 32768)*s.idx_key_len*2 + ((size_t) (c - 32768) + 32767)/32768*256*MiB;
++                }
++                return r;
++            };
++            const size_t  c_now = cost(n_ctx);
++            const int32_t want  = n_ctx;
++            int32_t lo = ctx_cap, hi = n_ctx;
++            while (hi - lo > 1024) {
++                const int32_t mid = lo + (hi - lo)/2;
++                (cache + (c_now - cost(mid)) >= min_cache ? lo : hi) = mid;
++            }
++            n_ctx = std::max(ctx_cap, lo/1024*1024);
++            cache = std::min(cache + (c_now - cost(n_ctx)), s.bytes_experts + 256*MiB);
++            LOG_WRN("flashnext: -c %d would leave %.0f MiB for the expert cache; the context is %d tokens to keep %.0f MiB "
++                    "(FLASHNEXT_MIN_CACHE_MIB)\n", want, (cache - (c_now - cost(n_ctx)))/(double) MiB, n_ctx, cache/(double) MiB);
++        }
++        if (ctx_lift) {
++            LOG_INF("flashnext: context %d tokens (above the preset's %d): the expert cache is smaller by the KV cache and "
++                    "buffers of the extra tokens, so decoding is slower\n", n_ctx, ctx_cap);
++        }
 +        if (cache < floor) {
 +            LOG_WRN("flashnext: only %.0f MiB left for the expert cache (dense weights %.1f GiB, KV %.1f GiB at %d tokens); "
 +                    "lower the context or set --nvme-cache-mib\n", avail/(double) MiB, dense/1024.0/MiB, kv/1024.0/MiB, n_ctx);
@@ -1152,8 +1284,6 @@ index 000000000..e2a0691dd
 +        [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
 +    if (use_mtp_file) {
 +        params.speculative.draft.n_gpu_layers = 999;
-+        params.speculative.draft.cache_type_k = params.cache_type_k;
-+        params.speculative.draft.cache_type_v = params.cache_type_v;
 +        LOG_INF("flashnext: MTP head %s for drafting (%d tokens per step): %.2f GiB on the GPU, taken from the expert cache\n",
 +            params.speculative.draft.mparams.path.c_str(), params.speculative.draft.n_max, mtp_file_gpu/1024.0/MiB);
 +    }
@@ -1216,6 +1346,11 @@ index 000000000..e2a0691dd
 +        params.cache_type_k = GGML_TYPE_Q8_0;
 +        params.cache_type_v = GGML_TYPE_Q8_0;
 +        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    }
++    if (use_mtp_file) {
++        // rev 35: after the q8_0 choice above (rev 34 copied the types before it, and the head's KV came out F16)
++        params.speculative.draft.cache_type_k = params.cache_type_k;
++        params.speculative.draft.cache_type_v = params.cache_type_v;
 +    }
 +
 +    LOG_INF("flashnext: NVMe mode for %s (%s): %.1f GiB weights, %.1f GiB routed experts streamed from disk, %.1f GiB on the GPU, "

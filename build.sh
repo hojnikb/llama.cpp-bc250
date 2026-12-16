@@ -14,10 +14,12 @@
 #   --native         optimize for this machine's CPU (default: x86-64 with AVX2/FMA/F16C, tuned for Zen 2 like the BC-250)
 #   --cmake "ARGS"   extra arguments for cmake
 #
-# Needs: git, cmake >= 3.19, a C++17 compiler, the Vulkan headers and loader, glslc, SPIRV-Headers.
-#   Arch / CachyOS:  sudo pacman -S --needed git cmake base-devel vulkan-headers vulkan-icd-loader shaderc spirv-headers
-#   Debian / Ubuntu: sudo apt install git cmake build-essential libvulkan-dev glslc spirv-headers
-#   Fedora:          sudo dnf install git cmake gcc-c++ vulkan-headers vulkan-loader-devel glslc spirv-headers-devel
+# Needs: git, cmake >= 3.19, a C++17 compiler, the Vulkan headers and loader, and network access while building:
+# since b13358 llama.cpp builds its own Shaderc (shaders are compiled when first used), fetched from GitHub; or pass
+# --cmake "-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc" with a Shaderc checkout populated by utils/git-sync-deps.
+#   Arch / CachyOS:  sudo pacman -S --needed git cmake base-devel vulkan-headers vulkan-icd-loader
+#   Debian / Ubuntu: sudo apt install git cmake build-essential libvulkan-dev
+#   Fedora:          sudo dnf install git cmake gcc-c++ vulkan-headers vulkan-loader-devel
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -47,7 +49,7 @@ fail() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
 # ---- tools
 missing=()
-for t in git cmake c++ glslc; do command -v "$t" > /dev/null || missing+=("$t"); done
+for t in git cmake c++; do command -v "$t" > /dev/null || missing+=("$t"); done
 [ ${#missing[@]} -eq 0 ] || fail "missing: ${missing[*]} (see the package lists at the top of this script)"
 cmake_ver=$(cmake --version | sed -n 's/^cmake version \([0-9]*\.[0-9]*\).*/\1/p')
 if ! printf '3.19\n%s\n' "$cmake_ver" | sort -V -C; then fail "cmake $cmake_ver is too old, 3.19 or newer is needed"; fi
@@ -105,7 +107,7 @@ cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON "${cpu_f
     -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_UI=OFF \
     -DLLAMA_BUILD_NUMBER="${ref#b}" -DLLAMA_BUILD_COMMIT="$(git -C "$src" rev-parse --short "$commit")-bc250" \
     $extra_cmake
-say "building with $jobs jobs (the Vulkan shaders take a while)"
+say "building with $jobs jobs (Shaderc, SPIRV-Tools and glslang take a while)"
 cmake --build "$build" -j "$jobs" --target llama-server llama-cli llama-bench llama-perplexity llama-fn-dump
 
 # ---- the finished folder

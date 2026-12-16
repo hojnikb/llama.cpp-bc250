@@ -5,6 +5,59 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 35 — Inkling-2 back in regular mode, contexts above 64k, llama.cpp b13358 (2026-12-16, not yet tested on the board)
+Fixes:
+- **Inkling-2-Mini ran in NVMe mode, at less than half its speed, with the context capped at 32k.**
+  - The auto mode's memory estimate counted every layer's KV cache at the full context. Inkling-2-Mini has 48 cache
+    slots (24 layers, 12 of them looped 3 times). 40 of them are sliding-window layers that keep 1,024 tokens.
+  - So at Studio's 64k it estimated 9.8 GiB of weights + 6 GiB of KV + 1.5 GiB, which is more than the 13.4 GiB free.
+    The real KV is 2.2 GiB.
+  - Now the estimate reads `sliding_window`, the `sliding_window_pattern` (a bool per layer, or a period) and the loop
+    (`loop.start/end/count`). A sliding-window layer counts the window plus a ubatch, rounded to 256.
+- **A model whose weights fit but whose KV cache does not** stays in regular mode:
+  - with a q8_0 KV cache if that fits (Inkling-2: ≤ 2% slower, rev 3);
+  - otherwise with the largest context that fits, and a warning naming it.
+
+  NVMe mode is for models that don't fit at all (`--nvme-mode on` still forces it). Without `-c`, llama.cpp's own
+  `--fit` sizes the context as before.
+- **Flash-Next ignored a `-c` above its preset's cap** (32k for fast/balanced, 64k for quality).
+  - A `-c` above 64k is now honored, up to the model's trained context.
+  - The expert cache gives up the room for the extra KV cache and buffers, but not below `FLASHNEXT_MIN_CACHE_MIB`
+    (3072). If it would, the context is lowered to the largest that keeps it, with a warning. On the sandbox estimate,
+    balanced gets 131072 tokens with a 4.4 GiB cache, and asked for 262144 it gets 176128.
+  - Studio's Auto context on unified memory is 65536, so Auto keeps the preset's cap, which the presets were measured
+    at. `--nvme-ctx-cap N` still sets the cap explicitly.
+- **The MTP head's KV cache** took the target's type before the launcher had switched the target to q8_0, so it came
+  out F16 on the board. It is now set afterwards.
+
+llama.cpp b13358 (from b13235, 123 commits). Of note here:
+- **Vulkan shaders are compiled when first used**, by a Shaderc that the build fetches from GitHub. glslc is no longer
+  needed. The first reply after a start is a few seconds slower.
+- **IQ3_S and IQ3_XXS dequantization with `LOAD_VEC_A=8`** (#34104): the quants of the GSQ-RCO models.
+- **A draft context shares its target's compute buffers** (#34202). That is about 570 MiB for the Qwen3.8 MTP head,
+  which rev 34's board run ran out of.
+- **#33473** (the prefill scratch buffers used as extra MoE cache during decode) is reverted by the first patch, since
+  this project replaces that cache.
+- **#34635** (experts in CPU buffers that are not host memory) is merged. Such layers are not cached by flashnext,
+  which reads host experts directly.
+- test-backend-ops: the generic GLU tests skip the Inkling-2 loop and depth ops, which are not gated activations. The
+  depth-mix ones crashed the Vulkan run.
+
+Checked in the sandbox:
+- the patches apply to b13358;
+- test-backend-ops on Vulkan (lavapipe) passes: SITU 16, DEPTH_MIX 44, LOOP_CTRL 13, SHORT_CONV 82, SSM_CONV 75,
+  L2_NORM 31, SWIGLU/GEGLU 36 each;
+- test-llama-archs passes for inkling2, inkling2_loop, qwen35moe and qwen4exp;
+- perplexity on the medium qwen35moe test model is identical to rev 34 in both modes (545.7561 NVMe, 549.7235
+  regular);
+- layer-major prompts are identical to token-major (557.0457);
+- the Unsloth Studio end-to-end test passes;
+- the mode decisions were checked against the headers of the real Inkling-2-Mini IQ3_S and Flash-Next IQ3_XXS
+  GGUFs, with 13,770 MiB free.
+
+`fn-rev35-test.sh` (~50 min) measures Inkling-2-Mini at 32k, 64k and 128k context and in NVMe mode, Flash-Next at
+64k and 128k, the MTP head (if installed, without the extra 768 MiB), and the KL checks.
+
 ## rev 34 — CPU boost, one wait per layer, warm start, layer-major prompts, MTP head (2026-12-15)
 New defaults:
 - **One GPU wait per MoE layer** (rev 33 test build). For each MoE layer the copy callback

@@ -3,8 +3,8 @@
 The full reference for the options, how each part works, and the board measurements of
 every revision. The project page is [https://hojnikb.github.io/llama.cpp-bc250/](https://hojnikb.github.io/llama.cpp-bc250/); the sources are at [https://github.com/hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250).
 
-Since rev 31 the patches apply to llama.cpp **b13235** (6790357); revisions 27–30 were built
-on b13190 (e43fe3b), revisions 1–26 on b13019 (7f6ead1). The build is called *flashnext* in the logs.
+Since rev 35 the patches apply to llama.cpp **b13358** (08c00f2); revisions 31–34 were built on
+b13235 (6790357), revisions 27–30 on b13190 (e43fe3b), revisions 1–26 on b13019 (7f6ead1). The build is called *flashnext* in the logs.
 
 A llama.cpp build with three main additions, made to sit in Unsloth Studio's custom
 llama.cpp folder:
@@ -30,7 +30,7 @@ Built for Vulkan (RADV, gfx1013), Zen 2 (AVX2/FMA, `-mtune=znver2`). Needs glibc
     # Studio → Settings → llama.cpp → custom folder: ~/…/dist/llama.cpp-bc250
     # or: export UNSLOTH_LLAMA_CPP_PATH=~/…/dist/llama.cpp-bc250
 
-Studio reads the build number (13235) and the flags from `--help`, and shows live
+Studio reads the build number (13358) and the flags from `--help`, and shows live
 prefill/decode speed as with stock llama.cpp.
 
 ## Choosing the mode and preset from Studio
@@ -51,6 +51,7 @@ separate entries (Studio refuses `--flag=value`):
 | `--moe-preset quality --moe-cache-aware 4` | quality, but the 5th to 8th expert only if already in the GPU cache: rev 22 measured ~166 vs 227 ms per token and a KL divergence of 0.17 (quality 0.10, balanced 0.30) |
 | `--nvme-mode off` | stock llama.cpp behaviour, even for a model that does not fit |
 | `--nvme-mode on` | NVMe mode even for a MoE model that would fit (useful to keep VRAM free) |
+| `--nvme-mode auto` (default) | regular mode when the weights and the KV cache of the context fit with 1.5 GiB to spare; rev 35 counts a sliding-window layer's KV as its window plus a ubatch and a looped layer once per pass. If only the weights fit (with 8k tokens), it stays in regular mode with a q8_0 KV cache (unless `-ctk`/`-ctv` were given) or, failing that, with the largest context that fits. Otherwise NVMe mode |
 
 The same settings work as environment variables (`LLAMA_ARG_NVME_MODE`,
 `LLAMA_ARG_MOE_PRESET`, `LLAMA_ARG_MOE_DYNAMIC_K`, ...), which apply to every
@@ -81,7 +82,8 @@ model Studio launches.
 | `FLASHNEXT_AUX=0` | (1) | rev 33/34: the per-layer readbacks one by one, as before (for comparison) |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
 | `--nvme-cache-mib N` | -1 (auto) | GPU expert cache. Auto = free VRAM − weights on the GPU − KV cache − 2.5 GiB |
-| `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap |
+| `--nvme-ctx-cap N` | from preset | largest context in NVMe mode, 0 = no cap. Without it (rev 35), a `-c` above 65536 is honored past the preset's cap: the expert cache gives up the room for the extra KV cache and buffers, down to `FLASHNEXT_MIN_CACHE_MIB` (3072); below that the context is lowered to the largest that keeps it. 65536 is Studio's Auto context on unified memory, which keeps the preset's cap |
+| `FLASHNEXT_TEST_FREE_MIB` | (unset) | test hook: pretend this much device memory is free, to check the mode decision off the board |
 | `--nvme-ubatch N` | 2048 (rev 32: also quality and quality-exact; 1024 there with an F16 KV above 32k) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Until rev 31 quality kept 1024 for its 64k F16 KV cache; the q8_0 KV (rev 30) frees ~800 MiB there. Above 2048 × 32k tokens the memory reserve grows by the F16 attention mask (rev 32) |
 | `--moe-io-mode mmap\|pread\|direct` | direct in NVMe mode | how missed experts are read: `O_DIRECT` through a bounce buffer (default since rev 6: measured 730 MiB/s vs 537 for the mapping, +12% decode and +30–45% prompt; bypasses the page cache, which on the BC-250 shares the same 16 GB with the GPU), copied from the mapped file, or `pread` (466 MiB/s). If a direct read fails, that read falls back to the mapping. `FLASHNEXT_IO_CHUNK_KIB` (default 256) sets the read size per thread |
 
@@ -687,6 +689,57 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 35: the mode decision for sliding-window models, contexts above 64k, b13358
+
+**Inkling-2-Mini in NVMe mode.** `kv_bytes()` in `common/flashnext.cpp` multiplied the KV size per token and layer by
+every layer and the full context, apart from hybrid models with a `full_attention_interval`. Inkling-2-Mini
+(`inkling2_loop`) has 24 layers and 8 KV heads of 128 dimensions (4 KiB per token per layer in F16):
+- The loop core, layers 6 to 17, runs 3 times. llama.cpp gives each pass its own cache slot, so 48 slots.
+- Of the 48, the 8 with full attention keep the whole context. The 40 sliding-window layers keep 1,024 tokens
+  (`sliding_window_pattern`: 5 sliding, 1 full).
+- At 32k the old estimate was 3 GiB (24 × 32k × 4 KiB), at 64k 6 GiB. The real KV is 1.2 and 2.2 GiB.
+- Auto mode compares weights (9.8 GiB) + KV + 1.5 GiB with the free device memory (13.4 GiB), so already at 32k it
+  chose NVMe mode: the experts streamed from the disk, and the balanced preset capped the context at 32768.
+
+Now the scan reads the window, the pattern (a bool array, or a period as llama's `set_swa_pattern`) and the loop
+keys. A sliding-window layer counts min(context, window + ubatch rounded up to 256) cells, and a loop-core layer
+counts once per pass.
+
+**Regular mode when only the weights fit.** The auto decision now runs before any NVMe-mode sizing:
+- weights + KV at the requested context + 1.5 GiB fit: regular mode, as before;
+- else, with an explicit `-c`, the weights and an 8k context fit: regular mode, with a q8_0 KV cache if that makes
+  the context fit (and the user set no KV type, flash attention is not off, and the head sizes divide by 32);
+  otherwise with the largest context that fits (a binary search, rounded to 1024) and a warning;
+- else NVMe mode.
+
+For Inkling-2-Mini with 13,770 MiB free: 32k regular with F16 KV, 64k regular with q8_0, 128k regular with q8_0 at
+125,952 tokens.
+
+**Contexts above 64k in NVMe mode.** `ctx_lift`: no `--nvme-ctx-cap`, a preset cap, and `-c` > 65536 and above the
+cap. Then the context is the request (at most the trained context) instead of the cap. After the expert cache is
+sized, if it is below `min(FLASHNEXT_MIN_CACHE_MIB, all experts)`:
+- the context's cost is the KV cache (+ the MTP layer's), the attention mask beyond 2048 × 32k, the indexer keys and
+  256 MiB per 32k past 32k;
+- a binary search finds the largest context ≥ the cap whose cost keeps the floor.
+
+Flash-Next balanced, sandbox estimate with 13,770 MiB free and no host cap:
+- -c 65536: 32768 tokens, 7,137 MiB cache;
+- quality at 64k: 6,249 MiB;
+- -c 131072: 131072 tokens, 4,473 MiB;
+- -c 262144: 176128 tokens, 3,092 MiB.
+
+The board's host cap makes all of them smaller.
+
+**Base b13358.**
+- The first patch reverts #33473 (prefill scratch buffers as extra MoE cache in decode). It reworked
+  `llama-moe-cache.cpp` around upstream's in-graph lookup, which these patches replace.
+- From #34635 the cache keeps `required()` (the context refuses experts in non-host CPU buffers without a cache).
+  Such layers are not cached here: the predicate is "CPU weight and host buffer".
+- The Vulkan shaders compile on demand through a bundled Shaderc (#33639). `ggml_pipeline_request_descriptor_sets`
+  compiles a pipeline the first time it is requested, so the flashnext ops needed no change.
+- #34202 lets a draft context allocate its graphs in its target's compute buffers, which takes the MTP head's
+  570 MiB GPU compute buffer out of the extra memory it needs.
 
 ### Rev 34: CPU boost, one wait per layer, and three ideas from tandem.cpp
 

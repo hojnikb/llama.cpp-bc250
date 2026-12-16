@@ -20,7 +20,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -479,6 +479,89 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev35)
+    # rev 35 (llama.cpp b13358): Inkling-2-Mini back in regular mode (the KV estimate counted all 48 layers at the full
+    # context, so auto mode streamed its experts and capped it at 32k), contexts above 64k for Flash-Next, the MTP head's KV
+    # type, and the new upstream base (shaders compiled when first used; a draft context shares the target's buffers)
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    mtp=${FN_MTP:-}
+    trap 'restore_gov; on_exit' EXIT
+    fn_model=$model
+    mode_line() { # label -> the launcher's mode decision and the context and KV it chose
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: regular mode: \|flashnext: NVMe mode for\|flashnext: context \|flashnext: -c " "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-190 | tr '\n' ' ')"
+        echo "#   $1: $( { grep -h "llama_context: n_ctx  \|llama_kv_cache: size" "$f" || true; } | head -n 3 | sed 's/.*\(llama_kv_cache: \|llama_context: \)//; s/  */ /g' | cut -c1-110 | tr '\n' ';')"
+    }
+    ink=${INKLING:-$(fn_find_model '*inkling*2*mini*.gguf')}
+    if [ -n "$ink" ]; then
+        echo "# Inkling: $ink"
+        model=$ink
+        # Studio passes -c and --flash-attn on; its Auto context on unified memory is 65536
+        server_run "ink-32k"   -c 32768  --flash-attn on
+        server_run "ink-64k"   -c 65536  --flash-attn on
+        server_run "ink-128k"  -c 131072 --flash-attn on
+        # what rev 34's auto mode did with it
+        server_run "ink-nvme"  -c 32768  --flash-attn on --nvme-mode on
+        for l in ink-32k ink-64k ink-128k ink-nvme; do mode_line "$l"; done
+        model=$fn_model
+    else
+        echo "# Inkling-2-Mini not found (INKLING=/path/...gguf): no Inkling rows"
+    fi
+    server_run "balanced"        --nvme-mode on --moe-preset balanced -c 65536
+    server_run "balanced-128k"   --nvme-mode on --moe-preset balanced -c 131072
+    server_run "quality"         --nvme-mode on --moe-preset quality -c 65536
+    server_run "quality-exact"   --nvme-mode on --moe-preset quality-exact -c 65536
+    for l in balanced balanced-128k quality; do mode_line "$l"; done
+    if [ -z "$mtp" ]; then
+        mtp=$(ls -1 "$HOME"/.cache/huggingface/hub/models--*[mM][tT][pP]*/snapshots/*/*.gguf "$HOME"/models/*mtp*.gguf 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -n "$mtp" ]; then
+        # rev 35: no extra memory kept free (rev 34's board run needed 768 MiB): the draft context now shares the
+        # target's compute buffers (upstream #34202)
+        echo "# MTP head: $mtp"
+        server_run "balanced-mtp2"      --nvme-mode on --moe-preset balanced      -c 65536 --moe-mtp "$mtp" --spec-draft-n-max 2
+        server_run "quality-exact-mtp2" --nvme-mode on --moe-preset quality-exact -c 65536 --moe-mtp "$mtp" --spec-draft-n-max 2
+        for l in balanced-mtp2 quality-exact-mtp2; do
+            [ -f "$out.$l.log" ] || continue
+            echo "#   $l: $( { grep -h "MTP head .* for drafting" "$out.$l.log" || true; } | tail -n 1 | sed 's/.*for drafting/drafting/'); $( { grep -h "draft acceptance" "$out.$l.log" || true; } | tail -n 1 | sed 's/.*draft acceptance/draft acceptance/' | cut -c1-120)"
+            echo "#   $l: $( { grep -h "llama_kv_cache: size" "$out.$l.log" || true; } | tail -n 2 | sed 's/.*llama_kv_cache: //' | cut -c1-110 | tr '\n' ' ')"
+        done
+        same_text quality-exact quality-exact-mtp2
+    else
+        echo "# no MTP head (hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K, or FN_MTP=FILE): no MTP rows"
+    fi
+    echo "# summary (ms/token from the TSV, runs 1 and 2)"
+    rows=(ink-32k ink-64k ink-128k ink-nvme balanced balanced-128k quality quality-exact balanced-mtp2 quality-exact-mtp2)
+    rev32_summary "${rows[@]}"
+    if [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one sequence decoded one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset quality-exact --moe-dynamic-k off --moe-cache-aware 0 -ctk f16 -ctv f16 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kld_run quality-exact --moe-preset quality-exact -b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence
+            kld_run balanced      --moe-preset balanced      -b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence
+            kld_table quality-exact balanced || true
+            echo "    (rev 34 on b13235: quality-exact 0.102, balanced about 0.33)"
+        fi
+        rm -f "$kl_base"
+        echo "# layer-major prompts against token-major: 2 x 1024 tokens, ubatches of 256 (the KL divergence must be ~0)"
+        lm_base="$out.kld-lmbase.bin"
+        lmr=FLASHNEXT_HOST_RESERVE_MIB=${FN_LM_RESERVE_MIB:-1024}
+        kld_run lm-off "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
+        if [ -s "$lm_base" ]; then
+            kld_run lm1 "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+            kld_table lm1 || true
+            echo "    lm1: $( { grep -h "flashnext layer-major: [0-9]" "$out.kld-lm1.log" || true; } | tail -n 1 | sed 's/.*flashnext layer-major: //')"
+        fi
+        rm -f "$lm_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
     ;;
 rev34)
     # rev 34: the new defaults (CPU boost through a utilization clamp, one wait per MoE layer from rev 33), and three
