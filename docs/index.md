@@ -25,18 +25,24 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 35).** Rev 35 is checked in the sandbox only. It moves to llama.cpp b13358
-> and fixes two problems from the field:
-> - **Inkling-2-Mini ran in NVMe mode.** The memory estimate counted the KV cache of all 48 of its
->   layers at the full context. Only 8 of them keep the full context; the other 40 keep a 1,024-token
->   window. Auto mode then thought the model didn't fit, streamed its experts from the disk at less
->   than half the speed, and capped the context at 32k. It runs in regular mode again. From 64k
->   tokens up it switches to a q8_0 KV cache, and asked for 128k it gets about 126k.
-> - **Flash-Next ignored a `-c` above its preset's cap.** A context above 64k is now honored. The
->   expert cache shrinks to make room, but not below 3 GiB.
+> **Test status (rev 36).** Rev 35 was measured on the BC-250 on 2026-12-16 (below and in
+> [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md)):
+> - **Inkling-2-Mini** runs in regular mode again: 57 tok/s at 32k and 64k context, against 23 in
+>   the NVMe mode that rev 34 put it in.
+> - **Flash-Next** runs on b13358 as fast as before. It takes a 128k context (11.6 tok/s balanced).
 >
-> `scripts/fn-rev35-test.sh` measures both on the board. Rev 34's speeds were measured there on
-> 2026-12-15 (below and in [CHANGELOG.md](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md)).
+> Rev 36 is checked in the sandbox only. It fixes what rev 35's run and the logs of long Studio
+> sessions showed:
+> - **The expert cache shrank during long Studio chats**, from 4.6 to 1.6 GiB (6.3 → 3.4 tok/s).
+>   Studio's 9 context checkpoints are now lowered to 2, and the vision projector is counted (or
+>   left out with `--moe-vision off`).
+> - **Studio's q8_0 KV cache halved the prompt batch** of the quality preset. It is 2048 again.
+> - **Inkling-2-Mini at 128k ran out of memory**: rev 35 counted only the GPU side. It now gets
+>   about 77k tokens.
+> - **Layer-major prompts did not match** token-major on the board (KL 0.126). The windows now see
+>   exactly the KV cache each ubatch saw.
+>
+> `scripts/fn-rev36-test.sh` measures it.
 
 ## Results on the board
 
@@ -45,9 +51,9 @@ tokens per second for three 128-token chat replies, with the GPU governor in cha
 
 | preset | tok/s | KL divergence to all experts |
 |---|---|---|
-| `balanced` (default) | 16.2 / 18.6 | 0.33 |
-| `quality` | 11.1 / 11.7 | 0.19 |
-| `quality-exact` (4–8 experts, no substitutions) | 4.4 / 4.9 | 0.10 |
+| `balanced` (default) | 15.5 / 14.6 | 0.33 |
+| `quality` | 13.5 / 11.8 | 0.19 |
+| `quality-exact` (4–8 experts, no substitutions) | 4.5 / 5.1 | 0.10 |
 | `fast` (3 experts per token) | 7.0 / 11.3 / 9.9 | 0.47 |
 
 Rev 30's `balanced` and `quality` substitute cached experts for uncached ones
@@ -59,8 +65,10 @@ tok/s with the same KL (0.327), so substitution costs nothing measurable there.
 Prompts go in at 15–24 tok/s for short chats, about 60 tok/s for long ones, and 80–90
 tok/s with layer-major prompts. Before
 these patches, upstream's own expert uploads managed 1.5–2.4 tok/s on the same board, a
-pace best described as "contemplative". The `balanced`, `quality` and `quality-exact` rows are rev 34 (2026-12-15), under the
-governor with `--gpu-boost` and the CPU boost. The `fast` row was measured with the clock
+pace best described as "contemplative". The `balanced`, `quality` and `quality-exact` rows are rev 35 (2026-12-16, llama.cpp b13358),
+under the governor with `--gpu-boost` and the CPU boost. Rev 34's on b13235 were 16.2 / 18.6,
+11.1 / 11.7 and 4.4 / 4.9: the two runs are within the board's run-to-run spread. Long Studio
+chats are slower (see rev 36 at the top). The `fast` row was measured with the clock
 pinned at 2000 MHz (rev 23).
 
 Rev 32 on the board:
@@ -146,6 +154,9 @@ Two models that fit in memory, compared with mainline llama.cpp b13019 on the sa
 | Qwen3.8-27B, decode | ~23 tok/s | 22.8–23.2 tok/s | none |
 | Qwen3.8-27B, prompt | ~175 tok/s | 168–180 tok/s | none |
 
+Through the server, as Studio runs it (rev 35, 128-token replies): Inkling-2-Mini decodes at
+57 tok/s at 32k and at 64k context (q8_0 KV), with ~270 tok/s on short prompts.
+
 **Inkling-2-Mini** gains come from fusing its many small ops into a few larger Vulkan ops:
 - the SITU GLU;
 - the short convolution;
@@ -204,6 +215,15 @@ the log says which.
 To pick another preset, add it to the model's extra llama-server arguments, with the flag
 and the value as separate entries: `--moe-preset` `fast`. Or set it once for every model
 as an environment variable: `LLAMA_ARG_MOE_PRESET=quality`.
+
+Two things Studio does by itself cost Flash-Next speed, and rev 36 handles both:
+- **Context checkpoints.** Studio asks for 9 of them, at 113 MiB each. On this board they come
+  out of the expert cache, so the launcher lowers them to 2
+  (`FLASHNEXT_CTX_CHECKPOINTS=N` keeps N).
+- **The vision projector.** For Flash-Next Studio loads it, and it takes about 1.1 GiB. It is
+  now counted from the start, so the cache no longer shrinks after the first requests. If you
+  don't send images, `--moe-vision` `off` leaves it out and gives that memory to the expert
+  cache instead.
 
 ### Without Studio
 
@@ -324,8 +344,11 @@ cd dist/llama.cpp-bc250
 - **MTP drafting with a separate MTP head (rev 34, experiment).** `--moe-mtp auto` finds
   an MTP-only GGUF and drafts with it. For Qwen3.8 that is `ewhacc/qwen38-mtp-outq4_K-expsq4_K`
   (2.5 GiB; `hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K`). The head stays on the GPU,
-  and its memory comes out of the expert cache. Whether that trade pays off on 16 GB is
-  for the board to say.
+  and its memory comes out of the expert cache. On the board (rev 35) it does not pay off:
+  - balanced: 60% of the drafts accepted, but 103 ms per token instead of 66;
+  - quality-exact: 90% accepted, but 360 ms instead of 210.
+
+  The 2.1 GiB it takes from the expert cache costs more than the drafts save. Leave it off.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
   with an MTP head, such as Qwen4-35B-A3B.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
@@ -360,6 +383,11 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev36-test.sh` tests rev 36 in about 50 minutes:
+  - Inkling-2-Mini at 32k, 64k and 128k as Studio starts it;
+  - Flash-Next quality as Studio starts it (q8_0 KV, 9 checkpoints, vision projector) on a
+    long prompt, with and without `--moe-vision off` and with layer-major prompts;
+  - the layer-major KL check, also without the copy skipping.
 - `fn-rev35-test.sh` tests rev 35 in about 50 minutes:
   - Inkling-2-Mini at 32k, 64k and 128k context, and in NVMe mode for comparison;
   - Flash-Next at 64k (preset cap) and 128k;
@@ -400,8 +428,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev35-test.sh` attached: board results are how defaults get changed around here.
-Rev 35 has not been run on the board yet.
+archive of `./fn-rev36-test.sh` attached: board results are how defaults get changed around here.
+Rev 36 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

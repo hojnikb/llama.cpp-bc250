@@ -1,4 +1,4 @@
-From 69e9fba6b7b526e8581972a5b70fb0f36cb26f40 Mon Sep 17 00:00:00 2001
+From 673d9164a1d72184cf10b1afc0f5b58b8d72ac70 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 4/4] common, tools: flashnext launcher (NVMe mode, presets)
@@ -10,15 +10,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
- common/arg.cpp                  | 255 +++++++++
+ common/arg.cpp                  | 266 +++++++++
  common/common.cpp               |  28 +
- common/common.h                 |  60 +++
- common/flashnext.cpp            | 904 ++++++++++++++++++++++++++++++++
+ common/common.h                 |  61 ++
+ common/flashnext.cpp            | 963 ++++++++++++++++++++++++++++++++
  common/flashnext.h              |  44 ++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
- examples/fn-dump/fn-dump.cpp    | 117 +++++
- 9 files changed, 1416 insertions(+)
+ examples/fn-dump/fn-dump.cpp    | 117 ++++
+ 9 files changed, 1487 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -38,7 +38,7 @@ index c454f6bb3..9546bf32c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c413878..7d18e69d8 100644
+index 84c413878..f47aa3e7d 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -73,7 +73,7 @@ index 84c413878..7d18e69d8 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -2781,6 +2787,255 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2781,6 +2787,266 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -287,6 +287,17 @@ index 84c413878..7d18e69d8 100644
 +        }
 +    ).set_env("LLAMA_ARG_MOE_WARM"));
 +    add_opt(common_arg(
++        {"--moe-vision"}, "{on,off}",
++        "flashnext: 'off' does not load the vision projector (--mmproj, which Studio passes for models that have one).\n"
++        "Flash-Next's takes ~1.1 GiB that the expert cache gets instead; images are then refused (default: on)",
++        [](common_params & params, const std::string & value) {
++            if (value != "on" && value != "off") {
++                throw std::invalid_argument("--moe-vision: on or off");
++            }
++            params.flashnext.vision = value == "on";
++        }
++    ).set_env("LLAMA_ARG_MOE_VISION"));
++    add_opt(common_arg(
 +        {"--moe-mtp"}, "{off,auto,FILE}",
 +        "flashnext (experiment): MTP drafting in NVMe mode with a separate MTP head GGUF (e.g. Qwen3.8's\n"
 +        "ewhacc/qwen38-mtp-outq4_K-expsq4_K). The head stays on the GPU, taken from the expert cache's memory. 'auto'\n"
@@ -390,10 +401,10 @@ index 5cd1fcbb9..443fdeb01 100644
  }
  
 diff --git a/common/common.h b/common/common.h
-index 84b507d8d..a9a77b153 100644
+index 84b507d8d..242b51726 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -479,6 +479,64 @@ struct lr_opt {
+@@ -479,6 +479,65 @@ struct lr_opt {
  
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
@@ -443,6 +454,7 @@ index 84b507d8d..a9a77b153 100644
 +    int32_t route_protect    = 0;     // rev 32: the router's top N experts are never displaced
 +    bool    gpu_replay       = false; // rev 32 experiment: replay recorded Vulkan command buffers (GGML_VK_REPLAY overrides)
 +    std::string warm         = "save";
++    bool        vision       = true;   // rev 36: false drops the vision projector in NVMe mode (--moe-vision off)
 +    std::string hot_path;
 +    std::string mtp          = "off";
 +    int32_t layer_major      = 0;     // rev 34 experiment: layer-major prompts, layers per window (0 = off)  // rev 34: separate MTP head GGUF for drafting in NVMe mode: off, auto or a file              // rev 34: set by common_flashnext_apply: ~/.cache/llama.cpp-bc250/<model>.hot // rev 34: warm start: save (write the hot list only), on (also load it at start), off
@@ -458,7 +470,7 @@ index 84b507d8d..a9a77b153 100644
  struct common_params {
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
      int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-@@ -625,6 +683,8 @@ struct common_params {
+@@ -625,6 +684,8 @@ struct common_params {
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
@@ -469,10 +481,10 @@ index 84b507d8d..a9a77b153 100644
      // multimodal models (see tools/mtmd)
 diff --git a/common/flashnext.cpp b/common/flashnext.cpp
 new file mode 100644
-index 000000000..d786702b1
+index 000000000..ee016c4ec
 --- /dev/null
 +++ b/common/flashnext.cpp
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,963 @@
 +#include "flashnext.h"
 +
 +#include "ggml-backend.h"
@@ -773,6 +785,10 @@ index 000000000..d786702b1
 +
 +// MemAvailable from /proc/meminfo, 0 if unknown
 +size_t host_available() {
++    // test hook (with FLASHNEXT_TEST_FREE_MIB): pretend the host has this much available
++    if (const char * e = getenv("FLASHNEXT_TEST_HOST_MIB")) {
++        return (size_t) std::max(0, atoi(e)) << 20;
++    }
 +    FILE * f = fopen("/proc/meminfo", "r");
 +    if (!f) {
 +        return 0;
@@ -941,6 +957,13 @@ index 000000000..d786702b1
 +// rev 34: --moe-mtp FILE|auto: drafting with a separate MTP head (an MTP-only GGUF) in NVMe mode. Resolved right after the
 +// arguments are parsed: the server decides whether it loads a draft model before the launcher runs
 +void common_flashnext_resolve_mtp(common_params & params) {
++    // rev 36, --moe-vision off: the server sets up the vision projector before the launcher runs, so it is dropped here
++    if (!params.flashnext.vision && !params.mmproj.path.empty()) {
++        LOG_INF("flashnext: --moe-vision off: the vision projector %s is not loaded\n", params.mmproj.path.c_str());
++        params.mmproj.path.clear();
++        params.no_mmproj = true;
++    }
++
 +    auto & fn = params.flashnext;
 +    if (fn.mtp.empty() || fn.mtp == "off" || fn.nvme_mode == COMMON_NVME_MODE_OFF) {
 +        return;
@@ -983,6 +1006,21 @@ index 000000000..d786702b1
 +    // allocations leave to Linux; rev 11's NVMe-mode server ran out after two requests. Smaller limits unless set.
 +    const char * env_shared = getenv("FLASHNEXT_SHARED_MEM");
 +    const bool shared = env_shared ? atoi(env_shared) != 0 : mem.shared;
++    // rev 36: the vision projector loads after the launcher has sized everything (Studio passes --mmproj for models that
++    // have one): its weights and the encoder's compute buffer (Flash-Next: 0.85 GiB + 248 MiB), counted below
++    size_t mmproj_bytes = 0;
++    if (!params.no_mmproj && !params.mmproj.path.empty()) {
++        struct stat st {};
++        if (stat(params.mmproj.path.c_str(), &st) == 0 && st.st_size > 0) {
++            mmproj_bytes = (size_t) st.st_size + 288*MiB;
++        }
++    }
++
++    if (mmproj_bytes > 0) {
++        LOG_INF("flashnext: vision projector %s: %.0f MiB counted (weights and encoder buffer; it loads after this sizing)\n",
++            params.mmproj.path.c_str(), mmproj_bytes/(double) MiB);
++    }
++
 +    auto shared_limits = [&](bool nvme) {
 +        if (!shared) {
 +            return;
@@ -990,12 +1028,23 @@ index 000000000..d786702b1
 +        // NVMe mode: no prompt cache by default. A saved Flash-Next prompt is ~240 MiB, and rev 12's 512 MiB limit
 +        // (two prompts) still brought the server below the watchdog's 700 MiB after two requests. The slot keeps
 +        // its own state and checkpoints, so continuing a chat does not need it; switching between chats does.
-+        const int32_t cram = nvme ? 0 : 1024;
++        // regular mode: 256 MiB (rev 36, was 1024): on shared memory the prompt cache competes with the context, and the
++        // budget of the auto decision below counts this much (a saved 64k Inkling-2 prompt is ~1 GiB anyway)
++        const int32_t cram = nvme ? 0 : 256;
 +        if (!params.cache_ram_explicit && (params.cache_ram_mib < 0 || params.cache_ram_mib > cram)) {
 +            params.cache_ram_mib = cram;
 +        }
-+        const int32_t ckpt = nvme ? 2 : 8;
-+        if (params.n_ctx_checkpoints > ckpt && params.n_ctx_checkpoints == common_params().n_ctx_checkpoints) {
++        // rev 36: also when the value was given. Studio passes --ctx-checkpoints from its own host budget (9 on the board),
++        // which does not know about the expert cache: 9 x 113 MiB for Flash-Next, where the cache was sized for 2, so it
++        // shrank during long chats and never grew back (field logs, 2026-12-16). FLASHNEXT_CTX_CHECKPOINTS=N keeps N.
++        // Regular mode: 2 as well, each a copy of the sliding-window KV and recurrent state (Inkling-2: ~130-240 MiB)
++        const char * env_ck = getenv("FLASHNEXT_CTX_CHECKPOINTS");
++        const int32_t ckpt = env_ck ? std::max(0, atoi(env_ck)) : 2;
++        if (env_ck || params.n_ctx_checkpoints > ckpt) {
++            if (params.n_ctx_checkpoints != ckpt && params.n_ctx_checkpoints != common_params().n_ctx_checkpoints) {
++                LOG_INF("flashnext: --ctx-checkpoints %d -> %d (each takes memory from the %s; FLASHNEXT_CTX_CHECKPOINTS=N to keep N)\n",
++                    params.n_ctx_checkpoints, ckpt, nvme ? "expert cache" : "context");
++            }
 +            params.n_ctx_checkpoints = ckpt;
 +        }
 +        LOG_INF("flashnext: shared GPU memory: prompt cache up to %d MiB, %d context checkpoints (--cache-ram, --ctx-checkpoints to change)\n",
@@ -1048,7 +1097,27 @@ index 000000000..d786702b1
 +        const uint32_t hv = s.n_embd_head_v ? s.n_embd_head_v : hk;
 +        const bool    q8_ok   = !fn.kv_type_set && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
 +                                hk > 0 && hk % 32 == 0 && hv % 32 == 0 && bpe_usr > 34.0/32.0;
-+        auto fits = [&](int32_t ctx, double bpe) { return w_gpu + kv_bytes(s, ctx, bpe, ub_reg) + margin <= mem.free; };
++        // rev 36: on shared memory the host side as well. What the GPU takes, the system loses, and the host also holds the
++        // input embeddings, the host compute buffer, the vision projector, the prompt cache and the checkpoints. Rev 35
++        // gave Inkling-2-Mini 113,664 tokens for -c 131072 and the kernel killed the server while it reserved its compute
++        // buffers (board, 14.1 GiB available). Measured at 64k (q8_0 KV): 10,001 MiB weights + 1,216 KV + 371 compute on
++        // the GPU, 883 + 206 on the host
++        const size_t host0 = shared ? host_available() : 0;
++        const int32_t n_ck = 2;                        // shared_limits() below
++        const size_t  cram = params.cache_ram_explicit ? (size_t) std::max(0, params.cache_ram_mib)*MiB : 256*MiB;
++        auto host_fits = [&](int32_t ctx, double bpe) {
++            if (host0 == 0) {
++                return true;
++            }
++            const size_t kv   = kv_bytes(s, ctx, bpe, ub_reg);
++            const size_t comp = 192*MiB + (size_t) ctx*ub_reg*14;          // GPU + host compute buffers, growing with the mask
++            const size_t ckpt = s.n_swa > 0 ? kv_bytes(s, std::min<int32_t>(ctx, (int32_t) (s.n_swa + ub_reg + 255)/256*256), bpe, ub_reg)
++                              : s.fa_interval > 1 ? 128*MiB : 0;            // one checkpoint: the window's KV / the recurrent state
++            return w_gpu + kv + s.bytes_host + comp + mmproj_bytes + n_ck*ckpt + cram + 512*MiB <= host0;
++        };
++        auto fits = [&](int32_t ctx, double bpe) {
++            return w_gpu + kv_bytes(s, ctx, bpe, ub_reg) + mmproj_bytes + margin <= mem.free && host_fits(ctx, bpe);
++        };
 +        if (fits(req, bpe_usr)) {
 +            LOG_INF("flashnext: regular mode: %s fits in device memory (%.1f GiB weights, KV %.2f GiB at %d tokens, %.1f GiB free)\n",
 +                mname.c_str(), w_gpu/1024.0/MiB, kv_bytes(s, req, bpe_usr, ub_reg)/1024.0/MiB, req, mem.free/1024.0/MiB);
@@ -1058,7 +1127,7 @@ index 000000000..d786702b1
 +        // rev 35: the weights fit but the KV cache of the context does not: stay in regular mode (streaming the experts
 +        // of a model that fits halves its speed) with a q8_0 KV cache (Inkling-2: <= 2% slower), else a smaller context
 +        const double bpe_best = q8_ok ? 34.0/32.0 : bpe_usr;
-+        if (params.n_ctx > 0 && fits(std::min(req, 8192), bpe_best)) {
++        if (fits(std::min(req, 8192), bpe_best)) { // rev 36: also without -c (req is then 32k), instead of NVMe mode
 +            int32_t ctx = req;
 +            if (!fits(ctx, bpe_best)) {
 +                int32_t lo = std::min(req, 8192), hi = req;
@@ -1158,7 +1227,9 @@ index 000000000..d786702b1
 +    // 32k tokens add the indexer keys (Flash-Next: 192 MiB per 32k, not in kv_bytes) and 256 MiB per 32k for the rest
 +    // rev 32: the preset's prompt batch, 1024 above 32k tokens with an F16 KV (the room the q8_0 KV frees is not there)
 +    int32_t n_ub = fn.ubatch > 0 ? fn.ubatch : pr.n_ubatch;
-+    if (fn.ubatch <= 0 && !kv_q8 && n_ctx > 32768) {
++    // rev 36: by the KV type in use, not only the q8_0 the launcher chose: Studio passes -ctk/-ctv q8_0 itself, and
++    // its quality runs fell to batch 1024 (long prompts 27-35 tok/s; rev 32.1: 39 at 1024 vs 54 at 2048)
++    if (fn.ubatch <= 0 && kv_bpe > 1.5 && n_ctx > 32768) {
 +        n_ub = std::min(n_ub, 1024);
 +    }
 +    size_t reserve = 2560*MiB;
@@ -1199,7 +1270,7 @@ index 000000000..d786702b1
 +    if (fn.cache_mib >= 0) {
 +        cache = (size_t) fn.cache_mib*MiB;
 +    } else {
-+        const size_t used  = dense + kv + reserve + pred_bytes;
++        const size_t used  = dense + kv + reserve + pred_bytes + mmproj_bytes;
 +        size_t avail = mem.free > used ? mem.free - used : 0;
 +        // shared memory: what the GPU takes, Linux loses. The OOM kills while loading (rev 7 fast, rev 10 quality)
 +        // came from the dense weights' pages staying mapped after their upload (~3.2 GiB); the loader now

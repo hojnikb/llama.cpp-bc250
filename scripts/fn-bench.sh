@@ -20,7 +20,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -479,6 +479,77 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev36)
+    # rev 36: the fixes from the field logs (Studio's --ctx-checkpoints 9 lowered to 2, the vision projector counted,
+    # batch 2048 with Studio's q8_0 KV, --moe-vision off), Inkling-2-Mini's context within the host's memory, and
+    # layer-major prompts with the KV views each ubatch had when it was applied (rev 35's board check: KL 0.126)
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; on_exit' EXIT
+    fn_model=$model
+    mode_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: regular mode: \|flashnext: NVMe mode for\|flashnext: --ctx-checkpoints\|flashnext: vision projector\|flashnext: --moe-vision\|flashnext: preset" "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-200 | tr '\n' ' ')"
+        echo "#   $1: $( { grep -h "llama_context: n_ctx  \|llama_context: n_ubatch\|llama_kv_cache: size" "$f" || true; } | head -n 3 | sed 's/.*\(llama_kv_cache: \|llama_context: \)//; s/  */ /g' | cut -c1-100 | tr '\n' ';')"
+        echo "#   $1: $( { grep -h "elastic cache: [0-9]* shrinks" "$f" || true; } | tail -n 1 | sed 's/.*flashnext elastic cache: //')"
+    }
+    ink=${INKLING:-$(fn_find_model '*inkling*2*mini*.gguf')}
+    if [ -n "$ink" ]; then
+        echo "# Inkling: $ink"
+        model=$ink
+        # as Studio launches it (rev 35: -c 131072 gave 113,664 tokens and the kernel killed the server while loading)
+        # rev 35's ink-32k stopped answering in its third request with MemAvailable at ~650 MiB and the GPU at 100%
+        # (prompt cache up to 1 GiB and 8 checkpoints then; rev 36: 256 MiB and 2)
+        server_run "ink-32k"  -c 32768  --flash-attn on --ctx-checkpoints 9
+        server_run "ink-64k"  -c 65536  --flash-attn on --ctx-checkpoints 9
+        server_run "ink-128k" -c 131072 --flash-attn on --ctx-checkpoints 9
+        for l in ink-32k ink-64k ink-128k; do mode_line "$l"; done
+        # the kernel's view of the last hour (GPU resets, OOM kills), if the journal is readable without root
+        if command -v journalctl > /dev/null; then
+            echo "# kernel: $( { journalctl -k -q --no-pager --since "-90 min" 2>/dev/null || true; } | grep -iE "amdgpu.*(timeout|reset|hang|fault)|out of memory|oom-kill" | tail -n 5 | cut -c1-160 | tr '\n' ' ')"
+        fi
+        model=$fn_model
+    else
+        echo "# Inkling-2-Mini not found (INKLING=/path/...gguf): no Inkling rows"
+    fi
+    mmproj=${FN_MMPROJ:-$(find -L "$HOME/.cache/huggingface/hub" "$(dirname "$model")" "$HOME/models" -maxdepth 8 -type f -iname '*mmproj*Flash-Next*.gguf' 2>/dev/null | head -n 1 || true)}
+    echo "# vision projector: ${mmproj:-not found (FN_MMPROJ=FILE)}"
+    mm=(); [ -n "$mmproj" ] && mm=(--mmproj "$mmproj")
+    # Studio's launch of the quality preset: -c 65536, q8_0 KV, --ctx-checkpoints 9, the projector; a ~9,600-token prompt
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "studio-quality"          --nvme-mode on --moe-preset quality -c 65536 -ctk q8_0 -ctv q8_0 --ctx-checkpoints 9 "${mm[@]}"
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "studio-quality-novision" --nvme-mode on --moe-preset quality -c 65536 -ctk q8_0 -ctv q8_0 --ctx-checkpoints 9 "${mm[@]}" --moe-vision off
+    FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "studio-quality-lm1"      --nvme-mode on --moe-preset quality -c 65536 -ctk q8_0 -ctv q8_0 --ctx-checkpoints 9 "${mm[@]}" --moe-layer-major 1
+    server_run "balanced" --nvme-mode on --moe-preset balanced -c 65536
+    for l in studio-quality studio-quality-novision studio-quality-lm1 balanced; do mode_line "$l"; done
+    for l in studio-quality-lm1; do
+        [ -f "$out.$l.log" ] || continue
+        echo "#   $l: $( { grep -h "flashnext layer-major: [0-9]" "$out.$l.log" || true; } | tail -n 1 | sed 's/.*flashnext layer-major: //')"
+    done
+    same_text studio-quality studio-quality-lm1
+    echo "# summary (ms/token from the TSV, runs 1 and 2; rev 34 quality-long prompts: 55-61 tok/s at batch 2048)"
+    rows=(ink-32k ink-64k ink-128k studio-quality studio-quality-novision studio-quality-lm1 balanced)
+    rev32_summary "${rows[@]}"
+    if [ -x "$here/llama-perplexity" ]; then
+        echo "# layer-major prompts against token-major: 2 x 1024 tokens, ubatches of 256 (the KL divergence must be ~0; rev 35: 0.126)"
+        lm_base="$out.kld-lmbase.bin"
+        lmr=FLASHNEXT_HOST_RESERVE_MIB=${FN_LM_RESERVE_MIB:-1024}
+        kld_run lm-off "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
+        if [ -s "$lm_base" ]; then
+            kld_run lm1 "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+            # every used expert copied in each window graph: if this one is ~0 and lm1 is not, the skipping is at fault
+            kld_run lm1-noskip "$lmr" FLASHNEXT_LM_SKIP=0 --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+            kld_table lm1 lm1-noskip || true
+            for l in lm1 lm1-noskip; do
+                echo "    $l: $( { grep -h "flashnext layer-major: [0-9]" "$out.kld-$l.log" || true; } | tail -n 1 | sed 's/.*flashnext layer-major: //')"
+            done
+        fi
+        rm -f "$lm_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
     ;;
 rev35)
     # rev 35 (llama.cpp b13358): Inkling-2-Mini back in regular mode (the KV estimate counted all 48 layers at the full

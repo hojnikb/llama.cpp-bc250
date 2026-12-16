@@ -5,6 +5,93 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 36 — fixes from rev 35's board run and the logs of long Studio sessions (2026-12-17, not yet tested on the board)
+From the Studio logs:
+- **The expert cache shrank during long chats and never grew back.**
+  - In a 21 h quality session it went from 4,636 to 1,644 MiB in 9 shrinks (lowest MemAvailable 396 MiB), and
+    generation fell from 6.3 to 3.5 tok/s. Speed followed the cache size; the depth of the context hardly mattered
+    (3.56 vs 3.42 tok/s at 8–30k vs 30–70k tokens).
+  - Short follow-up prompts (15–23 tokens) took 25–40 s: batches of up to 32 tokens go through the starved cache.
+  - Causes:
+    - Studio passes `--ctx-checkpoints 9` from its own host budget: 9 × 113 MiB where the launcher counted 2.
+    - The vision projector (`--mmproj`, 0.85 GiB weights + 248 MiB encoder buffer) loads after the launcher sized
+      the cache.
+    - Rev 26's rule lets the cache grow only up to the lowest MemAvailable seen while computing.
+- **Studio's quality runs used batch 1024.** Studio passes `-ctk q8_0 -ctv q8_0`; the rule "1024 above 32k unless
+  q8_0" only knew the q8_0 the launcher chose itself, so their long prompts ran at 27–35 tok/s.
+
+From rev 35's board run:
+- **Inkling-2-Mini at `-c 131072`:** rev 35 gave it 113,664 tokens with a q8_0 KV. The kernel then killed the server
+  while it reserved its compute buffers: the decision only compared the GPU side with the device's free memory.
+- **Inkling-2-Mini at 32k stopped answering** in its third request. The GPU was at 100% and MemAvailable at
+  ~650 MiB, with the prompt cache allowed 1 GiB and 8 checkpoints.
+- **Layer-major prompts on Flash-Next:** KL 0.126 against token-major (2 × 1024 tokens, ubatch 256), where the
+  sandbox gives 0.
+
+Changes:
+- **Checkpoints on shared memory:** at most 2 in both modes, also when `--ctx-checkpoints` is given (logged).
+  `FLASHNEXT_CTX_CHECKPOINTS=N` keeps N.
+- **The vision projector is counted:** file size + 288 MiB, in NVMe mode's memory sum and in the regular-mode
+  decision. The new `--moe-vision off` (`LLAMA_ARG_MOE_VISION`) drops it at argument time; the server sets it up
+  before the launcher runs.
+- **The prompt batch** follows the KV type in use: 2048 with any q8_0 KV.
+- **Regular mode on shared memory also checks the host.** It counts the weights, KV cache, input embeddings, compute
+  buffers (192 MiB + context × ubatch × 14 bytes), projector, 2 checkpoints (the window's KV / 128 MiB recurrent
+  state), prompt cache and 512 MiB, against MemAvailable.
+  - The regular-mode prompt cache is 256 MiB (was 1024).
+  - With 14,097 MiB available, Inkling-2-Mini at `-c 131072` gets 76,800 tokens; 32k and 64k are unchanged.
+  - Without `-c`, a model whose weights fit no longer falls back to NVMe mode when 32k does not fit.
+- **Layer-major windows use the KV sizes each ubatch had when it was applied**, as token-major does.
+  - The K/V row lists leave out cells above the ubatch's positions (`llama_kv_rows_slice::p_max`, set while
+    windows run).
+  - Rev 34 used the final state's sizes, with the later ubatches' cells in view but masked. That fixed rev 34's
+    `dst < end` assert, but on the board it gave KL 0.126.
+  - Sandbox: identical to token-major on qwen35moe and a random qwen4exp, with and without `-kvu`; the server case of
+    rev 34 runs and gives the same text. `FLASHNEXT_LM_SKIP=0` turns off the copy skipping (a check for the board).
+- **Test hook:** `FLASHNEXT_TEST_HOST_MIB` (with `FLASHNEXT_TEST_FREE_MIB`).
+- **Not changed:** the elastic cache's growth rule. With the checkpoints and the projector counted, the shrinking
+  should mostly stop; the rev 36 test shows the elastic line of each row.
+
+`fn-rev36-test.sh` (~50 min) runs:
+- Inkling-2-Mini at 32k, 64k and 128k as Studio starts it, plus the kernel log of the last 90 min;
+- Flash-Next quality as Studio starts it (q8_0, 9 checkpoints, the projector if found) on a 9,600-token prompt, also
+  with `--moe-vision off` and with layer-major prompts;
+- balanced;
+- the layer-major KL check, also with `FLASHNEXT_LM_SKIP=0`.
+
+### Rev 35 on the board (fn-rev35-test 2026-12-16 22:19, 32 min)
+
+| row | tok/s (first / 2nd / 3rd) | prompt tok/s | cache MiB | hits |
+|---|---|---|---|---|
+| ink-32k (regular, F16 KV) | 57.08 / 57.13 / failed | 158 / 271 | – | – |
+| ink-64k (regular, q8_0 KV) | 56.65 / 56.64 / 56.58 | 196 / 272 / 277 | – | – |
+| ink-128k (113,664 tokens) | killed while loading (exit 137) | | | |
+| ink-nvme (rev 34's mode) | 10.64 / 22.20 / 23.28 | 20 / 50 / 54 | | |
+| balanced (32k) | 8.52 / 15.50 / 14.63 | 14 / 23 / 24 | 6642 | 92.78% |
+| balanced-128k | 8.20 / 10.55 / 12.61 | 15 / 19 / 20 | 4249 | 90.13% |
+| quality (64k) | 6.91 / 13.50 / 11.83 | 11 / 15 / 17 | 6008 | 91.99% |
+| quality-exact | 4.08 / 4.48 / 5.05 | 11 / 15 / 16 | 6034 | 77.46% |
+| balanced-mtp2 | 7.54 / 10.91 / 8.50 | 14 / 20 / 20 | 4755 | 80.21% |
+| quality-exact-mtp2 | 3.13 / 3.11 / 2.45 | 11 / 13 / 13 | 3860 → 3596 | 59.65% |
+
+- **Inkling-2-Mini:** 57 tok/s in regular mode against 23 in NVMe mode (2.5×). The q8_0 KV at 64k costs nothing
+  measurable.
+- **Flash-Next on b13358:** ms/token from the TSV, against rev 34 (b13235) run 2:
+  - balanced 66.4 (62.5);
+  - quality 79.0 (82.5);
+  - quality-exact 209.9 (218.1).
+
+  The same speed. KL: quality-exact 0.1036, balanced 0.3275 (rev 34: 0.102 / ~0.33).
+- **balanced-128k:** works. The cache was 4,249 vs 6,642 MiB, 86.4 vs 66.4 ms/token (−23% tok/s).
+- **MTP head:** it loads now: the draft shares the target's compute buffers and its KV is q8_0, and nothing ran out
+  of memory. But it is slower:
+  - balanced 103.0 ms/token at 60% acceptance;
+  - quality-exact 359.7 at 90% acceptance.
+
+  Replies were identical to quality-exact. The 2.1 GiB it takes from the expert cache costs more than the drafts
+  save. It stays off.
+- **Layer-major:** KL 0.126 against token-major (see rev 36). 39,924 expert copies, 75,156 skipped.
+
 ## rev 35 — Inkling-2 back in regular mode, contexts above 64k, llama.cpp b13358 (2026-12-16, not yet tested on the board)
 Fixes:
 - **Inkling-2-Mini ran in NVMe mode, at less than half its speed, with the context capped at 32k.**

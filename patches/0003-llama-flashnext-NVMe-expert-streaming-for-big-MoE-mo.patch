@@ -1,4 +1,4 @@
-From f2f6964520f8dc9f94e093925a439e5e4f1bb56a Mon Sep 17 00:00:00 2001
+From 0190550ff23aab1617e4c42c37895bc8df2b3002 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
 Subject: [PATCH 3/4] llama: flashnext NVMe expert streaming for big MoE models
@@ -9,12 +9,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  include/llama.h                 |   32 +
- src/llama-context.cpp           |  444 +++-
+ src/llama-context.cpp           |  446 +++-
  src/llama-context.h             |   25 +
  src/llama-cparams.h             |   21 +
  src/llama-graph.cpp             |  269 ++-
  src/llama-graph.h               |   52 +
- src/llama-kv-cache.h            |   30 +
+ src/llama-kv-cache.cpp          |   18 +-
+ src/llama-kv-cache.h            |   35 +
+ src/llama-kv-cells.h            |    7 +-
  src/llama-memory-hybrid-idx.cpp |   42 +
  src/llama-memory-hybrid-idx.h   |   12 +
  src/llama-memory-hybrid.cpp     |   13 +
@@ -32,7 +34,7 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
  src/models/models.h             |    9 +-
  src/models/qwen35moe.cpp        |   11 +-
  src/models/qwen4exp.cpp         |   50 +-
- 24 files changed, 4243 insertions(+), 1154 deletions(-)
+ 26 files changed, 4272 insertions(+), 1157 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
 index 3fb2bb3cc..d7a1476d4 100644
@@ -85,7 +87,7 @@ index 3fb2bb3cc..d7a1476d4 100644
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d87ca4d95..b0d03240b 100644
+index d87ca4d95..9c1dc2d1e 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -400,6 +400,71 @@ llama_context::llama_context(
@@ -514,13 +516,15 @@ index d87ca4d95..b0d03240b 100644
      };
  }
  
-@@ -3387,14 +3751,52 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3387,14 +3751,54 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          st.ids = ids;
      }
  
 +    // flashnext rev 34, layer-major: the experts this copy already holds from the previous ubatch's graph of the window
 +    std::vector<bool> need = st.used;
-+    if (st.s_keep) {
++    // FLASHNEXT_LM_SKIP=0: copy every used expert in each window graph (a check of the skipping on the board)
++    static const bool lm_skip = [] { const char * e = getenv("FLASHNEXT_LM_SKIP"); return !e || atoi(e) != 0; }();
++    if (st.s_keep && lm_skip) {
 +        copy_experts_info::kept * k = nullptr;
 +        for (auto & kk : st.keep) {
 +            if (kk.src == src) {
@@ -569,7 +573,7 @@ index d87ca4d95..b0d03240b 100644
              last++;
          }
  
-@@ -3406,8 +3808,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3406,8 +3810,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                  e++;
                  continue;
              }
@@ -580,7 +584,7 @@ index d87ca4d95..b0d03240b 100644
              }
              e   += n;
              next = e;
-@@ -3417,15 +3819,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3417,15 +3821,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t offset  = next*expert_size;
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
@@ -599,7 +603,7 @@ index d87ca4d95..b0d03240b 100644
      }
  
      return true;
-@@ -4635,6 +5036,27 @@ llama_context_params llama_context_default_params() {
+@@ -4635,6 +5038,27 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -1209,11 +1213,85 @@ index ce376878e..3b9f1e506 100644
      ggml_tensor * build_rwkv_token_shift_load(
          llm_graph_input_rs * inp,
          const llama_ubatch & ubatch,
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 7acee2363..87c9bc9b6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1359,7 +1359,7 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
+ }
+ 
+ // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
+-static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
++static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type, bool cap_pos = false) {
+     std::vector<llama_kv_rows_slice> res(n_slices);
+ 
+     if (n_slices == 1) {
+@@ -1372,6 +1372,17 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+         }
+     }
+ 
++    if (cap_pos && ubatch.n_tokens > 0) {
++        const uint32_t n_tps = ubatch.n_tokens/n_slices;
++        for (uint32_t s = 0; s < n_slices; ++s) {
++            llama_pos p = ubatch.pos[s*n_tps];
++            for (uint32_t i = 1; i < n_tps; ++i) {
++                p = std::max(p, ubatch.pos[s*n_tps + i]);
++            }
++            res[s].p_max = p;
++        }
++    }
++
+     // the cells below these positions are masked by the SWA for all tokens of the slice
+     // only for SWA types that mask more cells as the token position grows
+     if (n_swa == 0 || (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
+@@ -1931,7 +1942,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+         const auto & cells = v_cells[0];
+         int32_t * data = (int32_t *) attn_mask.rows->data;
+ 
+-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
++        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type, lm_pos_cap), data, n_rows);
+     }
+ 
+     // the mask is left unallocated when the graph only stores K/V without attending
+@@ -3131,6 +3142,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
+ 
+ llama_kv_cache_context::llama_kv_cache_context(
+         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
++    kv->lm_pos_cap = false;
+     n_kv = kv->get_size();
+ 
+     // worst case for graph reservation, only a unified cache splits into per-sequence lists
+@@ -3154,6 +3166,7 @@ llama_kv_cache_context::llama_kv_cache_context(
+         llama_context * lctx,
+         bool do_shift,
+         stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
++    kv->lm_pos_cap = false;
+     if (!do_shift && this->sc_info.empty()) {
+         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
+     }
+@@ -3163,6 +3176,7 @@ llama_kv_cache_context::llama_kv_cache_context(
+         llama_kv_cache * kv,
+         llama_kv_cache::slot_info_vec_t sinfos,
+         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
++    kv->lm_pos_cap = false;
+ }
+ 
+ llama_kv_cache_context::~llama_kv_cache_context() = default;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bf14ad6f2..b5ea39ffb 100644
+index bf14ad6f2..77d98b958 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -425,6 +425,33 @@ public:
+@@ -203,6 +203,9 @@ public:
+     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
+     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+ 
++    // flashnext rev 36: set while layer-major windows run (llama_kv_cache_context::lm_select), cleared by the next context
++    mutable bool lm_pos_cap = false;
++
+     // get views of the current state of the cache
+     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+@@ -425,6 +428,35 @@ public:
      llama_memory_status  get_status() const override;
      const llama_ubatch & get_ubatch() const override;
  
@@ -1235,19 +1313,21 @@ index bf14ad6f2..b5ea39ffb 100644
 +        if (i >= lm_n_kv.size()) {
 +            return false;
 +        }
-+        // the sizes of the final state (all ubatches applied), not those of ubatch i: the kv_rows lists are
-+        // built from the cells as they are now, so ubatch i's list also holds the later ubatches' cells (masked);
-+        // with ubatch i's row count it overflowed (server, unified KV). n_kv likewise, so every listed cell is in view
++        // rev 36: the sizes ubatch i had when it was applied. The kv_rows lists leave out the cells of the later ubatches
++        // (positions above the ubatch's, lm_pos_cap), so they fit these sizes again. Rev 34 used the final state's
++        // sizes instead (all of the batch's cells in view, the later ones masked): exact on lavapipe, but on the board
++        // a KL divergence of 0.126 against token-major prompts (rev 35 test)
 +        i_cur     = i;
-+        n_kv      = lm_n_kv.back();
-+        n_kv_rows = lm_n_kv_rows[i] > 0 ? std::max(lm_n_kv_rows[i], kv->get_n_kv_rows(ubatches[i])) : 0;
++        n_kv      = lm_n_kv[i];
++        n_kv_rows = lm_n_kv_rows[i];
++        kv->lm_pos_cap = true;
 +        return true;
 +    }
 +
      //
      // llama_kv_cache_context specific API
      //
-@@ -508,4 +535,7 @@ private:
+@@ -508,4 +540,7 @@ private:
  
      // see llama_kv_cache::get_n_kv_rows
      uint32_t n_kv_rows = 0;
@@ -1255,6 +1335,31 @@ index bf14ad6f2..b5ea39ffb 100644
 +    std::vector<int32_t>  lm_n_kv;      // flashnext rev 34, layer-major
 +    std::vector<uint32_t> lm_n_kv_rows;
  };
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 1187cc736..5d88b08a9 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -69,6 +69,11 @@ struct llama_kv_rows_slice {
+ 
+     // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
+     llama_pos p_min = -1;
++
++    // flashnext rev 36, layer-major windows: max position of the slice's tokens (-1: no cap). The window graphs run
++    // after every ubatch of the batch has been applied, so the cells of the later ubatches are in the cache already;
++    // the cap keeps them out of the list, which then is the one the ubatch had when it was applied
++    llama_pos p_max = -1;
+ };
+ 
+ // meta information about KV cells that can be part of multiple sequences at the same time
+@@ -480,7 +485,7 @@ public:
+ 
+                 for (uint64_t b = word; b != 0; b &= b - 1) {
+                     const int32_t i = 64*w + ctz64(b);
+-                    if (pos[i] >= pm) {
++                    if (pos[i] >= pm && (slices[s].p_max < 0 || pos[i] <= slices[s].p_max)) {
+                         GGML_ASSERT(dst < end);
+                         *dst++ = i;
+                     }
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
 index 3866d5980..d12a64316 100644
 --- a/src/llama-memory-hybrid-idx.cpp
