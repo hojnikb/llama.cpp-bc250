@@ -5,6 +5,57 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 37 — llama.cpp b13447, NemoChonk-Nano in NVMe mode, the layer-major fix (2026-12-18, not yet tested on the board)
+Rev 36 on the board (fn-rev36-test-20261218-000913, 35 min):
+
+| row | ms/token | tok/s | prompt tok/s | notes |
+|---|---|---|---|---|
+| ink-32k | 17.7 | 56.6 | 273 | regular mode, q8_0 KV, lowest MemAvailable 1600 MiB |
+| ink-64k | 17.7 | 56.5 | 273 | lowest MemAvailable 871 MiB |
+| ink-128k | 17.7 | 56.4 | 274 | context 72,704 (q8_0), no OOM; lowest MemAvailable 770 MiB |
+| studio-quality | 94.9 | 10.5 | 61.9 | vision projector loaded: cache 4,583 MiB |
+| studio-quality-novision | 66.2 | 15.1 | 64.5 | `--moe-vision off`: cache 5,791 MiB |
+| studio-quality-lm1 | 119.1 | 8.4 | 90.5 | layer-major prompts; cache shrank once to 4,041 MiB |
+| balanced (64k) | 63.2 | 15.8 | 23.2 | cache 6,557 MiB (rev 35: 66.4 ms) |
+
+- **Inkling-2-Mini:** no hang and no OOM at any context.
+- **Studio's checkpoints:** lowered to 2. The cache did not shrink in the token-major Studio rows (0 shrinks).
+- **The vision projector** costs Flash-Next a third of its decode speed: 1.2 GiB less cache, 94.9 against 66.2 ms
+  per token. `--moe-vision off` is worth it whenever no images are sent.
+- **Layer-major prompts:** 90.5 tok/s against 61.9 on a ~9,500-token prompt (+46%), but:
+  - the replies differed from token-major (0 of 2 identical);
+  - KL against token-major was 0.126 with the copy skipping, and 0 without it (`FLASHNEXT_LM_SKIP=0`, 99 s against
+    41 s).
+
+Changes:
+- **Fix, layer-major prompts:** the window graphs skip expert copies that a device copy already holds from the previous
+  ubatch's graph. When the compute buffer grew, it was reallocated with the same `ggml_backend_buffer_t` address and
+  the same Vulkan base offset, so the skip check passed on a fresh, zeroed buffer. The kept copies are now also keyed
+  on the buffer size (ggml-alloc only reallocates to grow). `FLASHNEXT_LM_VERIFY=1` reads back every skipped expert
+  and warns if it differs. Sandbox (64-expert test model, 2 MiB cache): KL 0.006–0.036 before, 0 after, for windows of
+  1, 2, 3, 4 and 8 layers; qwen35moe 0 for 1 and 3.
+- **llama.cpp b13447** (89 commits after b13358). Merged with the new upstream code:
+  - the MoE cache: upstream's new features (CPU share within the graph #34267, per-device binding #34911, bank
+    dedup for looped layers #33130) give way to this project's cache, as before;
+  - upstream's `--moe-cache-fit` (#34318) is kept for regular mode and ignored in NVMe mode (logged), where the
+    launcher sizes the cache. On an integrated GPU it counts all host experts against the free memory, so on the BC-250
+    it would change nothing;
+  - the CPU short conv is a template (F32/BF16) upstream now; the fused residual/taps stay F32;
+  - `llama_get_memory_available` and `llama_model_moe_cache_borrow_n_tokens` (0: the cache never borrows the compute
+    buffers) are kept for upstream's callers.
+- **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano; mainline since b13445, #35028), in NVMe mode:
+  - launcher: the recurrent (GDP) layers are out of the KV estimate, the indexer keys are reserved for the attention
+    layers only, the experts stay in the file mapping in NVMe mode (MXFP4 would get a 47.9 GB CPU repack buffer);
+  - the presets apply. Substitution routing works with the router logits the model passes in. The read-ahead applies
+    the next layer's router to that layer's shortcut read of the 3 residual streams. On the test model, 90–96% of the
+    decode misses came from the read-ahead. `FLASHNEXT_NC_EXACT=1` keeps the router's own experts;
+  - layer-major windows carry the 3 streams;
+  - the USB copy works with the two shards (sandbox: 57% of reads from the copy, KL 0);
+  - `nemochonk.jinja` (mainline's template, tools and thinking) is copied into the built folder;
+  - sandbox: AtomicChat's GGUF layout loads (sparse copy); NVMe = regular mode (KL 0); the presets' methods are active.
+- **fn-rev37-test.sh** (fn-bench.sh rev37): one run over everything so far, ~3 h; `FN_PARTS="ink fn long kl nc"`.
+  Long quality-exact replies with and without layer-major prompts must now be identical.
+
 ## rev 36 — fixes from rev 35's board run and the logs of long Studio sessions (2026-12-17, not yet tested on the board)
 From the Studio logs:
 - **The expert cache shrank during long chats and never grew back.**

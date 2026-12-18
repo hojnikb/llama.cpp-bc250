@@ -119,6 +119,8 @@ for f in llama-server llama-cli llama-bench llama-perplexity llama-fn-dump; do
 done
 cp -a "$build"/bin/lib*.so* "$out/" 2>/dev/null || true
 cp -a "$here"/scripts/* "$out/"
+# NemoChonk: the template with tools and thinking (AtomicChat's GGUF carries a text-only one)
+cp -a "$src/models/templates/mistralai-NemoChonk.jinja" "$out/nemochonk.jinja" 2>/dev/null || true
 cp -a "$here/README.md" "$out/README.md"
 cp -a "$here/docs/technical.md" "$out/TECHNICAL.md" 2>/dev/null || true
 {

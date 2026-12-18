@@ -694,6 +694,38 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 37: the layer-major stale copies, b13447, NemoChonk
+
+**The stale copies.** In layer-major prompts, the ubatches of one window run one after another through graphs of
+the same layers. `sched_copy_experts` keeps, per host expert tensor, which experts its device copy already holds
+(`copy_experts.keep`), and skips copying them again. A kept entry was valid while the copy had the same `data`
+pointer and the same `ggml_backend_buffer_t`. When the compute buffer grew in the middle of a window (the attention
+of later ubatches sees more cells), ggml-alloc freed it and allocated a larger one. The new buffer object got the
+address of the freed one, and Vulkan buffers all start at the same fake base (0x1000), so the check passed and the
+experts in the new, zeroed buffer were skipped. On the board (rev 36): KL 0.126 against token-major prompts, 0 with
+`FLASHNEXT_LM_SKIP=0`. In the sandbox, `FLASHNEXT_LM_VERIFY=1` (read back every skipped expert, compare with the
+host copy) found them: all in the last window, right after the buffer grew from 104,989,456 to 107,151,360 bytes.
+The kept entries are now also keyed on the buffer size; ggml-alloc only reallocates to grow, so a new buffer always
+has another size.
+
+**b13447.** The MoE cache upstream gained a CPU share computed within the graph, per-device binding and bank dedup
+for looped layers. This project's cache replaces it, as before; upstream callers keep `llama_get_memory_available`
+and get 0 from `llama_model_moe_cache_borrow_n_tokens`. `--moe-cache-fit` stays for regular mode and is ignored in
+NVMe mode. On an iGPU it subtracts all host weights from the device's free memory, so for Flash-Next or NemoChonk on
+the BC-250 the room is negative and it changes nothing.
+
+**NemoChonk.** 40 blocks: 32 GDP (Gated DeltaProduct, 3 Householder steps) linear-attention layers, 8 NoPE MQA layers
+with a DSA indexer (top-2048), 28 latent MoE layers (512 experts, top-10, latent 768, normalized sigmoid with a
+score-space bias, x3.16), 4 dense FFN layers, and a 3-stream wide residual. The routed experts read a "shortcut": a
+read of the streams at the start of the block, before the mixer. So the MoE input of a layer is not the router's input.
+- Substitution routing reads the candidates from the router logits the model passes in (`probs_in`).
+- The read-ahead applies layer il+1's router to `read(hc_moe_read[il+1], ffn_pre_exp_norm[il+1])` of the streams as
+  they are at layer il's experts (after its attention write). Only layer il's FFN write and layer il+1's attention
+  write are missing from it. The random test model served 90-96% of its decode misses from the read-ahead.
+- Layer-major windows carry the 3 streams (F32, 3 x n_embd per token).
+- The launcher keeps the experts in the mapping (`no_extra_bufts`): MXFP4 would get a CPU repack buffer of the whole
+  expert set.
+
 ### Rev 36: memory in long Studio sessions, Inkling-2 on the host side, layer-major KV views
 
 **What Studio adds.** Studio passes `--ctx-checkpoints 9` (`resolve_ctx_checkpoints` in its
