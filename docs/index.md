@@ -20,7 +20,8 @@ memory, which would normally end the conversation. Here, the routed experts stay
 NVMe drive and get called up through a GPU expert cache when a token needs them, the way
 a small restaurant keeps the popular dishes warm and the rest in the freezer.
 Everything else runs on the GPU. Other MoE models of the Qwen 3.5–4 family work the same
-way.
+way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main target for speed work.
+[Which models](#which-models) lists what runs and how.
 
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
@@ -41,6 +42,31 @@ model that actually fits, it is plain upstream llama.cpp and minds its own busin
 >
 > `scripts/fn-rev38.1-test.sh` measures each change against the rev 38 way and tries read-ahead in quality
 > (`--moe-read-ahead 2/4`), more of it in balanced and ubatch 1024 (~2.5 hours; `FN_PARTS="nc"` alone ~1.7 hours).
+
+## Which models
+
+The build is llama.cpp **b13539**, so it loads everything mainline loads. What the patches do depends on whether the
+model fits in the board's memory:
+
+| model | mode | status |
+|---|---|---|
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board: 11.3 tok/s balanced, 6.8 quality (rev 37); rev 38.1's speedups are not yet measured. [Details](#nemochonk-nano-mistral-5-nano) |
+| **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
+| Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
+| **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
+| **Muse-Glimmer-1.5-30B** (`muse-glimmer`, dense) | regular | Plain mainline (11.8 GiB at IQ3_XXS). New in b13539: images *and video* through its mmproj (`--mmproj`, projector type `muse-glimmer-1.5`, upstream #35153). Not measured with this build |
+| Qwen3.8-27B and other dense models that fit | regular | Plain mainline; the patches leave them alone |
+
+NVMe mode switches on by itself (`--nvme-mode auto`) for any MoE model whose routed experts don't fit in memory, as
+long as its experts are stored in the usual per-layer expert tensors. Layer-major prompts (`--moe-layer-major`) are
+implemented for `qwen4exp`, `qwen35`, `qwen35moe` and `nemochonk`.
+
+New in b13539 for NemoChonk:
+- **Recurrent rollback** (#35206), which speculative decoding needs for its linear-attention layers.
+- **Built-in MTP drafting** (#35052). It needs a separate MTP GGUF exported by upstream's converter (`--mtp`; the
+  published GGUFs don't include one). It is not used by the presets and has not been tested in NVMe mode. On
+  Flash-Next, MTP drafts made NVMe decoding slower (3.3 vs 4.7 tok/s), because each step reads the experts of two
+  tokens.
 
 ## Results on the board
 
@@ -176,7 +202,7 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 ### NemoChonk-Nano (Mistral 5 Nano)
 
 **NemoChonk-Nano-95B-A7B-Preview** (95B total, 7B active, 512 experts, top-10, MXFP4 experts) is supported by mainline
-llama.cpp since b13445. Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
+llama.cpp since b13445 (this build: b13539). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
 Use [AtomicChat's GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF), variant MXFP4_MOE
 (two shards, 53.4 GB), and open the first shard:
 
