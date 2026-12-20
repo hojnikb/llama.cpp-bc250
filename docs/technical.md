@@ -694,6 +694,37 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 38: memory on b13447, NemoChonk's KV estimate, server slots
+
+**What ran out.** On the board, rev 37's Flash-Next balanced, fast and balanced-replay rows were stopped by the test's
+700 MiB watchdog during their first request. Rev 36 had 972 MiB left at the same point. b13447's compute buffers are
+larger: GPU 1,335 → 1,447 MiB and host 133 → 153 MiB at batch 2048 and 32k. The NVMe reserve is now 2,816 MiB (was 2,560).
+
+**NemoChonk's KV estimate.** The launcher reads per-layer arrays such as `head_count_kv` as their largest entry, and
+learns about layers without a KV cache from `<arch>.attention.recurrent_layers`. Mainline's NemoChonk GGUFs have no
+such key; they mark the GDP layers with `head_count_kv` 0. So the KV and the indexer keys were counted for 40 layers
+instead of 8, and the board run left 1.6–2.3 GiB unused. Layers with `head_count_kv` 0 now count as recurrent when that
+key is missing.
+
+**Server slots.** `llama-server` without `--parallel` opens 4 slots with a unified KV cache. A vision projector keeps it
+at 1, which is why Flash-Next in Studio always had one. NemoChonk, which Studio starts without a projector, got 4. Each
+slot keeps its own context checkpoints and recurrent state (RS buffer 217 MiB instead of 54). Studio's side requests
+then ran in other slots, re-read their prompts through the expert cache, and batched several tokens per ubatch, where
+substitution routing does not apply. In NVMe mode the launcher now sets 1 slot when the count was left to auto. The
+server records that before it applies its own auto value (`params.flashnext.parallel_auto`).
+
+**Layer-major windows.** With `ggml_backend_sched_set_keep_host_copies`, the device copies of host experts are inputs
+and outputs of the window graphs, so ggml-alloc never reuses them within a window. A window of N layers therefore holds
+the copies of N layers at once. Flash-Next with 4-layer windows went down to 448 MiB free (rev 34's 2-layer windows:
+628). The windows are now one layer wide (`FLASHNEXT_LAYER_MAJOR_WIDE=1` keeps N). The elastic cache can only shrink in
+`begin_compute`, and one layer-major `llama_decode` call takes the whole logical batch (~70 s for 8,192 tokens), so
+layer-major prompts keep 384 MiB more free.
+
+**Staging.** `sched_copy_experts` uploads each run of consecutive uncached experts as one piece. `run_uploads` sized the
+pinned staging buffer for the largest piece, and `get_staging` grew it by doubling. With NemoChonk's 3.2 MiB experts,
+a prompt run of a few hundred could take the buffer far past 256 MiB, and it never shrank. Pieces are now at most
+64 MiB, the doubling stops at 256 MiB, and the growth is logged at info level.
+
 ### Rev 37: the layer-major stale copies, b13447, NemoChonk
 
 **The stale copies.** In layer-major prompts, the ubatches of one window run one after another through graphs of

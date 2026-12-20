@@ -5,7 +5,60 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 37 — llama.cpp b13447, NemoChonk-Nano in NVMe mode, the layer-major fix (2026-12-18, not yet tested on the board)
+## rev 38 — memory fixes from rev 37's board run and Studio logs (2026-12-20, not yet tested on the board)
+Rev 37 on the board (fn-rev37-test-20261218-091308, 110 min):
+
+| row | tok/s | prompt tok/s | notes |
+|---|---|---|---|
+| ink-32k / ink-128k | 57.8 / 56.5 | 270 | 128k → 75,776 tokens; lowest MemAvailable 1100 / 756 MiB |
+| Flash-Next balanced, fast, balanced-replay | killed | | the watchdog stopped them at 688–699 MiB free during the first request |
+| quality / quality-exact | 10.3 / 4.7 | 15.8 / 15.3 | lowest 1010 / 939 MiB |
+| balanced-warm | 13.2 | 23.8 | one cache shrink, lowest 705 MiB |
+| balanced-mirror (USB copy) | 16.0 | 27.9 | 62.5 ms per token |
+| quality-exact-mtp2 | 3.3 | | 73% of the drafts accepted, replies identical; slower than without (4.7) |
+| studio-quality / -novision | 10.6 / 12.0 | 62 | |
+| long-exact / long-exact-lm1 | 5.3 / killed | 59.9 | layer-major went down to 698 MiB free |
+| NemoChonk balanced / mirror / fast | 11.3 / 13.0 / 9.4 | 16.6 / 20.3 / 21.3 | AtomicChat MXFP4_MOE; lowest 1600–1700 MiB |
+| NemoChonk quality / quality-exact / exact | 6.8 / 3.7 / 2.35 | 11.5 | lowest 2100–2300 MiB |
+| NemoChonk long (~9,500 tokens) | 4.3 | 53.6 | long-lm1 killed at 623 MiB |
+
+- **Layer-major KL against token-major: 0** (−0.000011; rev 36: 0.126). The stale-copy fix works. 4-layer windows were
+  killed at 448 MiB free.
+- **KL against the full model:** quality-exact 0.104, quality 0.206, balanced 0.319 (as on b13358).
+- **NemoChonk:** 3 of 3 smoke answers right. KL against the router's own experts: quality-exact 0.035, quality 0.082,
+  balanced 0.199. Its layer-major KL run was killed by the perplexity tool's logits (262,144 × 4 bytes a token).
+- **The GPU governor was left in performance mode** at the end: a server killed with SIGKILL cannot switch its boost off.
+
+Studio logs (2026-12-18/19, NemoChonk unsloth UD-Q4_K_XL with the USB copy):
+- **Studio's NemoChonk launches had 4 server slots.** The server's auto mode opens 4 with a unified KV cache; Flash-Next
+  had 1 only because of its vision projector. Each slot kept its own checkpoints and recurrent state (RS buffer 217 MiB
+  instead of 54), and Studio's side requests ran in other slots. A 7-hour 64k quality session went down to 398 MiB free,
+  and the cache shrank from 2,792 to 1,960 MiB. Decoding: 5.2–7.0 tok/s; a 47k-token prompt went in at 52 tok/s.
+- **Short sessions:** quality 32k about 6.6 tok/s (cache 4,245 MiB), balanced 32k about 10 tok/s (3,956 MiB; the
+  read-ahead served 87% of the misses, and 91% of what it read was used). Prompts 41–55 tok/s.
+- **The expert cache was small** because the launcher counted NemoChonk's KV for all 40 layers (see below), and because
+  Studio started with 9.7–12.3 GiB available.
+
+Changes:
+- **NemoChonk's KV estimate:** layers with `head_count_kv` 0 have no KV cache. Mainline's GGUFs have no
+  `recurrent_layers` key, so all 40 layers were counted instead of 8: 544 MiB too much at 32k, 1.1 GiB at 64k. Sandbox
+  plan with the board's memory: 32k 5,949 → 6,237 MiB, 64k 4,565 → 5,653 MiB.
+- **One server slot in NVMe mode** when `--parallel` is not given (logged). More slots given with `--parallel` add
+  3 × 128 MiB each to the reserve.
+- **NVMe reserve +256 MiB** for b13447's larger compute buffers (GPU 1,335 → 1,447 MiB, host 133 → 153 MiB at batch
+  2048 and 32k, Flash-Next). Flash-Next's cache is 256 MiB smaller at every preset.
+- **Layer-major prompts:** one-layer windows (`FLASHNEXT_LAYER_MAJOR_WIDE=1` keeps N), because a window keeps the
+  expert copies of all its layers. While it is on, the reserve is 384 MiB larger: the elastic cache can only shrink
+  between decode calls, and one layer-major call takes the whole batch.
+- **Expert uploads** go in pieces of at most 64 MiB, and the pinned staging buffer stops doubling at 256 MiB. Before,
+  a run of hundreds of consecutive experts (NemoChonk: 3.2 MiB each) could grow it to the whole run. Its growth is now
+  logged.
+- **fn-rev38-test.sh** (fn-bench.sh rev38, = rev37 with fixes):
+  - the GPU governor is switched back after every row and KL run if a killed process left it pinned;
+  - NemoChonk's KL runs keep 768 MiB free (1,536 MiB for the layer-major pair) for the perplexity tool's logits;
+  - the 4-layer-window KL row is gone.
+
+## rev 37 — llama.cpp b13447, NemoChonk-Nano in NVMe mode, the layer-major fix (2026-12-18, board results in rev 38)
 Rev 36 on the board (fn-rev36-test-20261218-000913, 35 min):
 
 | row | ms/token | tok/s | prompt tok/s | notes |

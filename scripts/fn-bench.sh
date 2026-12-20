@@ -2,7 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
-#   ./fn-bench.sh rev37 MODEL.gguf         # rev 37: everything so far on llama.cpp b13447: Inkling-2, Flash-Next, NemoChonk, KL (~3 h; FN_PARTS)
+#   ./fn-bench.sh rev38 MODEL.gguf         # rev 38 (= rev37 mode): everything so far: Inkling-2, Flash-Next, NemoChonk, KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev30 MODEL.gguf         # rev 30: the new presets (B = 1, q8_0 KV), quality-exact, the fitted predictor, mirror + routing, ub 4096, KL (~90 min)
 #   ./fn-bench.sh rev29 MODEL.gguf         # rev 29: substitution cache-aware routing (--moe-route-bias), q8_0 KV, ubatch 4096, KL (~75 min)
 #   FN_MIRROR=DIR ./fn-bench.sh rev28 MODEL.gguf  # rev 28: a second drive (--moe-mirror): disk test, copy check, decode rows (~50 min)
@@ -21,7 +21,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -197,6 +197,7 @@ PY
         exit 3
     fi
     server_pid=
+    gov_unpin
     # rev 28: the copy on the second drive
     { grep -hE "flashnext mirror" "$out.$label.log" 2>/dev/null || true; } | sed 's/^[0-9. ]*[IW] [a-z_]*: /    /' | tail -n 4 || true
     # rev 26: the GPU boost's state
@@ -240,6 +241,7 @@ kld_run() { # label, env and llama-perplexity args... (env as VAR=value before t
     local t0=$SECONDS
     env "${envs[@]}" timeout -k 30 "${FN_KLD_TIMEOUT_S:-2400}" "$here/llama-perplexity" -m "$model" --nvme-mode on --nvme-ubatch 1 -f "$here/fn-kld-text.txt" \
         -c "${FN_KLD_CTX:-512}" --chunks "${FN_KLD_CHUNKS:-2}" -lv 4 "$@" > "$out.kld-$label.log" 2>&1 || true
+    gov_unpin > /dev/null
     echo "    $label: $(( SECONDS - t0 )) s, ${envs[*]:-} $*" | sed "s|$out|OUT|g"
 }
 
@@ -351,6 +353,15 @@ same_text() { # label-a label-b
     if [ $n = 0 ]; then echo "#   $1 vs $2: no replies to compare"
     elif [ $same = $n ]; then echo "#   $1 vs $2: the replies are identical ($n of $n)"
     else echo "#   $1 vs $2: the replies DIFFER ($same of $n identical)"; fi
+}
+
+# rev 38: a server killed by the watchdog (SIGKILL) cannot hand the GPU back to the governor: its boost leaves the
+# performance mode on, and the rows after it ran pinned at 2000 MHz (rev 37's run ended with "pinned true")
+gov_unpin() {
+    if [ "$(fn_gov_get Enabled)" = true ]; then
+        fn_gpu_unfix
+        echo "# the GPU governor was left in performance mode (a killed process?): switched back"
+    fi
 }
 
 case "$mode" in
@@ -481,8 +492,8 @@ rev32)
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
-rev37)
-    # rev 37 (llama.cpp b13447): one run over everything so far. FN_PARTS="ink fn long kl nc" picks the parts (default all):
+rev37|rev38)
+    # rev 37 (llama.cpp b13447), rev 38: one run over everything so far. FN_PARTS="ink fn long kl nc" picks the parts (default all):
     #   ink:  Inkling-2-Mini as Studio starts it (regular mode) at 32k and 128k
     #   fn:   Flash-Next presets (balanced, fast, quality, quality-exact), warm start, GPU replay, the USB copy, MTP head
     #   long: Studio's quality launch on a ~9,600-token prompt with and without the vision projector, and quality-exact
@@ -595,7 +606,7 @@ except Exception as ex:
         echo "# layer-major prompts must not change the output (quality-exact has no routing by cache contents)"
         same_text long-exact long-exact-lm1
     fi
-    echo "# summary (ms/token from the TSV, runs 1 and 2; rev 36: balanced 63.2, studio-quality 94.9, novision 66.2, lm1 prompts 90.5 tok/s)"
+    echo "# summary (ms/token from the TSV, runs 1 and 2; rev 37: quality 97.4, quality-exact 213, balanced-mirror 62.5, studio-quality 94.5; balanced, fast, replay and lm1 were killed at 700 MiB free)"
     rows=(ink-32k ink-128k balanced fast quality quality-exact balanced-warm balanced-replay balanced-mirror quality-exact-mtp2
           studio-quality studio-quality-novision long-exact long-exact-lm1)
     rev32_summary "${rows[@]}" || true
@@ -613,15 +624,14 @@ except Exception as ex:
             echo "    (rev 35 board: quality-exact 0.1036, balanced 0.3275)"
         fi
         rm -f "$kl_base"
-        echo "# layer-major prompts against token-major: 2 x 1024 tokens, ubatches of 256 (rev 36: lm1 0.126, lm1-noskip 0)"
+        echo "# layer-major prompts against token-major: 2 x 1024 tokens, ubatches of 256 (rev 36: lm1 0.126; rev 37: 0)"
         lm_base="$out.kld-lmbase.bin"
         lmr=FLASHNEXT_HOST_RESERVE_MIB=${FN_LM_RESERVE_MIB:-1024}
         kld_run lm-off "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
         if [ -s "$lm_base" ]; then
             kld_run lm1 "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
-            kld_run lm4 "$lmr" --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 4 --kl-divergence-base "$lm_base" --kl-divergence
-            kld_table lm1 lm4 || true
-            for l in lm1 lm4; do
+            kld_table lm1 || true
+            for l in lm1; do
                 echo "    $l: $( { grep -h "flashnext layer-major: [0-9]" "$out.kld-$l.log" || true; } | tail -n 1 | sed 's/.*flashnext layer-major: //')"
             done
         fi
@@ -650,18 +660,21 @@ except Exception as ex:
         if part kl && [ -x "$here/llama-perplexity" ]; then
             echo "# NemoChonk KL divergence against its exact run (router's own experts), 2 x 512 tokens, one token at a time"
             kl_base="$out.kld-nc-ref.bin"
-            kld_run nc-ref FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+            # the perplexity tool keeps the logits of every token: 262,144 x 4 bytes each (512 MiB at -c 512, 1 GiB at 1024)
+            ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+            kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
             if [ -s "$kl_base" ]; then
                 for p in quality-exact quality balanced; do
-                    kld_run "nc-$p" --moe-preset "$p" -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                    kld_run "nc-$p" "$ncr" --moe-preset "$p" -b 512 --kl-divergence-base "$kl_base" --kl-divergence
                 done
                 kld_table nc-quality-exact nc-quality nc-balanced || true
             fi
             rm -f "$kl_base"
             lm_base="$out.kld-nc-lmbase.bin"
-            kld_run nc-lm-off FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
+            nclr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_LM_RESERVE_MIB:-1536}
+            kld_run nc-lm-off "$nclr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --kl-divergence-base "$lm_base"
             if [ -s "$lm_base" ]; then
-                kld_run nc-lm1 FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
+                kld_run nc-lm1 "$nclr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -c 1024 -b 1024 --nvme-ubatch 256 --moe-layer-major 1 --kl-divergence-base "$lm_base" --kl-divergence
                 kld_table nc-lm1 || true
             fi
             rm -f "$lm_base"
