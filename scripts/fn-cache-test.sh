@@ -47,7 +47,7 @@ if [ "$avail" -lt 13000 ]; then
 fi
 d=$(fn_gpu_dir)
 if [ -n "$d" ]; then
-    say "  GPU clock now: $(sed -n 's/^[0-9]*: *\([0-9]*\)[Mm]hz.*\*.*/\1/p' "$d/pp_dpm_sclk" 2>/dev/null | head -1) MHz ($(case "$bench_mode" in rev2[6-9]*|rev3[0-9]*) true;; *) false;; esac && echo "leave the governor in charge, do not pin" || echo "pin it for comparable numbers"))"
+    say "  GPU clock now: $(sed -n 's/^[0-9]*: *\([0-9]*\)[Mm]hz.*\*.*/\1/p' "$d/pp_dpm_sclk" 2>/dev/null | head -1) MHz ($(case "$bench_mode" in rev2[6-9]*|rev3[0-9]*|rev4[0-9]*) true;; *) false;; esac && echo "leave the governor in charge, do not pin" || echo "pin it for comparable numbers"))"
 fi
 say "  free during the run is logged in $name.mem; the watchdog kills a llama process below ${FN_MIN_FREE_MIB:-700} MiB"
 fn_watchdog "$here" "$here/$name.watchdog"

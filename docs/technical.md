@@ -694,6 +694,54 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 39: what rev 38.1's board run settled
+
+**Measuring.** With substitution routing the cache contents steer the reply, and the cache size is planned from the
+memory free at start, so two server rows of the same preset give different replies (rev 38.1: balanced against
+balanced-noreuse, 0 of 2 identical) and different expert traffic: per-row speed moves by about ±10%. The KL runs
+decode the same 2 × 512 tokens one at a time and are the speed comparison now (`kld_speed` in fn-bench.sh). The
+rev 38.1 rows also ran without the USB copy: fn-bench.sh exports `LLAMA_ARG_MOE_MIRROR=off` so that only the rows
+named -mirror read it, and none of the new rows did. The rev39 mode sets `auto` when a copy exists.
+
+**Read-ahead per preset (NemoChonk, fixed text).**
+
+| preset | read-ahead 0 | read-ahead 2 | 4 |
+|---|---|---|---|
+| quality-exact | 317.4 ms, KL 0.0350 | 310.5 ms, KL 0.0350 (same output), 97% used | |
+| quality | 172.4 ms, KL 0.0803 | 161.0 ms, KL 0.0733, 98% used | (server) slower, 92% used |
+| balanced | | 99.2 ms, KL 0.199 (the default) | 129.5 ms, 59% used |
+
+In quality the KL improves because an expert that was guessed is "resident or in flight" for substitution routing, so
+fewer router picks get replaced (displaced weight 15.5% → 13.1%). On Flash-Next the same change was slower (rev 38.1:
+120.4 → 130.5 ms, 77% of the guesses used), so the default is per architecture: `common_flashnext_apply` sets 2 for
+`nemochonk` when the preset has none and `--moe-read-ahead` was not given. `fast` gets it too (output-neutral there:
+fast does no substitution).
+
+**Sampling cost.** The rows with Studio's sampling spend 13.0 ms between tokens against 7.2 greedy; LLAMA_TOP_P_FULL_SORT
+made no difference (12.9), so real NemoChonk logits rarely need more than the first 256 tokens and the cost is the
+passes over the vocabulary. Rev 38's top-p made five: softmax (max, exp + sum, normalize), then the bucket sort's
+histogram pass and its scatter pass, plus the sort of the top bucket(s). Rev 39 for more than 1024 candidates:
+1. max logit;
+2. `e = exp(l − max)` into `.p`, the sum, and per bucket (256 buckets of 1/8 logit below the max; everything 32 or more
+   below shares the last) the summed `e` and the count;
+3. walk the buckets down until their mass reaches `p · sum` (and `min_keep` tokens): every token in those buckets can
+   be in the kept set and no other can; gather them, normalizing their `p`;
+4. sort the gathered tokens by logit and cut at the cumulative p.
+`-inf` logits land in the last bucket; a non-finite maximum falls back to the old code. Should float rounding leave
+the sum short of p inside the gathered set, all of it is kept. Check against rev 38's code on 400 random cases
+(vocabularies 1500–262,144, p 0.5–0.999, masked tokens): identical kept sets in 399, the other one token longer at a
+92,572-token cut. Sandbox CPU (fn-tools sbench, Studio's chain): 3.6 → 2.0 ms when the head holds the mass, 18 → 4 ms
+for flat logits.
+
+**Left as they are.**
+- Memory: balanced left 1.6–1.7 GiB free in the short rows, quality 1.1–1.2, but the long-prompt row went to 960 MiB,
+  so the reserve stays.
+- ubatch 2048: balanced at 1024 was slower (91.6 vs 84.1 ms); quality at 1024 was faster in its server row (126.6 vs
+  157.6) with more memory left free (1651 vs 1183 MiB), but that row's replies are not comparable; prompts lose up to
+  45% at 1024 (rev 32, Flash-Next).
+- Command buffer reuse: −6 ms between layers, about −3% overall on NemoChonk, +3% on Flash-Next (the reads overlap less
+  with recording, as rev 32 saw).
+
 ### Rev 38.1: b13539, NemoChonk's decode time
 
 **Where a NemoChonk token goes** (rev 38's Studio logs, the "decode per token" line): balanced 95.4 ms = 57.4 waiting

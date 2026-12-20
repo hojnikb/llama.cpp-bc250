@@ -5,6 +5,74 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 39 — rev 38.1's board results: read-ahead in every NemoChonk preset, faster top-p (2026-12-20, not yet tested on the board)
+Rev 38.1 board run (fn-rev381-test-20261220-201520, 102 min, unsloth UD-Q4_K_XL). **The rows ran without the USB copy:**
+fn-bench.sh sets `--moe-mirror off` unless a row asks for the copy, and the rev 38.1 rows did not. The server rows'
+replies differ from run to run (substitution routing), which moves their speed by ±10%; the KL runs decode the same
+2 × 512 tokens every time and are the better comparison.
+
+NemoChonk, server rows (ms a token over the warm-up and two requests):
+
+| row | ms/token | I/O | between layers | between tokens | hit rate | lowest MemAvailable |
+|---|---|---|---|---|---|---|
+| balanced | 84.1 | 54.0 | 20.5 | 7.2 | 89.6% | 1718 |
+| balanced, rev 38 read-ahead (-pfold) | 91.7 | 62.0 | 20.2 | 7.0 | 89.1% | 1624 |
+| balanced, no command buffer reuse | 87.2 | 51.6 | 26.6 | 7.2 | 89.5% | 1582 |
+| balanced, read-ahead 4 | 98.3 | 67.6 | 21.0 | 7.2 | 87.2% | 1582 |
+| balanced, ubatch 1024 | 91.6 | 61.5 | 20.5 | 7.2 | 89.6% | 1579 |
+| balanced, Studio sampling / old top-p | 89.3 / 93.6 | | | 13.0 / 12.9 | | |
+| quality | 157.6 | 126.6 | 21.3 | 7.2 | 85.1% | 1183 |
+| quality, read-ahead 2 / 2 rev 38 / 4 | 143.7 / 145.0 / 163.8 | 111.8 | 22.2 | 7.1 | 86.1% | 1138 |
+| quality, ubatch 1024 | 126.6 | 96.6 | 20.4 | 7.1 | 88.5% | 1651 |
+| quality-exact / read-ahead 2 | 260.3 / 257.1 | 227.4 / 222.7 | | | 72.7% | 1189 / 1033 |
+| fast | 122.1 | 93.2 | 19.4 | 7.2 | | 1610 |
+| long prompt (quality-exact, 32k) | 269.9; prompt 52–55 tok/s | | | | | 960 |
+
+NemoChonk, fixed text (2 × 512 tokens one at a time; KL against the exact run):
+
+| run | ms/token | hit rate | KL | same top token |
+|---|---|---|---|---|
+| exact (router's own experts) | 481.9 | 62.6% | 0 | |
+| quality-exact / read-ahead 2 | 317.4 / 310.5 | 66.1% | 0.0350 / 0.0350 (identical) | 91.4% |
+| quality / read-ahead 2 | 172.4 / **161.0** | 83.9 / 83.1% | 0.0803 / **0.0733** | 85.7 / 87.5% |
+| balanced / read-ahead 4 | 99.2 / 129.5 | 85.6 / 82.2% | 0.199 / 0.183 | 81.0 / 82.0% |
+
+Flash-Next (server rows): balanced 85.8 (-pfold 82.0, -noreuse 83.5), quality 120.4 (read-ahead 2: 130.5), quality-exact
+259.1, fast 96.9 ms. KL quality-exact 0.107, quality 0.208, balanced 0.344.
+
+Findings:
+- **Read-ahead in quality is a win for NemoChonk:** 6.6% faster on the fixed text and closer to the exact output (KL
+  0.080 → 0.073, because a guessed expert is already there and need not be substituted); 98% of what it read was used.
+  It stays off for Flash-Next quality (77% used, slower).
+- quality-exact with read-ahead: the same output, 2% faster.
+- Read-ahead 4 is worse in balanced and quality (59–92% used, the disk is busy with wrong guesses).
+- **Rev 38.1's read-ahead** (4 threads in chunks): balanced −8% against rev 38's (84.1 vs 91.7 ms), quality equal. Its
+  second half, reading from the USB copy, was not tested (no copy in any row).
+- Command buffer reuse: between layers −6 ms (26.6 → 20.5), but the reads overlap less with recording, so the net is
+  −3% for NemoChonk and +3% for Flash-Next (as rev 32 found). Kept on (upstream's default).
+- ubatch 1024: balanced slower; quality faster in the server rows but its replies differ, so no default change.
+- **Studio's sampling costs ~6 ms a token** (between tokens 13.0 vs 7.2 greedy), and rev 38.1's top-p change did not
+  help: real NemoChonk logits mostly put 95% of the mass in the first 256 tokens, so the cost is the passes over all
+  262,144 tokens, not the full sort.
+- `fast` is slower than `balanced` for NemoChonk (122 vs 84 ms; rev 37: 9.4 vs 11.3 tok/s): it has no read-ahead.
+- The lowest MemAvailable was 1.6–1.7 GiB in balanced and 1.1–1.2 GiB in quality, 960 MiB with the long prompt.
+
+Changes:
+- **NemoChonk: read-ahead 2 in every preset** (quality, quality-exact and fast had none). `--moe-read-ahead 0` restores
+  rev 38.1. Flash-Next is unchanged.
+- **Top-p in three passes** for large vocabularies: softmax, a histogram of the probability mass over 256 logit buckets
+  and the gather of the tokens the cut can reach are fused; only those are sorted. Sandbox CPU with Studio's settings:
+  3.6 → 2.0 ms on confident tokens, 18 → 4 ms on flat ones; the kept tokens are identical to the old code in 399 of
+  400 random cases (the other differs by one token at a 92k-token cut, float rounding). `LLAMA_TOP_P_FULL_SORT=1`
+  restores rev 38's code.
+- **fn-rev39-test.sh** (fn-bench.sh rev39, ~2 h): NemoChonk only. The rows read the USB copy when there
+  is one, as Studio does. Server rows with a warm-up and 3 timed requests (`FN_BENCH_RUNS`): balanced (also
+  `-nomirror` and `-pfold`), quality (also `-ra0`), quality-exact, fast, Studio sampling with the new and old top-p, a long
+  prompt. Fixed-text runs for KL and speed: exact, quality-exact, quality (± read-ahead), balanced (`-pfold`,
+  `-nomirror`). `FN_PARTS="speed kl"`.
+- Not changed: the memory plan (the 1.6 GiB left in balanced falls to 960 MiB with a long prompt), ubatch, command
+  buffer reuse.
+
 ## rev 38.1 — llama.cpp b13539, NemoChonk-Nano decode speed (2026-12-20, not yet tested on the board)
 Rev 38 was not run on the board; rev 38.1 replaces it as the build to test. Its changes go after NemoChonk's decode
 time as rev 38's Studio logs split it (unsloth UD-Q4_K_XL, USB copy found):

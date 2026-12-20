@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev39 MODEL.gguf         # rev 39: NemoChonk-Nano only: speed rows with the USB copy, fixed-text speed and KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev381 MODEL.gguf        # rev 38.1: NemoChonk speed (read-ahead, fused kernels, reuse, sampling), Flash-Next, Inkling, KL (~2.5 h; FN_PARTS)
 #   ./fn-bench.sh rev38 MODEL.gguf         # rev 38 (= rev37 mode): everything so far: Inkling-2, Flash-Next, NemoChonk, KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev30 MODEL.gguf         # rev 30: the new presets (B = 1, q8_0 KV), quality-exact, the fitted predictor, mirror + routing, ub 4096, KL (~90 min)
@@ -22,7 +23,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -135,8 +136,10 @@ server_run() { # label, server args... -> one TSV row
         bash -c "$FN_ROW_HOOK" > "$out.$label.hook" 2>&1 &
         hook_pid=$!
     fi
-    local res stuck=
-    for run in warm 1 2; do
+    local res stuck= runs="warm 1 2"
+    # rev 39: FN_BENCH_RUNS=3 adds a third timed request (the replies differ from run to run, so more of them help)
+    [ "${FN_BENCH_RUNS:-2}" -ge 3 ] && runs="warm 1 2 3"
+    for run in $runs; do
         seed=$((seed + 1))
         prompt=$(make_prompt "${FN_PROMPT_SENTENCES:-24}" "$seed")
         # a hung server must not stall the whole run (rev 21: balanced-cache+1024 waited forever)
@@ -184,7 +187,7 @@ except Exception as e:
     python3 - "$out.$label" <<'PY' || true
 import sys, os
 res = []
-for run in ("warm", "1", "2"):
+for run in ("warm", "1", "2", "3"):
     f = f"{sys.argv[1]}.{run}.txt"
     if not os.path.exists(f):
         continue
@@ -316,6 +319,19 @@ cpu_perf_row() { # label, server args...
 }
 
 # rev 32: decode ms per token, prompt speed, where the time goes and the replay counts of rows
+kld_speed() { # labels...: decode time per token of KL runs (a fixed text, one token at a time: comparable between runs)
+    local l f
+    printf '    %-26s %-78s %-9s %s\n' "fixed-text decode" "ms per token" "hit rate" "from the USB copy"
+    for l in "$@"; do
+        f="$out.kld-$l.log"
+        [ -f "$f" ] || continue
+        printf '    %-26s %-78s %-9s %s\n' "$l" \
+            "$( { grep -h "decode per token" "$f" || true; } | tail -n 1 | sed 's/.*per token: //; s/ (output.*//' | cut -c1-78)" \
+            "$( { grep -h "ubatch <= 8: .*hit rate" "$f" || true; } | tail -n 1 | sed 's/.*hit rate = \([0-9.]*%\).*/\1/')" \
+            "$( { grep -h "flashnext mirror: .*read from the copy" "$f" || true; } | tail -n 1 | sed 's/.*(\([0-9.]*%\)).*/\1/')"
+    done
+}
+
 rev32_summary() { # labels...
     python3 - "$out" "$@" <<'PY'
 import re, sys, os
@@ -323,7 +339,7 @@ out, labels = sys.argv[1], sys.argv[2:]
 rows = {}
 for line in open(out, errors="replace"):
     f = line.rstrip("\n").split("\t")
-    if len(f) >= 6 and f[1] in ("1", "2"):
+    if len(f) >= 6 and f[1] in ("1", "2", "3"):
         try:
             rows.setdefault(f[0], []).append((float(f[2]), int(f[3]), float(f[4]), int(f[5])))
         except ValueError:
@@ -367,6 +383,42 @@ gov_unpin() {
         fn_gpu_unfix
         echo "# the GPU governor was left in performance mode (a killed process?): switched back"
     fi
+}
+
+smoke_run() { # rev 38.1: label, server args...: three questions with known answers through the chat endpoint
+    local label=$1; shift
+    echo "# $label: $(fn_wait_mem) MiB available before start"
+    while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
+    "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
+    local pid=$! ok=0 q a e r
+    server_pid=$pid
+    for _ in $(seq 1 900); do
+        curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && { ok=1; break; }
+        kill -0 $pid 2>/dev/null || break
+        sleep 1
+    done
+    if [ $ok = 1 ]; then
+        local pass=0
+        for q in "What is the capital of France? Answer with one word.|paris" "What is 17 * 23? Answer with the number only.|391" \
+                 "Translate to German: The cat sleeps on the warm windowsill.|katze"; do
+            a=${q%|*}; e=${q##*|}
+            r=$(python3 -c 'import json,sys; print(json.dumps({"messages":[{"role":"user","content":sys.argv[1]}],"max_tokens":512,"temperature":0,"chat_template_kwargs":{"reasoning_effort":"low"}}))' "$a" |
+                curl -s --max-time "${FN_REQ_TIMEOUT_S:-600}" "localhost:$port/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
+                python3 -c 'import json,sys
+try:
+    r=json.load(sys.stdin); m=r["choices"][0]["message"]; t=r.get("timings",{})
+    print(((m.get("content") or "").strip().replace("\n"," ")[:160]) + "  [gen %d tok @ %.2f tok/s]" % (t.get("predicted_n",0), t.get("predicted_per_second",0)))
+except Exception as ex:
+    print("FAILED", ex)' 2>&1)
+            if echo "$r" | grep -qi "$e"; then pass=$((pass + 1)); echo "#   $label PASS: $r"; else echo "#   $label FAIL ($a): $r"; fi
+        done
+        echo "#   $label: $pass/3 answers right"
+    else
+        echo "#   $label: the server did not start: $(tail -n 2 "$out.$label.log" | tr '\n' ' ' | cut -c1-200)"
+    fi
+    stop_pid $pid || true
+    server_pid=
+    gov_unpin
 }
 
 case "$mode" in
@@ -497,6 +549,90 @@ rev32)
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
+rev39)
+    # rev 39: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2 h). The rows run as Studio does: the USB copy is read
+    # when there is one (--moe-mirror auto). Parts (FN_PARTS, default "speed kl"):
+    #   speed: smoke questions; server rows (warm + 3 runs): balanced, quality (read-ahead 2 by default now) and the rev
+    #          38.1 quality (-ra0), quality-exact, fast; balanced without the USB copy and with the rev 38 read-ahead
+    #          (-pfold); Studio's sampling with the new and the rev 38 top-p; a long prompt
+    #   kl:    fixed-text runs (2 x 512 tokens, one at a time) for the KL divergence against the exact run AND as the
+    #          speed comparison (the same tokens every time, unlike the replies): exact, quality-exact, quality, quality
+    #          -ra0, balanced, balanced-pfold, balanced-nomirror
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    export FN_BENCH_RUNS=${FN_BENCH_RUNS:-3}
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; on_exit' EXIT
+    parts=" ${FN_PARTS:-speed kl} "
+    part() { [[ $parts == *" $1 "* ]]; }
+    nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
+    [ -n "$nc" ] || nc=$(fn_find_model '*NemoChonk*Nano*.gguf')
+    [ -n "$nc" ] || { echo "# NemoChonk-Nano not found (FN_NEMOCHONK=/path/...-00001-of-00002.gguf)"; exit 1; }
+    model=$nc
+    echo "# NemoChonk: $nc"
+    nc_usb=$(find_usb_copy)
+    if [ -n "$nc_usb" ]; then
+        echo "# copy on a USB drive: $nc_usb; the rows read it (--moe-mirror auto, as Studio does) unless they say -nomirror"
+        export LLAMA_ARG_MOE_MIRROR=auto
+    else
+        echo "# no copy on a USB drive (<drive>/models/<the shards>): every row reads the M.2 drive only, the -nomirror rows are skipped"
+    fi
+    mode_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: preset\|flashnext: nemochonk" "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-160 | tr '\n' ' ')"
+        echo "#   $1: $( { grep -h "llama_context: n_ctx  \|MoE cache size" "$f" || true; } | head -n 2 | sed 's/.*\(llama_context: \|impl: *\)//; s/  */ /g' | cut -c1-100 | tr '\n' ';')"
+    }
+    stats_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        { grep -hE "flashnext prefetch: .*predicted|flashnext mirror: .*(read from the copy|also read from)|ubatch <= 8: hits|flashnext decode per token" "$f" || true; } |
+            sed 's/^[0-9. ]*[IW] [a-z_]*: /#   '"$1"': /' | cut -c1-230 | tail -n 5
+    }
+    nomirror=()
+    [ -n "$nc_usb" ] && nomirror=(nc-balanced-nomirror)
+    if part speed; then
+        smoke_run "nc-smoke" --nvme-mode on
+        server_run "nc-balanced"            --nvme-mode on --moe-preset balanced
+        [ -n "$nc_usb" ] && server_run "nc-balanced-nomirror" --nvme-mode on --moe-preset balanced --moe-mirror off
+        FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0 \
+        server_run "nc-balanced-pfold"      --nvme-mode on --moe-preset balanced
+        server_run "nc-quality"             --nvme-mode on --moe-preset quality
+        server_run "nc-quality-ra0"         --nvme-mode on --moe-preset quality --moe-read-ahead 0
+        server_run "nc-quality-exact"       --nvme-mode on --moe-preset quality-exact
+        server_run "nc-fast"                --nvme-mode on --moe-preset fast
+        FN_REQ_STUDIO=1 server_run "nc-balanced-studio" --nvme-mode on --moe-preset balanced
+        FN_REQ_STUDIO=1 LLAMA_TOP_P_FULL_SORT=1 server_run "nc-balanced-studio-oldtopp" --nvme-mode on --moe-preset balanced
+        FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "nc-long" --nvme-mode on --moe-preset quality -c 32768
+        rows=(nc-balanced "${nomirror[@]}" nc-balanced-pfold nc-quality nc-quality-ra0 nc-quality-exact nc-fast nc-balanced-studio
+              nc-balanced-studio-oldtopp nc-long)
+        for l in "${rows[@]}"; do mode_line "$l"; stats_line "$l"; done
+        echo "# NemoChonk summary (rev 38.1 board, no USB copy: balanced 84.1 ms a token, quality 157.6, quality-ra2 143.7,"
+        echo "#   quality-exact 260.3, fast 122.1; Studio sampling: between tokens 13.0 vs 7.2 ms greedy)"
+        rev32_summary "${rows[@]}" || true
+    fi
+    if part kl && [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence against the exact run (router's own experts) and fixed-text decode speed, 2 x 512 tokens, one at a time"
+        kl_base="$out.kld-nc-ref.bin"
+        ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+        kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kld_run nc-quality-exact  "$ncr" --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            kld_run nc-quality        "$ncr" --moe-preset quality -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            kld_run nc-quality-ra0    "$ncr" --moe-preset quality --moe-read-ahead 0 -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            kld_run nc-balanced       "$ncr" --moe-preset balanced -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            kld_run nc-balanced-pfold "$ncr" FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0 --moe-preset balanced -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            [ -n "$nc_usb" ] && kld_run nc-balanced-nomirror "$ncr" --moe-preset balanced --moe-mirror off -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+            kld_table nc-quality-exact nc-quality nc-quality-ra0 nc-balanced nc-balanced-pfold "${nomirror[@]}" || true
+            echo "    (rev 38.1 board: quality-exact 0.035, quality 0.080, quality-ra2 0.073, balanced 0.199)"
+            kld_speed nc-ref nc-quality-exact nc-quality nc-quality-ra0 nc-balanced nc-balanced-pfold "${nomirror[@]}"
+            echo "    (rev 38.1 board, no USB copy: exact 481.9, quality-exact 317.4 (ra2 310.5), quality 172.4 (ra2 161.0), balanced 99.2 ms)"
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
+    ;;
 rev381)
     # rev 38.1 (llama.cpp b13539): NemoChonk-Nano speed first. FN_PARTS="nc fn ink kl" picks the parts (default all):
     #   nc:   NemoChonk (FN_NEMOCHONK=FILE, first shard): smoke questions; balanced and quality with the rev 38.1 changes
@@ -527,41 +663,6 @@ rev381)
         [ -f "$f" ] || return 0
         { grep -hE "flashnext (route|prefetch): .*(replaced|predicted)|flashnext mirror: .*read from the copy|ubatch <= 8: hits|flashnext I/O: .*MiB/s|flashnext decode: [0-9]+ layer calls|flashnext prefetch: [0-9] thread" "$f" || true; } |
             sed 's/^[0-9. ]*[IW] [a-z_]*: /#   '"$1"': /' | cut -c1-240 | tail -n 7
-    }
-    smoke_run() { # label, server args...: three questions with known answers through the chat endpoint
-        local label=$1; shift
-        echo "# $label: $(fn_wait_mem) MiB available before start"
-        while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
-        "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
-        local pid=$! ok=0 q a e r
-        server_pid=$pid
-        for _ in $(seq 1 900); do
-            curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && { ok=1; break; }
-            kill -0 $pid 2>/dev/null || break
-            sleep 1
-        done
-        if [ $ok = 1 ]; then
-            local pass=0
-            for q in "What is the capital of France? Answer with one word.|paris" "What is 17 * 23? Answer with the number only.|391" \
-                     "Translate to German: The cat sleeps on the warm windowsill.|katze"; do
-                a=${q%|*}; e=${q##*|}
-                r=$(python3 -c 'import json,sys; print(json.dumps({"messages":[{"role":"user","content":sys.argv[1]}],"max_tokens":512,"temperature":0,"chat_template_kwargs":{"reasoning_effort":"low"}}))' "$a" |
-                    curl -s --max-time "${FN_REQ_TIMEOUT_S:-600}" "localhost:$port/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
-                    python3 -c 'import json,sys
-try:
-    r=json.load(sys.stdin); m=r["choices"][0]["message"]; t=r.get("timings",{})
-    print(((m.get("content") or "").strip().replace("\n"," ")[:160]) + "  [gen %d tok @ %.2f tok/s]" % (t.get("predicted_n",0), t.get("predicted_per_second",0)))
-except Exception as ex:
-    print("FAILED", ex)' 2>&1)
-                if echo "$r" | grep -qi "$e"; then pass=$((pass + 1)); echo "#   $label PASS: $r"; else echo "#   $label FAIL ($a): $r"; fi
-            done
-            echo "#   $label: $pass/3 answers right"
-        else
-            echo "#   $label: the server did not start: $(tail -n 2 "$out.$label.log" | tr '\n' ' ' | cut -c1-200)"
-        fi
-        stop_pid $pid || true
-        server_pid=
-        gov_unpin
     }
     # ---- NemoChonk-Nano
     nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}

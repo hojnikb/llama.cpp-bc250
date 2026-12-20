@@ -23,22 +23,20 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 38.1).** Rev 38.1 is checked in the sandbox only; rev 38 was not run on the board. It moves
-> the patches to llama.cpp b13539 and goes after NemoChonk-Nano's decode speed (balanced and quality), from where
-> rev 38's Studio logs put the time: balanced 95 ms a token = 57 waiting for the disk + 26 between layers + 11 between
-> tokens; quality 144 = 105 + 27 + 10.
-> - **The read-ahead reads at full speed:** 4 threads share each read in 256 KiB chunks, and the USB copy
->   (`--moe-mirror auto`) is read too. Rev 38 kept at most 2 reads in flight on the main drive (about 540 MiB/s
->   against 760, plus the copy's ~230), while balanced takes ~88% of its misses from the read-ahead.
-> - **Fused expert kernels with substitution routing:** upstream's down projection + expert sum kernel (#33745) now
->   also runs in balanced and quality.
-> - **Top-p with Studio's NemoChonk sampling** (top_k 0, top_p 0.95 over 262,144 tokens) no longer sorts the whole
->   vocabulary when the first 256 tokens fall short: uncertain tokens 14–19 → 5–10 ms in the sandbox, the others as
->   before.
-> - **Upstream's Vulkan command buffer reuse** (#34011, on) replaces rev 32's replay: 92% of the splits replayed.
+> **Test status (rev 39).** Rev 39 is checked in the sandbox only; it applies what rev 38.1's board run found
+> (NemoChonk-Nano, unsloth UD-Q4_K_XL; fixed-text decode, 2 × 512 tokens):
+> - **Read-ahead in every NemoChonk preset.** In quality it cut the time per token from 172 to 161 ms and brought the
+>   output closer to the exact run (KL 0.080 → 0.073); quality-exact keeps the same output and gets 2% faster. `fast`
+>   had none and was slower than balanced (122 vs 84 ms per token in the server rows).
+> - **Top-p in three passes** over the vocabulary instead of five plus sorts: Studio's NemoChonk sampling (top_k 0,
+>   top_p 0.95 over 262,144 tokens) cost ~6 ms a token on the board; in the sandbox the new code takes 2 instead of
+>   3.6 ms on confident tokens and 4 instead of 18 on flat ones, with the same tokens kept.
 >
-> `scripts/fn-rev38.1-test.sh` measures each change against the rev 38 way and tries read-ahead in quality
-> (`--moe-read-ahead 2/4`), more of it in balanced and ubatch 1024 (~2.5 hours; `FN_PARTS="nc"` alone ~1.7 hours).
+> From rev 38.1 (llama.cpp b13539), measured on the board: the read-ahead in chunks on 4 threads (balanced 91.7 → 84.1 ms
+> a token), upstream's command buffer reuse (−6 ms between layers, about −3% overall), upstream's fused expert kernels.
+> Rev 38.1's test ran every row without the USB copy (a script slip), so reading the copy in the read-ahead is still
+> untested: `scripts/fn-rev39-test.sh` (NemoChonk only, ~2 hours) reads it as Studio does and compares with and
+> without it.
 
 ## Which models
 
@@ -47,7 +45,7 @@ model fits in the board's memory:
 
 | model | mode | status |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board: 11.3 tok/s balanced, 6.8 quality (rev 37); rev 38.1's speedups are not yet measured. [Details](#nemochonk-nano-mistral-5-nano) |
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 38.1, no USB copy): 84 ms a token balanced (~12 tok/s), 144 quality with read-ahead (~7 tok/s), 257 quality-exact. [Details](#nemochonk-nano-mistral-5-nano) |
 | **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
 | Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
 | **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
@@ -212,7 +210,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
 - The presets work as for Flash-Next. The read-ahead is adapted: NemoChonk picks its experts from a separate input
   (the block's shortcut), so the next layer's router reads that input. `FLASHNEXT_NC_EXACT=1` turns off everything
   that changes the routing.
-- On the board (rev 37, AtomicChat's MXFP4_MOE, 128-token replies):
+- On the board (rev 37, AtomicChat's MXFP4_MOE, 128-token replies; rev 38.1's figures are below the table):
 
   | preset | tok/s | KL against the router's own experts |
   |---|---|---|
@@ -223,7 +221,10 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
   | `FLASHNEXT_NC_EXACT=1` | 2.35 | 0 |
 
   Long prompts go in at about 54 tok/s. Rev 37 left 1.6–2.3 GiB unused; rev 38 gives most of it to the expert cache.
-  Rev 38.1 works on the decode speed (see the test status above).
+
+  Rev 38.1 (unsloth's UD-Q4_K_XL, without the USB copy), ms per token: balanced 84 in the server rows (99 on the fixed
+  text), quality 158 (172), quality with read-ahead 144 (161, the rev 39 default), quality-exact 260 (317), the exact
+  run 482. KL against the exact run: quality-exact 0.035, quality 0.080, quality with read-ahead 0.073, balanced 0.199.
 - unsloth's UD-Q4_K_XL GGUF works the same way.
 - Sparse attention (each token attends to the 2048 earlier tokens its indexer picks) is mainline's.
 - `--moe-mirror auto` works with the two shards: both go under `<usb drive>/models/`.
@@ -428,7 +429,7 @@ git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The seven patches:
+The eight patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -438,6 +439,7 @@ The seven patches:
 6. **rev 38:** the memory fixes (NemoChonk's KV estimate, one server slot, the reserve, the staging buffer).
 7. **rev 38.1:** the read-ahead in chunks and from the USB copy, the fused down projection with substitution routing,
    the top-p sort, command buffer reuse.
+8. **rev 39:** read-ahead in every NemoChonk preset, top-p in three passes.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -453,6 +455,13 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev39-test.sh` (fn-bench.sh rev39) tests NemoChonk-Nano only, about 2 hours. The rows read the USB copy when
+  there is one (as Studio does); server rows get a warm-up and 3 timed requests. `FN_PARTS="speed kl"`:
+  - `speed`: balanced (also `-nomirror` and `-pfold`, rev 38's read-ahead), quality (also `-ra0`, rev 38.1's),
+    quality-exact, fast, Studio's sampling with the new and the old top-p, a long prompt;
+  - `kl`: fixed-text runs (2 × 512 tokens, one at a time) for the KL divergence against the exact run and for the
+    decode speed on the same tokens every time (exact, quality-exact, quality ± read-ahead, balanced, `-pfold`,
+    `-nomirror`).
 - `fn-rev38.1-test.sh` (fn-bench.sh rev381) puts NemoChonk first, about 2.5 hours. `FN_PARTS="nc fn ink kl"`:
   - `nc`: balanced and quality with the rev 38.1 changes and each against the rev 38 way (`-pfold`, `-noreuse`,
     `-studio-oldtopp`); read-ahead in quality (`-ra2`, `-ra4`), `balanced-ra4`, ubatch 1024; Studio's sampling;
@@ -514,8 +523,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev38.1-test.sh` attached: board results are how defaults get changed around here.
-Rev 38.1 has not been run on the board yet.
+archive of `./fn-rev39-test.sh` attached: board results are how defaults get changed around here.
+Rev 39 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

@@ -1,7 +1,7 @@
 From 854816526d1122e59296b04c96720b903da73028 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 13:04:06 +0100
-Subject: [PATCH 7/7] llama, common, ggml: rev 38.1 NemoChonk speedups on
+Subject: [PATCH 7/8] llama, common, ggml: rev 38.1 NemoChonk speedups on
  b13539
 
 - moe-cache: the read-ahead reads its entries in 256 KiB chunks shared by 4 threads

@@ -1,7 +1,7 @@
 From bfd9ce3fac70ca503b11374c0b38cda87b837615 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 3/7] llama: flashnext NVMe expert streaming for big MoE models
+Subject: [PATCH 3/8] llama: flashnext NVMe expert streaming for big MoE models
 
 Expert cache with O_DIRECT staged I/O, next-layer read-ahead, cache-aware routing (dropping, and experimental substitution of cached candidates), Dynamic K, elastic size (sparse buffers), overlap of expert reads with split recording, GPU clock boost through cyan-skillfish-governor, MTP drafting through the shared cache, and the Inkling-2 graph fusions.
 
