@@ -22,22 +22,22 @@ way.
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 38).** Rev 37 was measured on the BC-250 on 2026-12-18 (below and in
-> [CHANGELOG.md](CHANGELOG.md)):
-> - **Layer-major prompts now give exactly the same output** as token-major ones (KL 0; rev 36: 0.126).
-> - **NemoChonk-Nano** runs: 3 of 3 test answers right, 11.3 tok/s balanced, 13.0 with the USB copy, 6.8 quality.
-> - **Flash-Next on b13447 needed more memory than the launcher left:** balanced, fast and the layer-major long prompt
->   were stopped by the test's 700 MiB watchdog. Quality 10.3 tok/s, balanced with the USB copy 16.0.
+> **Test status (rev 38.1).** Rev 38.1 is checked in the sandbox only; rev 38 was not run on the board. It moves
+> the patches to llama.cpp b13539 and goes after NemoChonk-Nano's decode speed (balanced and quality), from where
+> rev 38's Studio logs put the time: balanced 95 ms a token = 57 waiting for the disk + 26 between layers + 11 between
+> tokens; quality 144 = 105 + 27 + 10.
+> - **The read-ahead reads at full speed:** 4 threads share each read in 256 KiB chunks, and the USB copy
+>   (`--moe-mirror auto`) is read too. Rev 38 kept at most 2 reads in flight on the main drive (about 540 MiB/s
+>   against 760, plus the copy's ~230), while balanced takes ~88% of its misses from the read-ahead.
+> - **Fused expert kernels with substitution routing:** upstream's down projection + expert sum kernel (#33745) now
+>   also runs in balanced and quality.
+> - **Top-p with Studio's NemoChonk sampling** (top_k 0, top_p 0.95 over 262,144 tokens) no longer sorts the whole
+>   vocabulary when the first 256 tokens fall short: uncertain tokens 14–19 → 5–10 ms in the sandbox, the others as
+>   before.
+> - **Upstream's Vulkan command buffer reuse** (#34011, on) replaces rev 32's replay: 92% of the splits replayed.
 >
-> Rev 38 is checked in the sandbox only. It fixes what that run and Studio's logs showed:
-> - **NemoChonk's KV cache was counted for 40 layers instead of 8,** so its expert cache was 0.5–1.1 GiB smaller than
->   it could be.
-> - **Studio's NemoChonk launches had 4 server slots** (the server's auto mode). NVMe mode now uses 1 unless
->   `--parallel` is given.
-> - **256 MiB more is kept free** for b13447's larger compute buffers, and 384 MiB more with layer-major prompts, whose
->   windows are now one layer wide.
->
-> `scripts/fn-rev38-test.sh` measures everything so far in about 2.5 hours (`FN_PARTS` picks parts).
+> `scripts/fn-rev38.1-test.sh` measures each change against the rev 38 way and tries read-ahead in quality
+> (`--moe-read-ahead 2/4`), more of it in balanced and ubatch 1024 (~2.5 hours; `FN_PARTS="nc"` alone ~1.7 hours).
 
 ## Results on the board
 
@@ -197,6 +197,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
   | `FLASHNEXT_NC_EXACT=1` | 2.35 | 0 |
 
   Long prompts go in at about 54 tok/s. Rev 37 left 1.6–2.3 GiB unused; rev 38 gives most of it to the expert cache.
+  Rev 38.1 works on the decode speed (see the test status above).
 - unsloth's UD-Q4_K_XL GGUF works the same way.
 - Sparse attention (each token attends to the 2048 earlier tokens its indexer picks) is mainline's.
 - `--moe-mirror auto` works with the two shards: both go under `<usb drive>/models/`.
@@ -210,7 +211,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
-./build.sh                      # clones llama.cpp b13447, applies the patches, builds
+./build.sh                      # clones llama.cpp b13539, applies the patches, builds
 ```
 
 Now make a coffee: since b13358 llama.cpp builds its own Shaderc (with glslang and SPIRV-Tools,
@@ -293,7 +294,8 @@ cd dist/llama.cpp-bc250
   - staged uploads through pinned memory;
   - read-ahead of the next layer's predicted experts. Since rev 30 the guesses can come
     from a predictor fitted to your model (`fn-pred-calibrate.sh`, then
-    `--moe-predictor auto`), experimental;
+    `--moe-predictor auto`), experimental. Since rev 38.1 four threads share each read in 256 KiB chunks and the
+    USB copy is read too (`FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0` is the rev 38 way);
   - the next GPU submission is recorded while the expert reads are still running.
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
   some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
@@ -348,6 +350,9 @@ cd dist/llama.cpp-bc250
     CPU time between layers dropped 8–17 ms per token, but the time waiting for the disk
     grew by nearly as much, because the reads had been running under that recording time.
     Net gain: about 3% for balanced and nothing for the disk-bound presets. It stays off.
+  - **Rev 38.1:** upstream now does the same thing (#34011, command buffer reuse, on by default), so ours is gone.
+    `--moe-gpu-replay off` turns upstream's off (`GGML_VK_DISABLE_GRAPH_REPLAY=1`); the exit log says how many splits
+    were replayed ("flashnext GPU replay: …", 92% in the sandbox, also with the integrated-GPU paths forced).
 - **One GPU wait per MoE layer (rev 33/34, default).** Each MoE layer reads back the
   selected experts, the read-ahead prediction and the routing candidates. On Vulkan each
   of those reads was a GPU round trip of its own; now they go through pinned memory and
@@ -392,12 +397,12 @@ Every option, its default and the measurements behind it are in
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout b13447                         # the release in patches/BASE
+git checkout b13539                         # the release in patches/BASE
 git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The six patches:
+The seven patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -405,6 +410,8 @@ The six patches:
 4. **common/tools:** the launcher and the options.
 5. **NemoChonk** in NVMe mode, and the layer-major fix (rev 37).
 6. **rev 38:** the memory fixes (NemoChonk's KV estimate, one server slot, the reserve, the staging buffer).
+7. **rev 38.1:** the read-ahead in chunks and from the USB copy, the fused down projection with substitution routing,
+   the top-p sort, command buffer reuse.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -420,6 +427,12 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev38.1-test.sh` (fn-bench.sh rev381) puts NemoChonk first, about 2.5 hours. `FN_PARTS="nc fn ink kl"`:
+  - `nc`: balanced and quality with the rev 38.1 changes and each against the rev 38 way (`-pfold`, `-noreuse`,
+    `-studio-oldtopp`); read-ahead in quality (`-ra2`, `-ra4`), `balanced-ra4`, ubatch 1024; Studio's sampling;
+    a long prompt; KL of the presets and the candidates (quality-exact with read-ahead must equal quality-exact);
+  - `fn`: Flash-Next presets, its read-ahead against rev 38's, reuse off, read-ahead in quality;
+  - `ink`: Inkling-2-Mini at 32k; `kl`: Flash-Next's preset KL.
 - `fn-rev38-test.sh` is `fn-rev37-test.sh` with the rev 38 fixes (governor reset after a killed row, room for the
   perplexity tool's logits in NemoChonk's KL runs, no 4-layer windows), about 2.5 hours.
 - `fn-rev37-test.sh` tests everything so far in about 3 hours. `FN_PARTS="ink fn long kl nc"` picks the parts:
@@ -475,8 +488,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev38-test.sh` attached: board results are how defaults get changed around here.
-Rev 38 has not been run on the board yet.
+archive of `./fn-rev38.1-test.sh` attached: board results are how defaults get changed around here.
+Rev 38.1 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

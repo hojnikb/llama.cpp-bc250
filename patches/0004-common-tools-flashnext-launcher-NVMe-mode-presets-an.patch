@@ -1,7 +1,7 @@
-From eded70aa26d4daf97389ab62c74b0f717d1de899 Mon Sep 17 00:00:00 2001
+From 8ae683d28c14ce6f9b609e8f346b55b490458df2 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 4/5] common, tools: flashnext launcher (NVMe mode, presets)
+Subject: [PATCH 4/7] common, tools: flashnext launcher (NVMe mode, presets)
  and options
 
 NVMe mode decision from the GGUF header, --moe-preset fast|balanced|quality, the flashnext command-line options, llama-fn-dump.
@@ -38,7 +38,7 @@ index 592758d21..a3f1c613c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index aace5054f..88e8d1fc3 100644
+index 15c6fd6d9..e4f19a90e 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -57,7 +57,7 @@ index aace5054f..88e8d1fc3 100644
      // infer the speculative type from the draft GGUF metadata when none is requested
      // note: reads only the first split - sharded drafts need an explicit --spec-type
      if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-@@ -2474,6 +2478,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2488,6 +2492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_k = kv_cache_type_from_str(value);
@@ -65,7 +65,7 @@ index aace5054f..88e8d1fc3 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -2487,6 +2492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2501,6 +2506,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_v = kv_cache_type_from_str(value);
@@ -73,7 +73,7 @@ index aace5054f..88e8d1fc3 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -2817,6 +2823,266 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2831,6 +2837,266 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_fit_keep.cpu_share = true;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -341,7 +341,7 @@ index aace5054f..88e8d1fc3 100644
          {"--moe-cache-fit"},
          "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
 diff --git a/common/common.cpp b/common/common.cpp
-index a21887419..ac28d06b8 100644
+index 7fd7cb119..718575ec9 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -405,7 +405,7 @@ index a21887419..ac28d06b8 100644
  }
  
 diff --git a/common/common.h b/common/common.h
-index 9f20aae95..d33a5f725 100644
+index 57c1e6f95..2d837f046 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -483,6 +483,65 @@ struct lr_opt {

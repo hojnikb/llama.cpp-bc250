@@ -5,6 +5,51 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
+## rev 38.1 — llama.cpp b13539, NemoChonk-Nano decode speed (2026-12-20, not yet tested on the board)
+Rev 38 was not run on the board; rev 38.1 replaces it as the build to test. Its changes go after NemoChonk's decode
+time as rev 38's Studio logs split it (unsloth UD-Q4_K_XL, USB copy found):
+
+| preset | ms/token | waiting for the disk | between layers | between tokens | misses/layer | disk MiB/s |
+|---|---|---|---|---|---|---|
+| balanced (32k) | 95.4 | 57.4 | 26.1 | 10.6 | 0.51 | 899 |
+| quality (32k) | 143.8 | 105.4 | 26.6 | 10.4 | 1.10 | 932 |
+| quality-exact (32k) | 243.0 | 202.1 | 28.9 | 10.6 | 2.13 | |
+
+Changes:
+- **Upstream sync to b13539** (from b13447): Vulkan fused MoE kernels (#33745), command buffer reuse (#34011),
+  NemoChonk recurrent rollback (#35206) and built-in MTP (#35052), the split backend-op tests. Our Vulkan replay
+  (rev 32) is dropped for upstream's reuse; `--moe-gpu-replay off` now sets `GGML_VK_DISABLE_GRAPH_REPLAY=1`. Upstream
+  clears the add-rms partials on the GPU now, so the integrated-GPU problem of rev 32 does not come back: 92% of the
+  splits replayed in the sandbox, also with `GGML_VK_TEST_UMA=1`, and the replies are identical with it off.
+- **Read-ahead at full disk speed.** In balanced ~88% of NemoChonk's misses come from the read-ahead, but it read
+  each expert tensor on one of 2 threads from the main drive only: at most 2 reads in flight (the board's disk test:
+  544 MiB/s at queue depth 2, 749 at 4) and none from the USB copy (~230 MiB/s more), while the miss reads use 6
+  threads plus 2 on the copy. Now 4 threads share every entry in 256 KiB chunks, and the mirror threads read chunks
+  from the copy, leaving the last 2 to the main drive (`FLASHNEXT_PREFETCH_THREADS`, `FLASHNEXT_PREFETCH_MIRROR`,
+  `FLASHNEXT_PREFETCH_TAIL`). Same output (sandbox KL identical to the old read-ahead); the copy's share went from
+  4% to 17% in the sandbox run. This is also why read-ahead in quality was slower on Flash-Next (rev 30): it moved
+  reads from the fast path to the slow one. The test tries it again.
+- **Fused down projection + expert sum with substitution routing.** The routed weights were computed between the down
+  projection and the weighting, so upstream's MOE_DOWN_SUM kernel never matched in balanced and quality (it did in
+  quality-exact). They are now added to the graph first: one kernel instead of 2 + 2·K nodes per MoE layer. KL against
+  the unfused run 0.133615 vs 0.133601 (summation order).
+- **Top-p over a large vocabulary.** With Studio's NemoChonk settings (top_k 0, top_p 0.95, min_p 0.01, temperature
+  0.7) top-p sorted all 262,144 tokens whenever the first 256 held less than 95% of the mass. It now widens 8× at a
+  time, and sorts everything at once only when the sorted part holds less than half of p (mass spread thin; widening
+  in steps cost more there in the dry run: 74 vs 58 ms between tokens on random weights). Sandbox CPU on synthetic
+  logits: uncertain tokens 13.6–19 → 4.7–9.5 ms, confident ones 2.3–3 ms either way, flat ones ~18 ms either way
+  (top_k 4096 in front would be ~1–1.5 ms). `LLAMA_TOP_P_FULL_SORT=1` restores the old sort.
+- **fn-rev38.1-test.sh** (fn-bench.sh rev381, ~2.5 h; `FN_PARTS="nc fn ink kl"`):
+  - NemoChonk: smoke; balanced and quality, each change against the rev 38 way (`-pfold`, `-noreuse`,
+    `-studio-oldtopp`); candidates read-ahead in quality (`-ra2`, `-ra4`, `-ra2-pfold`), `balanced-ra4`,
+    `--nvme-ubatch 1024`; Studio's sampling (`FN_REQ_STUDIO=1`); quality-exact ± read-ahead (identical replies); a long
+    prompt; KL of the presets and candidates;
+  - Flash-Next: presets, `balanced-pfold`, `balanced-noreuse`, `quality-ra2`; Inkling at 32k; Flash-Next KL.
+- Sandbox regressions (lavapipe): NVMe exact vs regular KL 0 (NemoChonk medium, q35moe medium at ubatch 1); old and
+  new read-ahead identical; test-backend-ops SSM_CONV 75/75, MUL_MAT_ID 1723/1723, LIGHTNING_INDEXER 292/292.
+- Not done: NemoChonk's built-in MTP needs the converter's separate MTP GGUF, and on Flash-Next MTP drafts were slower
+  in NVMe mode (3.3 vs 4.7 tok/s: a step reads the experts of two tokens).
+
 ## rev 38 — memory fixes from rev 37's board run and Studio logs (2026-12-20, not yet tested on the board)
 Rev 37 on the board (fn-rev37-test-20261218-091308, 110 min):
 

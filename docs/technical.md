@@ -694,6 +694,66 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 38.1: b13539, NemoChonk's decode time
+
+**Where a NemoChonk token goes** (rev 38's Studio logs, the "decode per token" line): balanced 95.4 ms = 57.4 waiting
+for expert reads + 26.1 between layers + 10.6 between tokens; quality 143.8 = 105.4 + 26.6 + 10.4. The disk delivered
+899–932 MiB/s (M.2 plus the USB copy). Per token balanced uploads ~47 MiB, quality ~99 MiB (3.19 MiB a miss). So both
+presets are bound by the reads, and the ~37 ms of the rest are time when the disk has nothing to do unless the
+read-ahead keeps it busy.
+
+**Read-ahead.** Balanced predicts 2 experts of the next layer (NemoChonk routes from the block's shortcut; the
+prediction reads the streams as they are at this layer's experts): 88% of the misses came from it, 91% of what it read
+was used. But `fn_prefetcher` gave each queued tensor to one of 2 threads, which read it front to back in 256 KiB
+pieces: at most 2 reads in flight, and never from the copy. The board's disk test (rev 28): the M.2 drive reaches 337 /
+544 / 749 MiB/s at queue depth 1 / 2 / 4; the copy adds ~230. The miss path (6 threads + 2 on the copy) gets ~930.
+Rev 38.1:
+- entries keep a chunk counter; any idle thread claims the next 256 KiB chunk of the first entry that has one, so all
+  threads work on the most urgent tensor first (4 threads, `FLASHNEXT_PREFETCH_THREADS`);
+- `--moe-mirror` threads (as many as the miss path's, `FLASHNEXT_PREFETCH_MIRROR`) read chunks from the copy's O_DIRECT
+  fd, but not when 2 or fewer unclaimed chunks remain (`FLASHNEXT_PREFETCH_TAIL`), so the slower drive does not finish
+  a tensor late; a failed read from the copy is read again from the main drive and counts toward the 16 failures that
+  switch the copy off;
+- cancellation works per chunk (an entry that is no longer wanted stops at its next chunk); `wait()` returns the data
+  once all chunks are in.
+Outputs are unchanged (the routing sees queued entries as resident either way). Sandbox, split medium NemoChonk with
+a copy on the same disk: KL 0.133601 for both, copy share 16.9% vs 4.4%.
+
+Expected on the board: balanced spends ~2 ms a layer waiting for 0.5 misses (1.6 MiB). At ~950 instead of ~550 MiB/s
+for the read-ahead's part this is the largest single gain available; the -pfold rows measure it. With read-ahead at
+full speed, read-ahead in quality is worth trying again (rev 30 on Flash-Next: 134.6 vs 120.2 ms, slower, with 50% of
+the guesses used; NemoChonk's guesses are better).
+
+**Fused MoE kernels.** Upstream's `mul_mat_vec_moe.comp` (#33745) fuses the down projection, the routing weights and
+the expert sum (MOE_DOWN_SUM) for up to 8 tokens; gate+up does not apply (NemoChonk's experts are up/relu²/down). The
+pattern needs MUL_MAT_ID, MUL, the K views and K−1 ADDs as consecutive nodes. With substitution routing the routed
+weights (`weights × route_scale`, from the slot lookup) were first expanded into the graph by the MUL, after the down
+projection, so the chain was broken in balanced and quality. `build_moe_ffn` now expands the weights first when the
+cache changes them. Perf logger (lavapipe): `MOE_DOWN_SUM` on all 640 down projections of the run, before only in
+quality-exact.
+
+**Sampling.** Studio sends top_k 0, top_p 0.95, min_p 0.01, temperature 0.7 for NemoChonk. The server's chain is
+top-p, min-p, temperature, dist. `llama_sampler_top_p_apply` bucket-sorts the top 256 and, if their mass is below p,
+sorted all 262,144 candidates. Rev 38.1 widens by 8× (2048, 16384, …), and sorts all at once when the sorted part holds
+less than half of p: on the random-weight dry run (flat logits) widening step by step took 74 instead of 58 ms between
+tokens. Sandbox (fn-tools sbench, synthetic logits with a 200-token head over N(0, 3)): head 22 or 19 above the tail
+2.3–3 ms both ways; 17: 14.3–19 → 4.7–6.3; 15: 13.6–16.7 → 8.1–9.5; 12: 13.7–20 → 11.6–13.8; flat ~18 both. Flash-Next's
+"between tokens" is ~4.5 ms with Qwen's top_k 20. The nc-balanced-studio rows measure it on the board.
+
+**Command buffer reuse.** b13539's Vulkan backend captures each graph's command buffers after a warm-up and submits
+them again while its nodes are unchanged (#34011); this replaces rev 32's GGML_VK_REPLAY. Each MoE layer is a split
+(its own graph), and the cache's slot-map and expert uploads are flushed before a replay
+(`ggml_vk_graph_flush_pending`, which runs the pre-submit hook). Upstream clears the add-rms partials with
+`fillBuffer` now, the deferred CPU memset that spoiled every capture on the BC-250 in rev 32. Sandbox: 92.4% of 528
+splits replayed (also with `GGML_VK_TEST_UMA=1`), replies identical with `--moe-gpu-replay off`. The exit log line is
+"ggml_vulkan: flashnext GPU replay: N graphs, M replayed (P%)".
+
+**Rebase notes (b13447 → b13539).** Patch 1 keeps our `llama-moe-cache.cpp` (upstream's #34577 only reorders its
+own constructor). Patch 2: kept upstream's `pipeline_moe_vec` beside our pipelines, its `d_type` dmmv signature with our
+workgroup override, its device-lost check with our perf-logger sync; dropped our replay structs and code. Upstream
+split `test-backend-ops.cpp` into `tests/test-backend-ops/*.cpp`; our GLU skip went to `other.cpp`. Patch 3: Inkling's
+SWA inputs keep our `mix_row` (upstream #35177 removed the same copies). Patches 4–6 applied cleanly.
+
 ### Rev 38: memory on b13447, NemoChonk's KV estimate, server slots
 
 **What ran out.** On the board, rev 37's Flash-Next balanced, fast and balanced-replay rows were stopped by the test's

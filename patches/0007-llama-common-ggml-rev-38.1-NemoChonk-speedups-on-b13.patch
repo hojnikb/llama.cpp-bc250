@@ -1,0 +1,443 @@
+From 854816526d1122e59296b04c96720b903da73028 Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:04:06 +0100
+Subject: [PATCH 7/7] llama, common, ggml: rev 38.1 NemoChonk speedups on
+ b13539
+
+- moe-cache: the read-ahead reads its entries in 256 KiB chunks shared by 4 threads
+  (FLASHNEXT_PREFETCH_THREADS), plus threads on the copy on the other drive
+  (--moe-mirror, FLASHNEXT_PREFETCH_MIRROR; the last FLASHNEXT_PREFETCH_TAIL chunks
+  are left to the main drive). Rev 38 read each entry on one of 2 threads from the
+  main drive only, while NemoChonk's balanced decode takes ~88% of its misses from
+  the read-ahead.
+- graph: with substitution routing or cache-aware renormalization the routed weights
+  are added to the graph before the down projection, so that the Vulkan backend
+  fuses down projection, weighting and expert sum (MOE_DOWN_SUM, #33745).
+- sampler: top-p widens its partial sort 8x at a time instead of sorting the whole
+  vocabulary (262144 tokens of NemoChonk with Studio's top_k 0, top_p 0.95), unless
+  the sorted part holds less than half of p; LLAMA_TOP_P_FULL_SORT=1 restores the
+  old way.
+- --moe-gpu-replay now maps to upstream's command buffer reuse (#34011, on by
+  default; off sets GGML_VK_DISABLE_GRAPH_REPLAY); the rev 32 replay is dropped. The
+  Vulkan backend logs "flashnext GPU replay: N graphs, M replayed" at cleanup.
+
+Assisted-by: Claude
+---
+ common/arg.cpp                           |   5 +-
+ common/common.h                          |   2 +-
+ common/flashnext.cpp                     |   7 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     |   9 ++
+ src/llama-graph.cpp                      |   5 +
+ src/llama-moe-cache.cpp                  | 162 ++++++++++++++++-------
+ src/llama-sampler.cpp                    |   8 +-
+ 8 files changed, 145 insertions(+), 54 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index e4f19a90e..1ac4d61d4 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3020,8 +3020,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_env("LLAMA_ARG_MOE_ROUTE_PROTECT"));
+     add_opt(common_arg(
+         {"--moe-gpu-replay"}, "{on,off}",
+-        "flashnext (experiment): record each GPU split of a decode step once and replay its Vulkan command buffers while the\n"
+-        "graph stays the same, instead of recording them again for every token (default: off; GGML_VK_REPLAY=1 does the same)",
++        "flashnext: Vulkan command buffer reuse (upstream's graph replay, #34011): each GPU split of a decode step is recorded\n"
++        "once and its command buffers are submitted again while the graph stays the same (default: on; off sets\n"
++        "GGML_VK_DISABLE_GRAPH_REPLAY=1)",
+         [](common_params & params, const std::string & value) {
+             params.flashnext.gpu_replay = value == "on" || value == "1" || value == "true";
+         }
+diff --git a/common/common.h b/common/common.h
+index decbce45a..472627ec4 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -527,7 +527,7 @@ struct common_params_flashnext {
+     float   route_bias_mtp   = 0.0f;  // rev 29: the same for the MTP draft context only (FLASHNEXT_ROUTE_BIAS_MTP overrides)
+     float   route_cap        = 0.0f;  // rev 32: max displaced share of the kept router weight per token and layer, 0 = no cap
+     int32_t route_protect    = 0;     // rev 32: the router's top N experts are never displaced
+-    bool    gpu_replay       = false; // rev 32 experiment: replay recorded Vulkan command buffers (GGML_VK_REPLAY overrides)
++    bool    gpu_replay       = true;  // rev 38.1: upstream's Vulkan command buffer reuse; false sets GGML_VK_DISABLE_GRAPH_REPLAY
+     std::string warm         = "save";
+     bool        vision       = true;   // rev 36: false drops the vision projector in NVMe mode (--moe-vision off)
+     std::string hot_path;
+diff --git a/common/flashnext.cpp b/common/flashnext.cpp
+index 631284a44..ef1a29560 100644
+--- a/common/flashnext.cpp
++++ b/common/flashnext.cpp
+@@ -1005,9 +1005,10 @@ void common_flashnext_apply(common_params & params) {
+             LOG_INF("flashnext: CPU boost off\n");
+         }
+     }
+-    // rev 32 experiment: Vulkan command buffer replay, read by the Vulkan backend at its first graph
+-    if (fn.gpu_replay) {
+-        setenv("GGML_VK_REPLAY", "1", 0);
++    // rev 38.1: upstream's command buffer reuse (#34011) replaces the rev 32 replay; on unless --moe-gpu-replay off
++    if (!fn.gpu_replay) {
++        setenv("GGML_VK_DISABLE_GRAPH_REPLAY", "1", 0);
++        LOG_INF("flashnext: Vulkan command buffer reuse off (--moe-gpu-replay off)\n");
+     }
+     if (kv_q8) {
+         params.cache_type_k = GGML_TYPE_Q8_0;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 288b196e9..9e68e5404 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1618,6 +1618,7 @@ struct ggml_backend_vk_context {
+ 
+     // captured graphs, keyed by the graph's first node
+     std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
++    uint64_t fn_n_graphs = 0, fn_n_replayed = 0; // flashnext rev 38.1: logged at cleanup ("GPU replay: ...")
+     uint64_t vk_graph_lookup_count = 0;
+     vk_cached_graph * active_capture_graph = nullptr;
+     // pools of dropped captures, freed after the next synchronize
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 452f456e7..f0db614bd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17013,7 +17013,14 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->descriptor_set_idx = 0;
+ }
+ 
++static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx);
++
+ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
++    if (ctx->fn_n_graphs > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
++        // flashnext rev 38.1: how often upstream's command buffer reuse (#34011) replayed a split (the rev 32 log format)
++        GGML_LOG_INFO("ggml_vulkan: flashnext GPU replay: %llu graphs, %llu replayed (%.1f%%)\n", (unsigned long long) ctx->fn_n_graphs,
++            (unsigned long long) ctx->fn_n_replayed, 100.0*ctx->fn_n_replayed/ctx->fn_n_graphs);
++    }
+     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+     if (ctx->keepalive_thread.joinable()) {
+         ctx->keepalive_stop.set_value();
+@@ -18722,7 +18729,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         }
+     }
+ 
++    ctx->fn_n_graphs++;
+     if (vk_graph_replay && ggml_vk_graph_replay(ctx, cached)) {
++        ctx->fn_n_replayed++;
+         if (!ctx->device->support_async) {
+             ggml_vk_synchronize(ctx);
+         }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b59e5d654..b240e0a4d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3035,6 +3035,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             weights = ggml_reshape_3d(ctx0, wm, 1, n_expert_used, n_tokens);
+             cb(weights, "ffn_moe_weights_loaded", il);
+         }
++        if (cache.route_scale != nullptr || cache.renorm) {
++            // rev 38.1: the weights first, so that the down projection, the weighting and the expert sum are consecutive
++            // nodes, which the Vulkan backend fuses into one kernel (MOE_DOWN_SUM, upstream #33745)
++            ggml_build_forward_expand(gf, weights);
++        }
+         experts = ggml_mul(ctx0, experts, weights);
+         cb(experts, "ffn_moe_weighted", il);
+     }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index fb0599820..79cd5fc25 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -47,6 +47,9 @@ namespace {
+ // threads, while the GPU computes the current layer: the NVMe is otherwise idle about half of each decode token.
+ // Rev 12-13 used posix_fadvise(WILLNEED) for this, which served a third of the misses but made decode slower.
+ // copy() of the next layer takes the reads it needs (waiting for them if they are still running) and cancels the rest.
++// rev 38.1: the threads share each entry in 256 KiB chunks (before, one thread read a whole entry, so 2 threads kept at
++// most 2 reads in flight: ~540 MiB/s where the miss reads reach ~760), and threads of their own read chunks from the
++// copy on the other drive (--moe-mirror) like the miss reads do. They leave the last `tail` chunks to the main drive.
+ class fn_prefetcher {
+ public:
+     enum state_t : int { QUEUED = 0, READING = 1, DONE = 2, FAILED = 3, CANCELLED = 4 };
+@@ -54,14 +57,29 @@ public:
+     struct entry {
+         const uint8_t * src;
+         int    fd;
++        int    fd_m;   // the same file on the other drive, -1 if none
+         size_t foff;   // aligned file offset
+         size_t span;   // aligned bytes read
+         size_t pos;    // in buf
+         int    state;
+         bool   cancel;
++        uint32_t n_chunks;
++        uint32_t next;     // chunks claimed
++        uint32_t done;     // chunks read
++        uint32_t inflight; // chunks being read
++        bool     failed;
+     };
+ 
+-    fn_prefetcher(int n_threads, size_t cap) : cap(GGML_PAD(cap, 4096)) {
++    struct mirror_ctl {
++        std::atomic<bool>   * off   = nullptr;
++        std::atomic<size_t> * bytes = nullptr;
++        std::atomic<size_t> * fails = nullptr;
++    };
++
++    static constexpr size_t chunk = 256*1024;
++
++    fn_prefetcher(int n_threads, size_t cap, int n_mirror, int tail, mirror_ctl mc) :
++            cap(GGML_PAD(cap, 4096)), tail(tail), mc(mc) {
+         void * p = nullptr;
+         if (posix_memalign(&p, 4096, this->cap) != 0) {
+             p = nullptr;
+@@ -72,7 +90,10 @@ public:
+         }
+         entries.reserve(max_entries);
+         for (int i = 0; i < std::max(1, n_threads); ++i) {
+-            workers.emplace_back([this] { worker(); });
++            workers.emplace_back([this] { worker(0); });
++        }
++        for (int i = 0; i < n_mirror; ++i) {
++            workers.emplace_back([this] { worker(1); });
+         }
+     }
+ 
+@@ -92,13 +113,14 @@ public:
+ 
+     bool ok() const { return buf != nullptr && !workers.empty(); }
+ 
+-    // queues a read of [foff, foff + span) of fd for the data at src, false if it does not fit
+-    bool add(const uint8_t * src, int fd, size_t foff, size_t span) {
++    // queues a read of [foff, foff + span) of fd (fd_m: the copy, -1 if none) for the data at src, false if it does not fit
++    bool add(const uint8_t * src, int fd, size_t foff, size_t span, int fd_m = -1) {
+         std::lock_guard<std::mutex> lock(m);
+         if (used + span > cap || entries.size() >= max_entries) {
+             return false;
+         }
+-        entries.push_back({ src, fd, foff, span, used, QUEUED, false });
++        const uint32_t n = (uint32_t) ((span + chunk - 1)/chunk);
++        entries.push_back({ src, fd, fd_m, foff, span, used, QUEUED, false, n, 0, 0, 0, false });
+         used += GGML_PAD(span, 4096);
+         return true;
+     }
+@@ -137,12 +159,10 @@ public:
+         std::lock_guard<std::mutex> lock(m);
+         for (size_t i = 0; i < entries.size(); ++i) {
+             if (i >= keep.size() || !keep[i]) {
+-                entries[i].cancel = true;
+-                if (entries[i].state == QUEUED) {
+-                    entries[i].state = CANCELLED;
+-                }
++                cancel_locked(entries[i]);
+             }
+         }
++        cv_done.notify_all();
+     }
+ 
+     // waits for entry i, the data if it was read, nullptr otherwise (the caller reads it itself)
+@@ -161,10 +181,7 @@ public:
+     void reset(size_t & read_bytes) {
+         std::unique_lock<std::mutex> lock(m);
+         for (entry & e : entries) {
+-            e.cancel = true;
+-            if (e.state == QUEUED) {
+-                e.state = CANCELLED;
+-            }
++            cancel_locked(e);
+         }
+         cv_done.wait(lock, [&] { return n_reading == 0; });
+         read_bytes += bytes_read;
+@@ -176,54 +193,97 @@ public:
+     size_t size() const { return entries.size(); }
+ 
+ private:
+-    void worker() {
+-        static const size_t chunk = 256*1024;
++    void cancel_locked(entry & e) {
++        e.cancel = true;
++        if (e.state == QUEUED || (e.state == READING && e.inflight == 0)) {
++            e.state = e.done == e.n_chunks ? DONE : CANCELLED;
++        }
++    }
++
++    // the next chunk for a thread of this role, under the lock; false if there is none
++    bool pick(int role, size_t & ie, uint32_t & ic) {
++        size_t open = 0;
++        bool found = false;
++        for (size_t i = 0; i < entries.size(); ++i) {
++            const entry & e = entries[i];
++            if (e.cancel || e.failed || e.next >= e.n_chunks) {
++                continue;
++            }
++            open += e.n_chunks - e.next;
++            if (!found && (role == 0 || e.fd_m >= 0)) {
++                ie = i;
++                found = true;
++            }
++        }
++        if (!found) {
++            return false;
++        }
++        if (role == 1 && (open <= (size_t) tail || (mc.off && mc.off->load(std::memory_order_relaxed)))) {
++            return false;
++        }
++        ic = entries[ie].next++;
++        return true;
++    }
++
++    void worker(int role) {
+         for (;;) {
+             size_t i = 0;
++            uint32_t c = 0;
+             {
+                 std::unique_lock<std::mutex> lock(m);
+-                cv.wait(lock, [&] {
+-                    if (stop) {
+-                        return true;
+-                    }
+-                    for (i = 0; i < entries.size(); ++i) {
+-                        if (entries[i].state == QUEUED) {
+-                            return true;
+-                        }
+-                    }
+-                    return false;
+-                });
++                cv.wait(lock, [&] { return stop || pick(role, i, c); });
+                 if (stop) {
+                     return;
+                 }
+-                entries[i].state = READING;
++                entry & e = entries[i];
++                e.state = READING;
++                e.inflight++;
+                 n_reading++;
+             }
+             // entries is only cleared by reset(), which waits for n_reading == 0, so the entry stays valid
+             entry & e = entries[i];
+-            bool ok = true;
+-            size_t done = 0;
+-            while (done < e.span) {
+-                {
+-                    std::lock_guard<std::mutex> lock(m);
+-                    if (e.cancel) {
+-                        break;
++            const size_t off = (size_t) c*chunk;
++            const size_t n   = std::min(chunk, e.span - off);
++            bool ok = false;
++            if (role == 1 && e.fd_m >= 0) {
++                ok = read_chunk(e.fd_m, buf.get() + e.pos + off, n, e.foff + off);
++                if (ok && mc.bytes) {
++                    mc.bytes->fetch_add(n);
++                } else if (!ok && mc.fails && mc.off) {
++                    const size_t n_fail = mc.fails->fetch_add(1) + 1;
++                    if (n_fail == 1) {
++                        LLAMA_LOG_WARN("llama_moe_cache: flashnext mirror: a read-ahead read from the copy failed (%s), read from the main drive\n", strerror(errno));
++                    }
++                    if (n_fail == 16 && !mc.off->exchange(true)) {
++                        LLAMA_LOG_WARN("llama_moe_cache: flashnext mirror: 16 reads from the copy failed, it is not read any more\n");
+                     }
+                 }
+-                const size_t n = std::min(chunk, e.span - done);
+-                if (!read_chunk(e.fd, buf.get() + e.pos + done, n, e.foff + done)) {
+-                    ok = false;
+-                    break;
+-                }
+-                done += n;
++            }
++            if (!ok) {
++                ok = read_chunk(e.fd, buf.get() + e.pos + off, n, e.foff + off);
+             }
+             {
+                 std::lock_guard<std::mutex> lock(m);
+-                bytes_read += done;
+-                e.state = !ok ? FAILED : (done == e.span ? DONE : CANCELLED);
++                e.inflight--;
+                 n_reading--;
++                if (ok) {
++                    e.done++;
++                    bytes_read += n;
++                } else {
++                    e.failed = true;
++                }
++                if (e.inflight == 0) {
++                    if (e.done == e.n_chunks) {
++                        e.state = DONE;
++                    } else if (e.failed) {
++                        e.state = FAILED;
++                    } else if (e.cancel) {
++                        e.state = CANCELLED;
++                    }
++                }
+             }
+             cv_done.notify_all();
++            cv.notify_all();
+         }
+     }
+ 
+@@ -249,6 +309,8 @@ private:
+     }
+ 
+     const size_t cap;
++    const int    tail;
++    mirror_ctl   mc;
+     std::unique_ptr<uint8_t, decltype(&free)> buf{nullptr, &free};
+     // add() may append while a worker reads an entry: the capacity is reserved up front so that it never moves
+     static constexpr size_t max_entries = 256;
+@@ -2205,6 +2267,7 @@ struct llama_moe_cache::impl {
+         if (ov_hook) {
+             ov_hook(nullptr, nullptr);
+         }
++        pf.reset(); // rev 38.1: its mirror threads use the mirror counters, which are destroyed before it
+         if (el_thread.joinable()) {
+             {
+                 std::lock_guard<std::mutex> lk(el_stop_mutex);
+@@ -2955,16 +3018,23 @@ struct llama_moe_cache::impl {
+         if (!pf) {
+             const char * env_t = getenv("FLASHNEXT_PREFETCH_THREADS");
+             const char * env_m = getenv("FLASHNEXT_PREFETCH_MIB");
+-            const int    n_thr = env_t ? std::clamp(atoi(env_t), 1, 8) : 2;
++            // rev 38.1: 4 threads sharing the entries in chunks, plus the mirror threads on the copy (as for the misses)
++            const char * env_mt = getenv("FLASHNEXT_PREFETCH_MIRROR");
++            const char * env_tl = getenv("FLASHNEXT_PREFETCH_TAIL");
++            const int    n_thr = env_t ? std::clamp(atoi(env_t), 1, 8) : 4;
++            const int    n_mir = mirror_threads > 0 ? (env_mt ? std::clamp(atoi(env_mt), 0, 8) : mirror_threads) : 0;
++            const int    tail  = env_tl ? std::max(0, atoi(env_tl)) : 2;
+             const size_t mib   = env_m ? (size_t) std::clamp(atoi(env_m), 4, 512) : 32;
+-            pf = std::make_unique<fn_prefetcher>(n_thr, mib << 20);
++            pf = std::make_unique<fn_prefetcher>(n_thr, mib << 20, n_mir, tail,
++                fn_prefetcher::mirror_ctl{ &mirror_off, &mirror_bytes, &mirror_fails });
+             if (!pf->ok()) {
+                 pf.reset();
+                 pf_failed = true;
+                 LLAMA_LOG_WARN("llama_moe_cache: flashnext prefetch: could not start, prediction has no effect\n");
+                 return;
+             }
+-            LLAMA_LOG_INFO("llama_moe_cache: flashnext prefetch: %d thread(s), %zu MiB, O_DIRECT\n", n_thr, mib);
++            LLAMA_LOG_INFO("llama_moe_cache: flashnext prefetch: %d thread(s) in %zu KiB chunks%s, %zu MiB, O_DIRECT\n", n_thr,
++                fn_prefetcher::chunk >> 10, n_mir > 0 ? (", plus " + std::to_string(n_mir) + " on the copy (last " + std::to_string(tail) + " chunks left to the main drive)").c_str() : "", mib);
+         }
+         layer & l = layers[il];
+         group & g = groups[l.ig];
+@@ -2988,7 +3058,7 @@ struct llama_moe_cache::impl {
+                 }
+                 const size_t a = ref.offset & ~(size_t) 4095;
+                 const size_t b = GGML_PAD(ref.offset + size, 4096);
+-                if (!pf->add(src, ref.fd_direct, a, b - a)) {
++                if (!pf->add(src, ref.fd_direct, a, b - a, mirror_threads > 0 ? ref.fd_mirror : -1)) {
+                     break;
+                 }
+                 stats_pf.bytes += b - a;
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..1a020977d 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -1592,8 +1592,12 @@ static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_d
+         }
+ 
+         // we exceeded the current top-k heuristic -> increase k and continue
+-        if (!cur_p->sorted && i == k - 1) {
+-            k = cur_p->size;
++        // flashnext rev 38.1: in steps of 8x instead of sorting the whole vocabulary at once (262144 tokens of NemoChonk:
++        // ~11 ms per token with top_k 0, top_p 0.95 vs ~1 ms when the mass is within the first few thousand tokens);
++        // when the sorted part holds less than half of p, the rest is spread thin and the whole vocabulary is sorted
++        if (!cur_p->sorted && i == k - 1 && k < cur_p->size) {
++            static const bool full_sort = getenv("LLAMA_TOP_P_FULL_SORT") != nullptr; // the old way, for comparisons
++            k = full_sort || cum_sum < 0.5f*ctx->p ? cur_p->size : std::min<size_t>(cur_p->size, k*8);
+             llama_token_data_array_partial_sort(*cur_p, k, buf_sort);
+             pdata = buf_sort.data();
+         }
+-- 
+2.43.0
+

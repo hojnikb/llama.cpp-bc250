@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev381 MODEL.gguf        # rev 38.1: NemoChonk speed (read-ahead, fused kernels, reuse, sampling), Flash-Next, Inkling, KL (~2.5 h; FN_PARTS)
 #   ./fn-bench.sh rev38 MODEL.gguf         # rev 38 (= rev37 mode): everything so far: Inkling-2, Flash-Next, NemoChonk, KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev30 MODEL.gguf         # rev 30: the new presets (B = 1, q8_0 KV), quality-exact, the fitted predictor, mirror + routing, ub 4096, KL (~90 min)
 #   ./fn-bench.sh rev29 MODEL.gguf         # rev 29: substitution cache-aware routing (--moe-route-bias), q8_0 KV, ubatch 4096, KL (~75 min)
@@ -21,7 +22,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -141,11 +142,15 @@ server_run() { # label, server args... -> one TSV row
         # a hung server must not stall the whole run (rev 21: balanced-cache+1024 waited forever)
         # rev 23: through the chat endpoint (chat template), so the model answers instead of continuing the list of
         # sentences (rev 22: quality's replies looped, 44-72% distinct 4-word sequences)
+        # rev 38.1: FN_REQ_STUDIO=1 samples as Studio does for NemoChonk (top_k 0, top_p 0.95, min_p 0.01, temperature 0.7)
         res=$(python3 -c "
 import json, sys
-print(json.dumps({'messages': [{'role': 'user', 'content': sys.argv[1]}], 'max_tokens': int(sys.argv[2]), 'temperature': 0,
-                  'cache_prompt': False, 'ignore_eos': True}))
-" "$prompt" "$n_gen" |
+r = {'messages': [{'role': 'user', 'content': sys.argv[1]}], 'max_tokens': int(sys.argv[2]), 'temperature': 0,
+     'cache_prompt': False, 'ignore_eos': True}
+if sys.argv[3] == '1':
+    r.update({'temperature': 0.7, 'top_k': 0, 'top_p': 0.95, 'min_p': 0.01, 'seed': 42})
+print(json.dumps(r))
+" "$prompt" "$n_gen" "${FN_REQ_STUDIO:-0}" |
         curl -s --max-time "${FN_REQ_TIMEOUT_S:-600}" "localhost:$port/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
         python3 -c "
 import sys, json
@@ -491,6 +496,181 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev381)
+    # rev 38.1 (llama.cpp b13539): NemoChonk-Nano speed first. FN_PARTS="nc fn ink kl" picks the parts (default all):
+    #   nc:   NemoChonk (FN_NEMOCHONK=FILE, first shard): smoke questions; balanced and quality with the rev 38.1 changes
+    #         (read-ahead in chunks on 4 threads plus the USB copy, the fused down projection + expert sum with
+    #         substitution routing, upstream's command buffer reuse, the top-p sort); each change against the rev 38 way
+    #         (-pfold: the read-ahead of rev 38, -noreuse: no command buffer reuse, -studio-oldtopp: the old top-p sort);
+    #         candidates: read-ahead in quality (-ra2/-ra4) and more of it in balanced (-ra4), ubatch 1024 (a larger
+    #         cache, slower prompts), Studio's sampling (-studio); long prompts; KL of the presets and the candidates
+    #   fn:   Flash-Next: the presets and the new read-ahead (regressions after the sync)
+    #   ink:  Inkling-2-Mini at 32k (regression check: upstream changed its SWA inputs)
+    #   kl:   Flash-Next KL of the presets (rev 37: quality-exact 0.1037, quality 0.206, balanced 0.319)
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; on_exit' EXIT
+    parts=" ${FN_PARTS:-nc fn ink kl} "
+    part() { [[ $parts == *" $1 "* ]]; }
+    fn_model=$model
+    mode_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: NVMe mode for\|flashnext: preset\|flashnext: nemochonk\|flashnext: Vulkan command buffer" "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-200 | tr '\n' ' ')"
+        echo "#   $1: $( { grep -h "llama_context: n_ctx  \|llama_context: n_ubatch\|MoE cache size" "$f" || true; } | head -n 3 | sed 's/.*\(llama_context: \|impl: *\)//; s/  */ /g' | cut -c1-100 | tr '\n' ';')"
+    }
+    stats_line() { # label: routing, read-ahead, mirror, hit rate and I/O lines of a row
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        { grep -hE "flashnext (route|prefetch): .*(replaced|predicted)|flashnext mirror: .*read from the copy|ubatch <= 8: hits|flashnext I/O: .*MiB/s|flashnext decode: [0-9]+ layer calls|flashnext prefetch: [0-9] thread" "$f" || true; } |
+            sed 's/^[0-9. ]*[IW] [a-z_]*: /#   '"$1"': /' | cut -c1-240 | tail -n 7
+    }
+    smoke_run() { # label, server args...: three questions with known answers through the chat endpoint
+        local label=$1; shift
+        echo "# $label: $(fn_wait_mem) MiB available before start"
+        while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
+        "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
+        local pid=$! ok=0 q a e r
+        server_pid=$pid
+        for _ in $(seq 1 900); do
+            curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && { ok=1; break; }
+            kill -0 $pid 2>/dev/null || break
+            sleep 1
+        done
+        if [ $ok = 1 ]; then
+            local pass=0
+            for q in "What is the capital of France? Answer with one word.|paris" "What is 17 * 23? Answer with the number only.|391" \
+                     "Translate to German: The cat sleeps on the warm windowsill.|katze"; do
+                a=${q%|*}; e=${q##*|}
+                r=$(python3 -c 'import json,sys; print(json.dumps({"messages":[{"role":"user","content":sys.argv[1]}],"max_tokens":512,"temperature":0,"chat_template_kwargs":{"reasoning_effort":"low"}}))' "$a" |
+                    curl -s --max-time "${FN_REQ_TIMEOUT_S:-600}" "localhost:$port/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
+                    python3 -c 'import json,sys
+try:
+    r=json.load(sys.stdin); m=r["choices"][0]["message"]; t=r.get("timings",{})
+    print(((m.get("content") or "").strip().replace("\n"," ")[:160]) + "  [gen %d tok @ %.2f tok/s]" % (t.get("predicted_n",0), t.get("predicted_per_second",0)))
+except Exception as ex:
+    print("FAILED", ex)' 2>&1)
+                if echo "$r" | grep -qi "$e"; then pass=$((pass + 1)); echo "#   $label PASS: $r"; else echo "#   $label FAIL ($a): $r"; fi
+            done
+            echo "#   $label: $pass/3 answers right"
+        else
+            echo "#   $label: the server did not start: $(tail -n 2 "$out.$label.log" | tr '\n' ' ' | cut -c1-200)"
+        fi
+        stop_pid $pid || true
+        server_pid=
+        gov_unpin
+    }
+    # ---- NemoChonk-Nano
+    nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
+    [ -n "$nc" ] || nc=$(fn_find_model '*NemoChonk*Nano*.gguf')
+    if part nc && [ -n "$nc" ]; then
+        echo "# NemoChonk: $nc"
+        model=$nc
+        nc_usb=$(find_usb_copy)
+        [ -n "$nc_usb" ] && echo "# NemoChonk copy on a USB drive: $nc_usb (read by --moe-mirror auto, now by the read-ahead too)" ||
+            echo "# no copy of NemoChonk on a USB drive (<drive>/models): the -pfold rows then compare 2 against 4 threads only"
+        smoke_run "nc-smoke" --nvme-mode on
+        server_run "nc-balanced"                --nvme-mode on --moe-preset balanced
+        FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0 \
+        server_run "nc-balanced-pfold"          --nvme-mode on --moe-preset balanced
+        server_run "nc-balanced-noreuse"        --nvme-mode on --moe-preset balanced --moe-gpu-replay off
+        server_run "nc-balanced-ra4"            --nvme-mode on --moe-preset balanced --moe-read-ahead 4
+        server_run "nc-balanced-ub1024"         --nvme-mode on --moe-preset balanced --nvme-ubatch 1024
+        FN_REQ_STUDIO=1 server_run "nc-balanced-studio" --nvme-mode on --moe-preset balanced
+        FN_REQ_STUDIO=1 LLAMA_TOP_P_FULL_SORT=1 server_run "nc-balanced-studio-oldtopp" --nvme-mode on --moe-preset balanced
+        server_run "nc-quality"                 --nvme-mode on --moe-preset quality
+        FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0 \
+        server_run "nc-quality-ra2-pfold"       --nvme-mode on --moe-preset quality --moe-read-ahead 2
+        server_run "nc-quality-ra2"             --nvme-mode on --moe-preset quality --moe-read-ahead 2
+        server_run "nc-quality-ra4"             --nvme-mode on --moe-preset quality --moe-read-ahead 4
+        server_run "nc-quality-ub1024"          --nvme-mode on --moe-preset quality --nvme-ubatch 1024
+        server_run "nc-quality-exact"           --nvme-mode on --moe-preset quality-exact
+        server_run "nc-quality-exact-ra2"       --nvme-mode on --moe-preset quality-exact --moe-read-ahead 2
+        server_run "nc-fast"                    --nvme-mode on --moe-preset fast
+        FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "nc-long" --nvme-mode on --moe-preset quality-exact -c 32768
+        ncrows=(nc-balanced nc-balanced-pfold nc-balanced-noreuse nc-balanced-ra4 nc-balanced-ub1024 nc-balanced-studio
+                nc-balanced-studio-oldtopp nc-quality nc-quality-ra2-pfold nc-quality-ra2 nc-quality-ra4 nc-quality-ub1024
+                nc-quality-exact nc-quality-exact-ra2 nc-fast nc-long)
+        for l in "${ncrows[@]}"; do mode_line "$l"; stats_line "$l"; done
+        echo "# read-ahead and command buffer reuse do not change quality-exact's output"
+        same_text nc-quality-exact nc-quality-exact-ra2
+        same_text nc-balanced nc-balanced-noreuse
+        echo "# NemoChonk summary (rev 37 board: balanced 11.27 tok/s (88.7 ms), mirror 12.96, quality 6.83, quality-exact 3.73, fast 9.43;"
+        echo "#   rev 38 Studio logs: balanced 95.4 ms = I/O 57.4 + between layers 26.1 + between tokens 10.6; quality 143.8 = 105.4 + 26.6 + 10.4)"
+        rev32_summary "${ncrows[@]}" || true
+        if part kl && [ -x "$here/llama-perplexity" ]; then
+            echo "# NemoChonk KL divergence against its exact run (router's own experts), 2 x 512 tokens, one token at a time"
+            kl_base="$out.kld-nc-ref.bin"
+            # the perplexity tool keeps the logits of every token: 262,144 x 4 bytes each (512 MiB at -c 512)
+            ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+            kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+            if [ -s "$kl_base" ]; then
+                kld_run nc-quality-exact     "$ncr" --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_run nc-quality-exact-ra2 "$ncr" --moe-preset quality-exact --moe-read-ahead 2 -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_run nc-quality           "$ncr" --moe-preset quality -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_run nc-quality-ra2       "$ncr" --moe-preset quality --moe-read-ahead 2 -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_run nc-balanced          "$ncr" --moe-preset balanced -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_run nc-balanced-ra4      "$ncr" --moe-preset balanced --moe-read-ahead 4 -b 512 --kl-divergence-base "$kl_base" --kl-divergence
+                kld_table nc-quality-exact nc-quality-exact-ra2 nc-quality nc-quality-ra2 nc-balanced nc-balanced-ra4 || true
+                echo "    (rev 37 board: quality-exact 0.035, quality 0.082, balanced 0.199; quality-exact-ra2 must equal quality-exact)"
+            fi
+            rm -f "$kl_base"
+        fi
+        model=$fn_model
+    elif part nc; then
+        echo "# NemoChonk-Nano not found (FN_NEMOCHONK=/path/...-00001-of-00002.gguf): no NemoChonk rows"
+    fi
+    # ---- Flash-Next
+    if part fn && [ -n "$model" ] && [ -f "$model" ]; then
+        echo "# Flash-Next: $model"
+        server_run "balanced"        --nvme-mode on --moe-preset balanced
+        FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0 \
+        server_run "balanced-pfold"  --nvme-mode on --moe-preset balanced
+        server_run "balanced-noreuse" --nvme-mode on --moe-preset balanced --moe-gpu-replay off
+        server_run "quality"         --nvme-mode on --moe-preset quality
+        server_run "quality-ra2"     --nvme-mode on --moe-preset quality --moe-read-ahead 2
+        server_run "quality-exact"   --nvme-mode on --moe-preset quality-exact
+        server_run "fast"            --nvme-mode on --moe-preset fast
+        fnrows=(balanced balanced-pfold balanced-noreuse quality quality-ra2 quality-exact fast)
+        for l in "${fnrows[@]}"; do mode_line "$l"; stats_line "$l"; done
+        same_text balanced balanced-noreuse
+        echo "# Flash-Next summary (rev 37 board: quality 97.4 ms, quality-exact 213; rev 34: balanced 62.5, replay 59.6)"
+        rev32_summary "${fnrows[@]}" || true
+    elif part fn; then
+        echo "# no Flash-Next model given: no Flash-Next rows"
+    fi
+    # ---- Inkling-2-Mini (regular mode)
+    ink=${INKLING:-$(fn_find_model '*inkling*2*mini*.gguf')}
+    if part ink && [ -n "$ink" ]; then
+        echo "# Inkling: $ink"
+        model=$ink
+        server_run "ink-32k" -c 32768 --flash-attn on --ctx-checkpoints 9
+        mode_line ink-32k
+        echo "# Inkling (rev 37 board: 57.8 tok/s at 32k)"
+        rev32_summary ink-32k || true
+        model=$fn_model
+    elif part ink; then
+        echo "# Inkling-2-Mini not found (INKLING=/path/...gguf): no Inkling row"
+    fi
+    # ---- Flash-Next KL divergence
+    if part kl && part fn && [ -n "$model" ] && [ -f "$model" ] && [ -x "$here/llama-perplexity" ]; then
+        kctx=${FN_KLD_CTX:-512}
+        echo "# Flash-Next KL divergence, ${FN_KLD_CHUNKS:-2} x $kctx tokens of fn-kld-text.txt, one token at a time"
+        kl_base="$out.kld-ref.bin"
+        kld_run ref --moe-preset quality-exact --moe-dynamic-k off --moe-cache-aware 0 -ctk f16 -ctv f16 -b "$kctx" --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            for p in quality-exact quality balanced; do
+                kld_run "$p" --moe-preset "$p" -b "$kctx" --kl-divergence-base "$kl_base" --kl-divergence
+            done
+            kld_table quality-exact quality balanced || true
+            echo "    (rev 37 board: quality-exact 0.1037, quality 0.206, balanced 0.319)"
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
     ;;
 rev37|rev38)
     # rev 37 (llama.cpp b13447), rev 38: one run over everything so far. FN_PARTS="ink fn long kl nc" picks the parts (default all):
