@@ -5,7 +5,74 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 40 — rev 39's board results; the prompt room experiment (2026-12-21, not yet tested on the board)
+## rev 40.1 — rev 40's board results: the prompt room fixed, fast with routing (2026-12-21, not yet tested on the board)
+Rev 40 board run (fn-rev40-test-20261221-125034, 64 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads). Every row
+with `--moe-prompt-room on` failed; the rest ran normally.
+
+NemoChonk, server rows (warm-up + 3 requests; tok/s as the client saw it, ms a token from the exit log):
+
+| row | tok/s | ms/token (exit) | lowest MemAvailable |
+|---|---|---|---|
+| balanced | 18.7 | 68.8 | 1562 |
+| quality / read-ahead 1 | 11.2 / 10.8 | 115.2 / 116.8 | 1517 / 1210 |
+| fast with routing (`--moe-route-bias 1 --moe-cache-aware 3`) | **20.1** | **63.5** | 1705 |
+| Studio's sampling, CPU / GPU (`-bs`) | 16.4 / 15.4 | 75.7 / 78.6 | 1730 / 1489 |
+| long prompt (quality, 32k, ~9,500 tokens) | 11.8; prompts 66 tok/s | 129.8 | 911 |
+| 128k (balanced, ~16,300 tokens) | 14.3; prompts 77 tok/s | 109.2 (cache 4080 MiB) | 1522 |
+| any row with the prompt room | 1.3–2.0, then killed | | 81–556 |
+
+NemoChonk, fixed text (2 × 512 tokens one at a time):
+
+| run | ms/token | KL | same top token |
+|---|---|---|---|
+| exact | 380.8 | 0 | |
+| quality | 132.2 (rev 39: 145.1) | 0.0728 | 88.6% |
+| quality, read-ahead 1 | 134.1 | 0.0790 | 86.9% |
+| "quality-lite" (`--moe-dynamic-k 4:8:0.7`) | 108.4 | 0.121 | 86.7% |
+| quality-lite + `--moe-route-bias 0.5` | 138.8 | 0.089 | 86.1% |
+| balanced | 96.2 (rev 39: 89.3) | 0.193 | 83.3% |
+| fast with routing | 85.3 | 0.384 | 74.3% |
+
+Findings:
+- **The prompt room sent every decode step to the CPU.** Its 4 GiB of extra slot capacity made each cache bank (one
+  tensor per expert matrix) larger than `maxStorageBufferRange` (4 GiB on RADV without 64-bit indexing). ggml-vulkan
+  then refuses the expert ops, so the scheduler ran them on the CPU: "29 GPU + 29 CPU splits", 500–750 ms a token.
+  The sandbox's lavapipe never got near the limit.
+- **It also measured the room wrong and grew at the wrong time.** The room was taken from the first decode step
+  (warm-up, empty context: 1718 MiB at 32k, 2742 at 128k), and the cache grew right after the first ubatch of a
+  long prompt, whose compute buffers then grew with the context and the watchdog killed the server. Giving back
+  `room × n_tokens/n_ubatch` before short prompts was also too little: a 318-token ubatch took most of the room.
+- **fast with substitution routing is the fastest NemoChonk preset:** 63.5 ms a token against balanced's 68.8 (rev 39's
+  plain fast: 108.2), 85.3 vs 96.2 on the fixed text, for twice balanced's KL (0.384, PPL ×1.41). That is what fast is
+  for, and plain fast was slower than balanced: it becomes the default.
+- Read-ahead 1 in quality: no gain on any measure. Read-ahead 2 stays.
+- "quality-lite" lies between quality and balanced (108 ms, KL 0.121) slightly below the line joining them; not a
+  preset for now. Route bias 0.5 is worse than quality on both counts.
+- Studio's sampling on the GPU (`-bs`) is no faster (between tokens 11.6 vs 11.5 ms).
+- `-c 65536` with balanced ran at 32k: the presets cap the context unless it is above 65536 (by design; Studio's
+  64000 gets 32k in balanced).
+- The same binary gave quality 145.1 → 132.2 and balanced 89.3 → 96.2 ms on the fixed text between rev 39's and
+  rev 40's runs: about ±8% from run to run, so only larger differences count.
+
+Changes:
+- **Cache banks capped at the GPU's op limit.** The MoE cache asks ggml-vulkan for the largest tensor an op may read
+  (new `ggml_backend_vk_max_tensor_bytes`: `maxStorageBufferRange`, or the buffer limit with 64-bit indexing) and plans
+  at most that many slots per bank, logging "at most N slots" when it cuts. On the board that caps NemoChonk's cache
+  at ~8 GiB (two banks); the plain plans (4–6.2 GiB) are below it.
+- **Prompt room, fixed (still opt-in, `--moe-prompt-room on`):**
+  - measured when the context is created: the decode graph at the full context is sized with
+    `ggml_backend_sched_reserve_size` and the room is prompt reserve − that (logged as "compute buffers X MiB for
+    prompts, Y MiB for decoding");
+  - before the first ubatch of every prompt the cache gives back the whole room if MemAvailable would otherwise fall
+    under 768 + 128 MiB;
+  - no growth while a prompt runs, and the monitor's samples restart after each release.
+- **fast for NemoChonk:** cache-aware rank 3 and substitution routing bias 1 unless `--moe-cache-aware` /
+  `--moe-route-bias` say otherwise. Flash-Next's fast is unchanged.
+- fn-bench.sh rev401 and `scripts/fn-rev40.1-test.sh` (NemoChonk only, ~1.5 h): balanced, quality and Studio's sampling
+  with and without the room, the new fast, 32k and 128k long prompts with and without the room, KL of fast and
+  balanced. The memory summary gets a "CPU sp" column (decode splits on the CPU: 1 is normal).
+
+## rev 40 — rev 39's board results; the prompt room experiment (2026-12-21, board results in rev 40.1)
 Rev 39 board run (fn-rev39-test-20261221-103219, 54 min, unsloth UD-Q4_K_XL, every row with the USB copy unless it
 says otherwise; ~20% of the expert reads came from the copy). 3 of 3 smoke answers right.
 

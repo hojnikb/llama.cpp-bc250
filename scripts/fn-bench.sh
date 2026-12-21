@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev401 MODEL.gguf        # rev 40.1: NemoChonk-Nano only: the fixed prompt room, fast with routing (~1.5 h)
 #   ./fn-bench.sh rev40 MODEL.gguf         # rev 40: NemoChonk-Nano only: the prompt room, 128k context, preset candidates (~2.5 h; FN_PARTS)
 #   ./fn-bench.sh rev39 MODEL.gguf         # rev 39: NemoChonk-Nano only: speed rows with the USB copy, fixed-text speed and KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev381 MODEL.gguf        # rev 38.1: NemoChonk speed (read-ahead, fused kernels, reuse, sampling), Flash-Next, Inkling, KL (~2.5 h; FN_PARTS)
@@ -24,7 +25,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -552,6 +553,135 @@ rev32)
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
+rev401)
+    # rev 40.1: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~1.5 h), with the USB copy when there is one.
+    # Rev 40's prompt room sent every decode step to the CPU (the bigger cache made a bank larger than the 4 GiB a GPU
+    # op may read) and ran out of memory on long prompts; rev 40.1 caps the banks, measures the room at the full context,
+    # gives all of it back before every prompt and does not grow during prompts. Parts (FN_PARTS, default "speed long kl"):
+    #   speed: smoke questions with the room; balanced, quality and Studio's sampling with and without the room; fast (rev
+    #          40.1: substitution routing by default)
+    #   long:  ~9,500-token prompts at 32k (quality) and ~16,000-token prompts at 128k (balanced), with and without the room
+    #   kl:    fixed-text runs: exact, fast, balanced
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    export FN_BENCH_RUNS=${FN_BENCH_RUNS:-3}
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; on_exit' EXIT
+    parts=" ${FN_PARTS:-speed long kl} "
+    part() { [[ $parts == *" $1 "* ]]; }
+    nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
+    [ -n "$nc" ] || nc=$(fn_find_model '*NemoChonk*Nano*.gguf')
+    [ -n "$nc" ] || { echo "# NemoChonk-Nano not found (FN_NEMOCHONK=/path/...-00001-of-00002.gguf)"; exit 1; }
+    model=$nc
+    echo "# NemoChonk: $nc"
+    nc_usb=$(find_usb_copy)
+    if [ -n "$nc_usb" ]; then
+        echo "# copy on a USB drive: $nc_usb; every row reads it (--moe-mirror auto, as Studio does)"
+        export LLAMA_ARG_MOE_MIRROR=auto
+    else
+        echo "# no copy on a USB drive (<drive>/models/<the shards>): every row reads the M.2 drive only"
+    fi
+    mode_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: preset\|flashnext: nemochonk" "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-160 | tr '\n' ' ')"
+    }
+    # the prompt room and the memory of each row: compute buffers reserved for prompts, the room measured after the first
+    # prompt, the cache at the start, its largest and its last size, shrinks before prompts, the lowest MemAvailable
+    room_summary() { # labels...
+        python3 - "$out" "$@" <<'PY'
+import re, sys, os
+out, labels = sys.argv[1], sys.argv[2:]
+rows = {}
+for line in open(out, errors="replace"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) >= 6 and f[1] in ("1", "2", "3"):
+        try:
+            rows.setdefault(f[0], []).append((float(f[2]), float(f[4])))
+        except ValueError:
+            pass
+print("    %-26s %8s %8s %9s %9s %7s %18s %8s %8s %6s" % ("row", "ms/tok", "prompt/s", "compute", "room", "cache", "start/max/end", "pp shr", "lowest", "CPU sp"))
+for l in labels:
+    p = f"{out}.{l}.log"
+    if not os.path.exists(p):
+        continue
+    t = open(p, errors="replace").read()
+    r = rows.get(l)
+    tg = 1000.0/(sum(x[1] for x in r)/len(r)) if r and all(x[1] > 0 for x in r) else 0
+    pp = sum(x[0] for x in r)/len(r) if r else 0
+    # GPU and host compute buffers of the last reserve (both are system memory on the board)
+    cg = re.findall(r"sched_reserve:\s+Vulkan0 compute buffer size =\s+([\d.]+) MiB", t)
+    ch = re.findall(r"sched_reserve:\s+Vulkan_Host compute buffer size =\s+([\d.]+) MiB", t)
+    comp = [str(float(cg[-1]) + (float(ch[-1]) if ch else 0))] if cg else []
+    room = re.findall(r"flashnext prompt room: (\d+) MiB, (\d+) shrinks", t)
+    if not room:  # rev 40.1: the room is known at the start, the exit line may be missing (a killed row)
+        room = [(x, "?") for x in re.findall(r"flashnext prompt room: prompts need (\d+) MiB", t)]
+    start = re.findall(r"flashnext elastic cache: (\d+) MiB committed", t)
+    summ = re.findall(r"flashnext elastic cache: (\d+) shrinks, (\d+) grows, now (\d+) MiB, smallest (\d+) MiB of up to (\d+) MiB, lowest MemAvailable seen (-?\d+) MiB", t)
+    grown = [int(x) for x in re.findall(r"flashnext elastic cache: [^\n]*?-> (\d+) MiB", t)]
+    s = summ[-1] if summ else None
+    st = start[0] if start else "?"
+    mx = max(grown + [int(st)]) if st != "?" else "?"
+    print("    %-26s %8.1f %8.1f %9s %9s %7s %18s %8s %8s %6s" % (l, tg, pp, ("%.0f MiB" % float(comp[0])) if comp else "-",
+          (room[-1][0] + " MiB") if room else "off", (s[4] if s else "-"), "%s/%s/%s" % (st, mx, s[2] if s else "?"),
+          room[-1][1] if room else "-", (s[5] + " MiB") if s else "-",
+          # decode splits on the CPU (1 = the input embeddings; rev 40's room rows had 29: the experts ran on the CPU)
+          (re.findall(r"\(decode\), per graph [\d.]+ ms in compute_splits: [\d.]+ GPU \+ ([\d.]+) CPU splits", t) or ["-"])[-1]))
+PY
+    }
+    if part speed; then
+        smoke_run "nc-smoke" --nvme-mode on --moe-prompt-room on
+        server_run "nc-balanced"            --nvme-mode on --moe-preset balanced
+        server_run "nc-balanced-room"       --nvme-mode on --moe-preset balanced --moe-prompt-room on
+        server_run "nc-quality"             --nvme-mode on --moe-preset quality
+        server_run "nc-quality-room"        --nvme-mode on --moe-preset quality --moe-prompt-room on
+        server_run "nc-fast"                --nvme-mode on --moe-preset fast
+        FN_REQ_STUDIO=1 server_run "nc-balanced-studio"      --nvme-mode on --moe-preset balanced
+        FN_REQ_STUDIO=1 server_run "nc-balanced-studio-room" --nvme-mode on --moe-preset balanced --moe-prompt-room on
+        rows=(nc-balanced nc-balanced-room nc-quality nc-quality-room nc-fast nc-balanced-studio nc-balanced-studio-room)
+        for l in "${rows[@]}"; do mode_line "$l"; done
+        echo "# NemoChonk summary (rev 40 board, decode per token at exit: balanced 68.8 ms, quality 115.2, fast-route 63.5,"
+        echo "#   Studio sampling 75.7)"
+        rev32_summary "${rows[@]}" || true
+        echo "# memory and the prompt room"
+        room_summary "${rows[@]}" || true
+    fi
+    if part long; then
+        long_s=${FN_LONG_SENTENCES:-760}
+        FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-long"           --nvme-mode on --moe-preset quality -c 32768
+        FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-long-room"      --nvme-mode on --moe-preset quality -c 32768 --moe-prompt-room on
+        s128=${FN_128K_SENTENCES:-1300}
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k"      --nvme-mode on --moe-preset balanced -c 131072
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k-room" --nvme-mode on --moe-preset balanced -c 131072 --moe-prompt-room on
+        lrows=(nc-long nc-long-room nc-128k nc-128k-room)
+        for l in "${lrows[@]}"; do mode_line "$l"; done
+        echo "# long prompts (rev 40 board: nc-long 129.8 ms a token, prompts 66 tok/s, lowest 911 MiB; nc-128k 109.2 ms,"
+        echo "#   prompts 77 tok/s, cache 4080 MiB, lowest 1522 MiB)"
+        rev32_summary "${lrows[@]}" || true
+        room_summary "${lrows[@]}" || true
+    fi
+    if part kl && [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence against the exact run (router's own experts) and fixed-text decode speed, 2 x 512 tokens, one at a time"
+        kl_base="$out.kld-nc-ref.bin"
+        ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+        kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kv=(-b 512 --kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run nc-fast            "$ncr" --moe-preset fast "${kv[@]}"
+            kld_run nc-balanced        "$ncr" --moe-preset balanced "${kv[@]}"
+            klr=(nc-fast nc-balanced)
+            kld_table "${klr[@]}" || true
+            echo "    (rev 40 board: fast-route 0.384, balanced 0.193, quality 0.073)"
+            kld_speed nc-ref "${klr[@]}"
+            echo "    (rev 40 board, USB copy: exact 380.8, fast-route 85.3, balanced 96.2, quality 132.2 ms)"
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
+    ;;
 rev40)
     # rev 40: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2.5 h), reading the USB copy when there is one (as
     # Studio does). Parts (FN_PARTS, default "speed long kl"):
@@ -602,7 +732,7 @@ for line in open(out, errors="replace"):
             rows.setdefault(f[0], []).append((float(f[2]), float(f[4])))
         except ValueError:
             pass
-print("    %-26s %8s %8s %9s %9s %7s %18s %8s %8s" % ("row", "ms/tok", "prompt/s", "compute", "room", "cache", "start/max/end", "pp shr", "lowest"))
+print("    %-26s %8s %8s %9s %9s %7s %18s %8s %8s %6s" % ("row", "ms/tok", "prompt/s", "compute", "room", "cache", "start/max/end", "pp shr", "lowest", "CPU sp"))
 for l in labels:
     p = f"{out}.{l}.log"
     if not os.path.exists(p):
@@ -616,15 +746,19 @@ for l in labels:
     ch = re.findall(r"sched_reserve:\s+Vulkan_Host compute buffer size =\s+([\d.]+) MiB", t)
     comp = [str(float(cg[-1]) + (float(ch[-1]) if ch else 0))] if cg else []
     room = re.findall(r"flashnext prompt room: (\d+) MiB, (\d+) shrinks", t)
+    if not room:  # rev 40.1: the room is known at the start, the exit line may be missing (a killed row)
+        room = [(x, "?") for x in re.findall(r"flashnext prompt room: prompts need (\d+) MiB", t)]
     start = re.findall(r"flashnext elastic cache: (\d+) MiB committed", t)
     summ = re.findall(r"flashnext elastic cache: (\d+) shrinks, (\d+) grows, now (\d+) MiB, smallest (\d+) MiB of up to (\d+) MiB, lowest MemAvailable seen (-?\d+) MiB", t)
     grown = [int(x) for x in re.findall(r"flashnext elastic cache: [^\n]*?-> (\d+) MiB", t)]
     s = summ[-1] if summ else None
     st = start[0] if start else "?"
     mx = max(grown + [int(st)]) if st != "?" else "?"
-    print("    %-26s %8.1f %8.1f %9s %9s %7s %18s %8s %8s" % (l, tg, pp, ("%.0f MiB" % float(comp[0])) if comp else "-",
+    print("    %-26s %8.1f %8.1f %9s %9s %7s %18s %8s %8s %6s" % (l, tg, pp, ("%.0f MiB" % float(comp[0])) if comp else "-",
           (room[-1][0] + " MiB") if room else "off", (s[4] if s else "-"), "%s/%s/%s" % (st, mx, s[2] if s else "?"),
-          room[-1][1] if room else "-", (s[5] + " MiB") if s else "-"))
+          room[-1][1] if room else "-", (s[5] + " MiB") if s else "-",
+          # decode splits on the CPU (1 = the input embeddings; rev 40's room rows had 29: the experts ran on the CPU)
+          (re.findall(r"\(decode\), per graph [\d.]+ ms in compute_splits: [\d.]+ GPU \+ ([\d.]+) CPU splits", t) or ["-"])[-1]))
 PY
     }
     if part speed; then

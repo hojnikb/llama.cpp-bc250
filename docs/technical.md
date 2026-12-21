@@ -694,6 +694,31 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 40.1: what rev 40's board run showed about the prompt room
+
+**Bank size.** The cache keeps one bank tensor per expert matrix of a group (NemoChonk: one group of 28 layers), sized
+for every slot it may ever have. The decode graph reads a bank as one source tensor, and ggml-vulkan's `supports_op`
+rejects sources larger than `maxStorageBufferRange` unless the shaders index with 64 bits (not on the BC-250's RADV).
+Rev 40's 4 GiB of room capacity pushed the banks past it (balanced: 10.2 GiB of capacity), the expert ops went to
+the CPU ("29 GPU + 29 CPU splits" in the scheduler timing) and decoding fell to 1.3–2 tok/s; the prompt graph, which
+copies the experts it needs out of the cache, was unaffected. The 128k row's capacity (8.2 GiB) stayed below and its
+graph was normal. The planner now caps the slots of each bank at `ggml_backend_vk_max_tensor_bytes` (and logs it),
+for every cache, not only with the room: `--moe-cache-extra` could hit the same limit.
+
+**Measuring the room.** Rev 40 took it from the first decode step after a release, which in the server is the
+warm-up at an empty context, so the decode buffers looked almost free. Rev 40.1 sizes the decode graph at the full
+context while reserving (`graph_reserve(..., sizes)` → `ggml_backend_sched_reserve_size`, no allocation) and logs
+"compute buffers X MiB for prompts, Y MiB for decoding".
+
+**Prompts.** After a release the prompt graph is allocated at the size of each ubatch, and later ubatches of a long
+prompt need more as the context fills, up to the reserve. Rev 40 let the monitor grow the cache between them (+1.7 GiB
+after the first ubatch of the 128k row) and gave back only `room · n_tokens/n_ubatch` before short prompts, while a
+318-token ubatch took most of the room. Rev 40.1:
+- before the first ubatch of a prompt, gives back the whole room if MemAvailable would otherwise fall under
+  `low + step` (768 + 128 MiB);
+- drops pending growth and does not grow while a prompt runs;
+- restarts the monitor's "lowest while computing" samples after each release, so growth is judged on decoding alone.
+
 ### Rev 40: compute buffers and the prompt room
 
 **What rev 39's board run showed.** ggml-alloc does not keep the buffers reserved at start: when a graph needs more
