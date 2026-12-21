@@ -469,7 +469,8 @@ built folder.
 - `fn-rev40.1-test.sh` (fn-bench.sh rev401) tests NemoChonk-Nano only, about 1.5 hours, with the USB copy when there
   is one. `FN_PARTS="speed long kl"`: balanced, quality and Studio's sampling with and without `--moe-prompt-room on`,
   the new fast; ~9,500-token prompts at 32k and ~16,000-token prompts at 128k with and without the room; KL of fast and
-  balanced.
+  balanced. Every run logs what holds the memory at the start and the end; `FN_DROP_CACHES=1` drops the page cache
+  first (root or passwordless sudo).
 - `fn-rev40-test.sh` (fn-bench.sh rev40) tests NemoChonk-Nano only, about 2.5 hours, with the USB copy when there is
   one. `FN_PARTS="speed long kl"`:
   - `speed`: balanced, quality and balanced at 64k, each with and without `--moe-prompt-room on`; quality with

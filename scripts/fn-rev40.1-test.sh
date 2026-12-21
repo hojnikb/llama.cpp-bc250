@@ -3,6 +3,7 @@
 #
 #   ./fn-rev40.1-test.sh                    # FN_NEMOCHONK=/path/...-00001-of-00002.gguf if it is not in the HF cache or ~/models
 #   FN_PARTS="speed" ./fn-rev40.1-test.sh   # only the server rows; "long" the long prompts, "kl" the fixed-text runs
+#   FN_DROP_CACHES=1 ./fn-rev40.1-test.sh   # drop the page cache and compact memory first (root or passwordless sudo)
 #
 # fn-bench.sh rev401, through fn-cache-test.sh. Every row reads the USB copy when there is one, as Studio does.
 # Rev 40.1 fixes --moe-prompt-room (still opt-in): rev 40's bigger cache made a bank larger than the 4 GiB one GPU op

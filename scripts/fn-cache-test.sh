@@ -39,6 +39,18 @@ if [ -z "$FLASHNEXT" ]; then
     say "  Qwen3.8 Flash-Next not found; set FLASHNEXT=/path/to/the/first/shard.gguf"
     exit 1
 fi
+# rev 40.1: what holds the memory, and optionally drop the caches first
+fn_mem_report "  memory: " | tee -a "$log"
+if [ "${FN_DROP_CACHES:-0}" = 1 ]; then
+    before=$(fn_mem_avail_mib)
+    if fn_drop_caches; then
+        sleep 2
+        say "  FN_DROP_CACHES=1: caches dropped and memory compacted: MemAvailable $before -> $(fn_mem_avail_mib) MiB"
+        fn_mem_report "  memory after: " | tee -a "$log"
+    else
+        say "  FN_DROP_CACHES=1: needs root (run as root, or allow passwordless sudo for it); caches left as they are"
+    fi
+fi
 avail=$(fn_mem_avail_mib)
 say "  memory available now: $avail MiB"
 if [ "$avail" -lt 13000 ]; then
@@ -82,6 +94,7 @@ say "== $bench_mode: $(date +%T), $(fn_wait_mem) MiB available"
 ./fn-bench.sh "$bench_mode" "$FLASHNEXT" 2>&1 | tee -a "$log"
 rc=${PIPESTATUS[0]}
 say "== $bench_mode: done in $(( (SECONDS - t0) / 60 )) min, exit $rc"
+fn_mem_report "  memory at the end: " | tee -a "$log"
 [ "$rc" = 3 ] && say "== stopped early: a llama-server could not be stopped (see the lines above); reboot before the next run"
 if [ -s "$here/$name.watchdog" ]; then
     say "== watchdog kills:"; tee -a "$log" < "$here/$name.watchdog"

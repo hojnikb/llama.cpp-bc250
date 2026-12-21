@@ -71,6 +71,10 @@ Changes:
 - fn-bench.sh rev401 and `scripts/fn-rev40.1-test.sh` (NemoChonk only, ~1.5 h): balanced, quality and Studio's sampling
   with and without the room, the new fast, 32k and 128k long prompts with and without the room, KL of fast and
   balanced. The memory summary gets a "CPU sp" column (decode splits on the CPU: 1 is normal).
+- The test logs where the memory is at the start and the end (page cache, shared memory/tmpfs, slab, swap, zram, the
+  GPU's GTT, the five largest processes). `FN_DROP_CACHES=1` drops the page cache and compacts memory first (as root
+  or through passwordless `sudo -n`; otherwise it says so and goes on). MemAvailable already counts the reclaimable
+  cache, so expect tens of MiB from it; the report shows what else holds memory.
 
 ## rev 40 — rev 39's board results; the prompt room experiment (2026-12-21, board results in rev 40.1)
 Rev 39 board run (fn-rev39-test-20261221-103219, 54 min, unsloth UD-Q4_K_XL, every row with the USB copy unless it

@@ -17,6 +17,44 @@ fn_mem_avail_mib() {
     awk '/^MemAvailable:/ { print int($2/1024) }' /proc/meminfo
 }
 
+# rev 40.1: where the memory is, one line plus the largest processes (MemAvailable already counts the reclaimable
+# page cache; Shmem/tmpfs and the GPU's GTT are not reclaimable)
+fn_mem_report() { # prefix
+    local p=${1:-}
+    awk -v p="$p" '
+        { v[$1] = int($2/1024) }
+        END {
+            printf "%stotal %d, available %d, free %d, page cache %d (shared/tmpfs %d), buffers %d, kernel slab %d reclaimable + %d not, swap used %d of %d MiB\n",
+                p, v["MemTotal:"], v["MemAvailable:"], v["MemFree:"], v["Cached:"], v["Shmem:"], v["Buffers:"],
+                v["SReclaimable:"], v["SUnreclaim:"], v["SwapTotal:"] - v["SwapFree:"], v["SwapTotal:"]
+        }' /proc/meminfo
+    local d gtt vram
+    d=$(fn_gpu_dir)
+    if [ -n "$d" ]; then
+        gtt=$(cat "$d/mem_info_gtt_used" 2>/dev/null || true)
+        vram=$(cat "$d/mem_info_vram_used" 2>/dev/null || true)
+        [ -n "$gtt$vram" ] && echo "${p}GPU: GTT ${gtt:+$((gtt >> 20))} MiB, VRAM carve-out ${vram:+$((vram >> 20))} MiB in use"
+    fi
+    if [ -r /sys/block/zram0/mm_stat ]; then
+        awk -v p="$p" '{ printf "%szram: %d MiB stored in %d MiB\n", p, $1/1048576, $3/1048576 }' /sys/block/zram0/mm_stat
+    fi
+    echo "${p}largest processes (RSS MiB):"
+    ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -5 | awk -v p="$p" '{ printf "%s  %6d  %s\n", p, $1/1024, $2 }'
+}
+
+# rev 40.1: FN_DROP_CACHES=1: write back, drop the page cache and the reclaimable slab, compact memory. Needs root:
+# runs through sudo -n (never asks for a password; without passwordless sudo it says so and goes on)
+fn_drop_caches() {
+    local cmd='sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
+    sync
+    if [ "$(id -u)" = 0 ]; then
+        sh -c "$cmd" && return 0
+    elif command -v sudo > /dev/null && sudo -n true 2> /dev/null; then
+        sudo -n sh -c "$cmd" && return 0
+    fi
+    return 1
+}
+
 # wait until MemAvailable stops rising (the driver frees a finished process's buffers a little later), max 30 s
 fn_wait_mem() {
     local prev=0 cur i
