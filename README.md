@@ -23,14 +23,14 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 40.1).** Rev 40.1 is checked in the sandbox only. On the board, rev 40's `--moe-prompt-room on`
-> made the cache banks larger than one GPU op may read, so the experts ran on the CPU (about 2 tok/s), and it ran out of
-> memory on long prompts. Rev 40.1 fixes both; the room stays opt-in until `scripts/fn-rev40.1-test.sh` (NemoChonk only,
-> ~1.5 hours) measures it.
+> **Test status (rev 40.2).** Rev 40.2 is checked in the sandbox only. On the board, rev 40.1's
+> `--moe-prompt-room on` made quality 13% faster (12.5 tok/s against 10.8) but long prompts with short replies 9–23%
+> slower: it gave back ~2 GiB of cache before every prompt. Rev 40.2 gives back only what the compute buffers are
+> about to grow by, keeps the most valuable experts when it shrinks and prepares growth ahead. The room stays opt-in
+> until `scripts/fn-rev40.2-test.sh` (NemoChonk only, ~1.5 hours) measures it.
 >
-> Measured on rev 40 (NemoChonk-Nano, unsloth UD-Q4_K_XL, with the USB copy): balanced 18.7 tok/s, quality 11.2;
-> `fast` with substitution routing 20.1 tok/s at twice balanced's KL, now the `fast` default for NemoChonk. 128k
-> context works at 14.3 tok/s (a 4 GiB cache) with prompts at 77 tok/s.
+> Measured on rev 40.1 (NemoChonk-Nano, unsloth UD-Q4_K_XL, with the USB copy): fast 21.5 tok/s, balanced 17.8,
+> quality 10.8 (12.5 with the room); 128k context 13.4 tok/s with prompts at 75 tok/s.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
 > Studio's custom llama.cpp folder to get rev 38–40.
@@ -332,10 +332,10 @@ cd dist/llama.cpp-bc250
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
   some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
   Linux can share the 16 GB without either of them calling the out-of-memory killer.
-- **Prompt room (experiment, rev 40, fixed in 40.1).** `--moe-prompt-room on`: prompts need larger compute buffers
-  than decoding (the board reserves 1.7 GiB of them at 32k and 2.7 GiB at 128k). With this on they are freed after each
-  prompt, the elastic cache grows into that memory while decoding, and gives it back before the next prompt. Off
-  until the board says so.
+- **Prompt room (experiment, rev 40–40.2).** `--moe-prompt-room on`: prompts need larger compute buffers than decoding
+  (the board reserves 1.7 GiB of them at 32k and 2.7 GiB at 128k). With this on they are freed after each prompt, the
+  elastic cache grows into that memory while decoding, and gives back what the compute buffers need whenever they
+  grow again, keeping its most valuable experts. Off until the board says so.
 - **GPU clock boost.** Flash-Next keeps the GPU busy only about 13% of each token, in short
   bursts between disk reads. [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)
   reasonably concludes nothing is happening and naps at about 600 MHz, which makes
@@ -451,6 +451,8 @@ The eight patches:
 8. **rev 39:** read-ahead in every NemoChonk preset, top-p in three passes.
 9. **rev 40:** the prompt room (opt-in): compute buffers freed after prompts, the elastic cache grows into them.
 10. **rev 40.1:** cache banks capped at the GPU's op limit, the prompt room fixed, NemoChonk's fast with routing.
+11. **rev 40.2:** the prompt room gives back exactly what the compute buffers need, compacts before shrinking and
+    allocates growth ahead.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -466,6 +468,9 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev40.2-test.sh` (fn-bench.sh rev402) tests NemoChonk-Nano only, about 1.5 hours, with the USB copy when there
+  is one: balanced, quality and Studio's sampling with and without `--moe-prompt-room on`; 32k long prompts with 64-
+  and 256-token replies with and without it, and a 4096-token prompt batch with it; 128k with and without it.
 - `fn-rev40.1-test.sh` (fn-bench.sh rev401) tests NemoChonk-Nano only, about 1.5 hours, with the USB copy when there
   is one. `FN_PARTS="speed long kl"`: balanced, quality and Studio's sampling with and without `--moe-prompt-room on`,
   the new fast; ~9,500-token prompts at 32k and ~16,000-token prompts at 128k with and without the room; KL of fast and
@@ -545,8 +550,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev40.1-test.sh` attached: board results are how defaults get changed around here.
-Rev 40.1 has not been run on the board yet.
+archive of `./fn-rev40.2-test.sh` attached: board results are how defaults get changed around here.
+Rev 40.2 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

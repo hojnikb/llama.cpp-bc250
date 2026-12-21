@@ -5,7 +5,57 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 40.1 — rev 40's board results: the prompt room fixed, fast with routing (2026-12-21, not yet tested on the board)
+## rev 40.2 — rev 40.1's board results: the prompt room gives back exactly what is needed (2026-12-21, not yet tested on the board)
+Rev 40.1 board run (fn-rev401-test-20261221-173351, 62 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop
+session running). Smoke 3/3, no watchdog kills, one CPU split per decode step in every row: the bank cap works.
+
+NemoChonk server rows (client ms a token, mean of 3 runs; exit decode per token; lowest MemAvailable):
+
+| row | without the room | with `--moe-prompt-room on` | change |
+|---|---|---|---|
+| balanced | 56.3 (17.8 tok/s), 71.0, 1479 MiB | 53.6 (18.7), 68.5, 1135 MiB | −5% |
+| quality | 92.3 (10.8), 124.5, 1081 MiB | **80.3** (12.5), **100.6**, 1045 MiB | **−13%** |
+| Studio's sampling (balanced) | 66.8, 77.5 | 66.4, 78.3 | 0 |
+| 32k, ~9,500-token prompt, 64-token reply (quality) | 86.8, 131.3, 798 MiB | 94.7, 141.4, 774 MiB | +9% |
+| 128k, ~16,300-token prompt (balanced, 1 run) | 74.9, 111.1, cache 4096 MiB | 92.4, 120.5, cache up to 6832 | +23% |
+| fast (substitution routing, the rev 40.1 default) | **46.6** (21.5 tok/s), 61.4 | | |
+
+Fixed text: exact 390.7 ms, fast 74.9 (KL 0.384), balanced 88.3 (KL 0.198).
+
+Findings:
+- With the room the cache grew by the whole room (balanced 5760 → 7488 MiB, quality 5168 → 7312) and expert I/O fell
+  (quality 92.8 → 67.5 ms a token).
+- **Long prompts lost more than that.** Before every prompt the cache gave back the whole room (quality: 7312 → 5344
+  MiB, 2288 → 1671 slots); a shrink drops the top slots, which are the ones grown last and hold the experts decoding
+  used most recently; and the regrow (one ~2 GiB step a request) stalled a decode step (between tokens +1 to +7 ms a
+  token on average). A 64-token reply does not repay it.
+- Prompts are read-bound: at 2048 tokens a batch uses nearly every expert of every layer, which are read once per
+  batch (32k prompts 66.7 tok/s, 128k 75 tok/s).
+- The memory report: 15452 MiB total, 14.0 GiB available at the start; the desktop held ~0.9 GiB (plasmashell 369,
+  kwin 242, konsole 98, kded6 88, Xwayland 76 MiB); 263 MiB were in swap by the end.
+
+Changes (the room stays opt-in):
+- **Exact give-back.** ggml-alloc calls a new grow callback (`ggml_backend_sched_set_grow_callback`) with the bytes the
+  compute buffers are about to grow by, before reallocating them; the cache gives back what MemAvailable lacks for
+  that (low mark + 128 MiB), after the scheduler has synchronized. Nothing is given back before a prompt any more, and
+  growths under 16 MiB (the decode graph as the context fills) are left to the monitor. No growth during prompts, as
+  in rev 40.1.
+- **Compaction before a shrink.** The experts in the slots a shrink retires are ranked by their decayed CRF (the
+  cache's own recency and frequency value) and moved into the lowest-valued slots below the cut (empty ones first), as
+  long as they are worth more; one batched in-buffer copy per bank (`ggml_backend_vk_buffer_copy_regions`).
+- **Growth allocated ahead.** When the monitor decides to grow while a ubatch runs, it allocates the sparse blocks in
+  its own thread first (`ggml_backend_vk_sparse_buffer_spare`: the driver clears the memory there); the next ubatch
+  only binds them. Unused blocks are freed when the growth does not happen or memory is needed.
+- The resize log lines give their time; the exit log adds "N ms resizing, M experts moved before shrinks".
+- fn-bench.sh rev402 and `scripts/fn-rev40.2-test.sh` (NemoChonk only, ~1.5 h): balanced, quality and Studio's sampling
+  with and without the room; 32k long prompts with 64- and 256-token replies with and without the room; a 4096-token
+  prompt batch with the room (exploration); 128k with and without the room. `FN_PARTS="speed long kl"` adds the KL
+  runs. The memory summary adds "resize/moved".
+
+Sandbox (lavapipe): moved experts read back identical to the model's (`FLASHNEXT_DEBUG_COMPACT=1`: 160 moves checked,
+all banks match); a growth with the blocks allocated ahead took 0 ms to bind.
+
+## rev 40.1 — rev 40's board results: the prompt room fixed, fast with routing (2026-12-21, board results in rev 40.2)
 Rev 40 board run (fn-rev40-test-20261221-125034, 64 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads). Every row
 with `--moe-prompt-room on` failed; the rest ran normally.
 

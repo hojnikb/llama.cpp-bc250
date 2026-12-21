@@ -694,6 +694,31 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 40.2: giving back only what is needed
+
+**The grow callback.** `ggml_gallocr_reserve_n` (reached from the scheduler when a graph does not fit its buffers,
+after `ggml_backend_sched_synchronize`) now computes, before freeing anything, how much the buffers will grow
+(sum over the buffers it reallocates of new − current size) and calls `galloc->grow_cb` with it. Measuring calls and
+shared buffers do not call it. The context installs the callback when the room is on; the cache's `make_room` gives
+back `low + step + bytes − MemAvailable` when that is positive: at once if no other context sharing the cache is
+computing (after synchronizing every device), otherwise at that context's next ubatch. Growths under 16 MiB are
+ignored (the monitor's low mark covers them). This replaces rev 40.1's give-back of the whole room before every
+prompt: a short prompt after a release grows the buffers by what that prompt needs; a long prompt grows them ubatch
+by ubatch as the context fills.
+
+**Compaction.** The cache is an LRU over slots with frequency classes; a shrink to n slots retires [n, n_active),
+which after a regrow holds the experts decoding loaded last. `el_compact` ranks the filled slots above the cut by
+`decayed_crf` (uses, halved every 128 tokens) and the slots below it (empty = −1) the other way round, pairs them while
+the upper one is worth more, copies the data of every pair in one `vkCmdCopyBuffer` per bank (and per scale bank),
+then moves the keys: the lower slot's old expert leaves the cache, the upper slot is left empty for `shrink`.
+
+**Growth ahead of time.** Committing a sparse block allocates `VkDeviceMemory`, which the driver clears, then binds
+it. When the monitor decides to grow while a ubatch runs, `el_spare_plan` computes the blocks each bank buffer will
+commit, the monitor releases its lock and calls `ggml_backend_vk_sparse_buffer_spare(buffer, n)` (allocation under a
+global spare mutex, outside the device's queue), and only then sets the pending target; the commit takes spare blocks
+of the full block size before allocating. Spares left over (a prompt came first, or less was needed) are freed on the
+next monitor tick with no pending target, and by `make_room` first.
+
 ### Rev 40.1: what rev 40's board run showed about the prompt room
 
 **Bank size.** The cache keeps one bank tensor per expert matrix of a group (NemoChonk: one group of 28 layers), sized

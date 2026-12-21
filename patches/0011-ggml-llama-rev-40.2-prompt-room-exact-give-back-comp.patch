@@ -1,0 +1,690 @@
+From 8546bc2615898ede0c9f7b3d41205b17621bf323 Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:09:55 +0100
+Subject: [PATCH] ggml, llama: rev 40.2 prompt room: exact give-back,
+ compaction, growth allocated ahead
+
+- ggml-alloc: a grow callback runs before the compute buffers are
+  reallocated larger (ggml_backend_sched_set_grow_callback); the elastic
+  cache gives back exactly what MemAvailable lacks for it, in place of
+  rev 40.1's whole room before every prompt
+- before a shrink retires slots, the most valuable experts in them are
+  copied into the least valuable lower slots (one batched in-buffer copy
+  per bank, ggml_backend_vk_buffer_copy_regions)
+- the monitor allocates the sparse blocks of a growth ahead
+  (ggml_backend_vk_sparse_buffer_spare); the next ubatch only binds them
+- resize timing and moved experts in the logs
+
+Assisted-by: Claude
+---
+ ggml/include/ggml-alloc.h                    |   4 +
+ ggml/include/ggml-backend.h                  |   2 +
+ ggml/include/ggml-vulkan.h                   |   4 +
+ ggml/src/ggml-alloc.c                        |  38 +++
+ ggml/src/ggml-backend.cpp                    |   4 +
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  79 ++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h     |   6 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         |   6 +
+ src/llama-context.cpp                        |   7 +
+ src/llama-moe-cache.cpp                      | 267 ++++++++++++++++---
+ src/llama-moe-cache.h                        |   2 +
+ 11 files changed, 387 insertions(+), 32 deletions(-)
+
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 27587f868..9ca025b0d 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -77,6 +77,10 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
+ // ggml_gallocr_alloc_graph); false if they are shared with another allocator
+ GGML_API bool ggml_gallocr_release_buffers(ggml_gallocr_t galloc);
+ 
++// flashnext rev 40.2: cb(user, bytes) runs before the buffers grow by bytes (not for measuring, not for shared buffers)
++typedef void (*ggml_gallocr_grow_cb)(void * user, size_t bytes);
++GGML_API void ggml_gallocr_set_grow_callback(ggml_gallocr_t galloc, ggml_gallocr_grow_cb cb, void * user);
++
+ // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+ // and are freed with the last of these allocators
+ // graphs of allocators that share buffers must not be computed at the same time, the caller orders them
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index bf6f7e37c..8b4e33ade 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -381,6 +381,8 @@ extern "C" {
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+     // flashnext rev 40: synchronize and free the compute buffers; the next graph allocates them at its own size
+     GGML_API bool                       ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
++    // flashnext rev 40.2: cb(user, bytes) runs before the compute buffers grow by bytes
++    GGML_API void                       ggml_backend_sched_set_grow_callback(ggml_backend_sched_t sched, void (*cb)(void * user, size_t bytes), void * user);
+ 
+     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index 2728cce3c..d46f4d7e0 100644
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -39,6 +39,10 @@ GGML_BACKEND_API size_t ggml_backend_vk_sparse_buffer_committed(ggml_backend_buf
+ // flashnext rev 40.1: the largest tensor an op may read on this buffer type's device (maxStorageBufferRange unless the
+ // shaders index with 64 bits); a larger source sends the op to the CPU
+ GGML_BACKEND_API size_t ggml_backend_vk_max_tensor_bytes(ggml_backend_buffer_type_t buft);
++// flashnext rev 40.2: keep n sparse blocks allocated ahead (bound by the next commit); returns how many there are
++GGML_BACKEND_API size_t ggml_backend_vk_sparse_buffer_spare(ggml_backend_buffer_t buffer, size_t n);
++// flashnext rev 40.2: copy n regions of size bytes within one device buffer in one submission
++GGML_BACKEND_API bool ggml_backend_vk_buffer_copy_regions(ggml_backend_buffer_t buffer, size_t n, const size_t * src, const size_t * dst, size_t size);
+ 
+ // flashnext rev 25: fn(ud) runs once, right before the next submit of work to a Vulkan queue (nullptr clears it)
+ GGML_BACKEND_API void ggml_backend_vk_set_pre_submit(void (*fn)(void *), void * ud);
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index da30bca78..8aa665a53 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -518,8 +518,17 @@ struct ggml_gallocr {
+ 
+     struct leaf_alloc * leaf_allocs; // [n_leafs]
+     int n_leafs;
++
++    // flashnext rev 40.2: called with the bytes the buffers are about to grow by, before they are reallocated
++    ggml_gallocr_grow_cb grow_cb;
++    void * grow_cb_user;
+ };
+ 
++void ggml_gallocr_set_grow_callback(ggml_gallocr_t galloc, ggml_gallocr_grow_cb cb, void * user) {
++    galloc->grow_cb      = cb;
++    galloc->grow_cb_user = user;
++}
++
+ static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
+     struct ggml_gallocr_buf_pool * pool = (struct ggml_gallocr_buf_pool *)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
+     GGML_ASSERT(pool != NULL);
+@@ -968,6 +977,35 @@ static bool ggml_gallocr_reserve_n_impl(
+         }
+     }
+ 
++    // flashnext rev 40.2: tell the owner how much the buffers grow before they do (it can make room for it)
++    if (galloc->grow_cb && !no_alloc && !ggml_gallocr_buf_pool_shared(galloc)) {
++        size_t grow = 0;
++        for (int i = 0; i < galloc->n_buffers; i++) {
++            bool dup = false;
++            for (int j = 0; j < i; j++) {
++                dup = dup || galloc->buf_tallocs[j] == galloc->buf_tallocs[i];
++            }
++            if (dup) {
++                continue;
++            }
++            bool   realloc  = galloc->buffers[i] == NULL;
++            size_t new_size = 0;
++            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
++                const size_t cur_chunk = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
++                const size_t new_chunk = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
++                new_size += new_chunk;
++                realloc = realloc || new_chunk > cur_chunk;
++            }
++            const size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
++            if (realloc && new_size > cur_size) {
++                grow += new_size - cur_size;
++            }
++        }
++        if (grow > 0) {
++            galloc->grow_cb(galloc->grow_cb_user, grow);
++        }
++    }
++
+     // reallocate buffers if needed
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         // if the buffer type is used multiple times, we reuse the same buffer
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 1797c650e..adc33dcad 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2887,6 +2887,10 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
+     return sched->bufts[backend_index];
+ }
+ 
++void ggml_backend_sched_set_grow_callback(ggml_backend_sched_t sched, void (*cb)(void * user, size_t bytes), void * user) {
++    ggml_gallocr_set_grow_callback(sched->galloc, cb, user);
++}
++
+ bool ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
+     for (int i = 0; i < sched->n_backends; i++) {
+         ggml_backend_synchronize(sched->backends[i]);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 9db30680f..4dc94d1d3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -1167,6 +1167,15 @@ ggml_backend_buffer_t ggml_backend_vk_sparse_buffer_alloc(ggml_backend_buffer_ty
+     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+ }
+ 
++static std::mutex & ggml_vk_sparse_spare_mutex() {
++    static std::mutex m;
++    return m;
++}
++
++static size_t ggml_vk_sparse_mem_size(const vk_buffer & buf, size_t bsize) {
++    return GGML_PAD(bsize, buf->device->device.getBufferMemoryRequirements(buf->buffer).alignment);
++}
++
+ static vk_buffer ggml_vk_sparse_of(ggml_backend_buffer_t buffer) {
+     if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_vk_buffer_interface.free_buffer) {
+         return {};
+@@ -1204,6 +1213,16 @@ bool ggml_backend_vk_sparse_buffer_commit(ggml_backend_buffer_t buffer, size_t o
+         if (commit && !buf->sparse_blocks[b]) {
+             // the last block can be shorter; the memory size must still be a multiple of the alignment
+             const size_t msize = GGML_PAD(bsize, device->device.getBufferMemoryRequirements(buf->buffer).alignment);
++            if (msize == ggml_vk_sparse_mem_size(buf, bs)) {
++                // rev 40.2: a block allocated ahead
++                std::lock_guard<std::mutex> lk(ggml_vk_sparse_spare_mutex());
++                if (!buf->sparse_spare.empty()) {
++                    buf->sparse_blocks[b] = buf->sparse_spare.back();
++                    buf->sparse_spare.pop_back();
++                    binds.push_back({ boff, msize, buf->sparse_blocks[b], 0, {} });
++                    continue;
++                }
++            }
+             try {
+                 buf->sparse_blocks[b] = device->device.allocateMemory({ msize, buf->sparse_mem_type, &flags_info });
+             } catch (const vk::SystemError & e) {
+@@ -1250,6 +1269,66 @@ bool ggml_backend_vk_sparse_buffer_commit(ggml_backend_buffer_t buffer, size_t o
+     return ok;
+ }
+ 
++// rev 40.2: keep n full blocks allocated but unbound (allocate or free to get there); safe to call from another thread
++// while the buffer's other blocks are in use. Returns the number of spare blocks
++size_t ggml_backend_vk_sparse_buffer_spare(ggml_backend_buffer_t buffer, size_t n) {
++    vk_buffer buf = ggml_vk_sparse_of(buffer);
++    if (!buf) {
++        return 0;
++    }
++    vk_device device = buf->device;
++    const size_t msize = ggml_vk_sparse_mem_size(buf, buf->sparse_block);
++    vk::MemoryAllocateFlagsInfo flags_info{};
++    if (device->buffer_device_address) {
++        flags_info.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
++    }
++    for (;;) {
++        vk::DeviceMemory m;
++        {
++            std::lock_guard<std::mutex> lk(ggml_vk_sparse_spare_mutex());
++            if (buf->sparse_spare.size() > n) {
++                m = buf->sparse_spare.back();
++                buf->sparse_spare.pop_back();
++            } else if (buf->sparse_spare.size() == n) {
++                return n;
++            }
++        }
++        if (m) {
++            device->device.freeMemory(m);
++            continue;
++        }
++        // allocate outside the lock: this is the slow part (the driver clears the memory)
++        try {
++            m = device->device.allocateMemory({ msize, buf->sparse_mem_type, &flags_info });
++        } catch (const vk::SystemError &) {
++            std::lock_guard<std::mutex> lk(ggml_vk_sparse_spare_mutex());
++            return buf->sparse_spare.size();
++        }
++        std::lock_guard<std::mutex> lk(ggml_vk_sparse_spare_mutex());
++        buf->sparse_spare.push_back(m);
++    }
++}
++
++// rev 40.2: copy n regions of size bytes within one buffer in a single submission (the regions must not overlap)
++bool ggml_backend_vk_buffer_copy_regions(ggml_backend_buffer_t buffer, size_t n, const size_t * src, const size_t * dst, size_t size) {
++    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_vk_buffer_interface.free_buffer) {
++        return false;
++    }
++    if (n == 0) {
++        return true;
++    }
++    vk_buffer buf = ((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer;
++    std::vector<VkBufferCopy> regions(n);
++    for (size_t i = 0; i < n; ++i) {
++        regions[i] = { src[i], dst[i], size };
++    }
++    std::lock_guard<std::recursive_mutex> guard(buf->device->mutex);
++    vk_context subctx = ggml_vk_begin_sync_ctx(buf->device, buf->device->transfer_queue->cmd_pool);
++    vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer) buf->buffer, (VkBuffer) buf->buffer, (uint32_t) n, regions.data());
++    ggml_vk_submit_sync(buf->device, subctx);
++    return true;
++}
++
+ size_t ggml_backend_vk_sparse_buffer_committed(ggml_backend_buffer_t buffer) {
+     vk_buffer buf = ggml_vk_sparse_of(buffer);
+     if (!buf) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 9e68e5404..ab35f304d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1273,6 +1273,9 @@ struct vk_buffer_struct {
+     size_t sparse_block = 0;
+     uint32_t sparse_mem_type = 0;
+     std::vector<vk::DeviceMemory> sparse_blocks;
++    // flashnext rev 40.2: blocks allocated ahead by the elastic cache's monitor thread, bound by the next commit (guarded
++    // by ggml_vk_sparse_spare_mutex()); allocating and clearing the memory then happens outside the decode step
++    std::vector<vk::DeviceMemory> sparse_spare;
+ 
+     ~vk_buffer_struct() {
+         if (size == 0) {
+@@ -1291,6 +1294,9 @@ struct vk_buffer_struct {
+                 device->device.freeMemory(m);
+             }
+         }
++        for (vk::DeviceMemory m : sparse_spare) {
++            device->device.freeMemory(m);
++        }
+     }
+ };
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 07ef47f66..d8d136da5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -21071,6 +21071,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_vk_max_tensor_bytes") == 0) {
+         return (void *) ggml_backend_vk_max_tensor_bytes;
+     }
++    if (strcmp(name, "ggml_backend_vk_sparse_buffer_spare") == 0) {
++        return (void *) ggml_backend_vk_sparse_buffer_spare;
++    }
++    if (strcmp(name, "ggml_backend_vk_buffer_copy_regions") == 0) {
++        return (void *) ggml_backend_vk_buffer_copy_regions;
++    }
+     if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
+         return (void *) ggml_backend_vk_fusion_stats_init;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d3272575d..6750ebd15 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1283,6 +1283,13 @@ void llama_context::sched_reserve() {
+             fn_pp_bytes/1048576.0, fn_tg_bytes/1048576.0);
+         if (fn_pp_bytes > fn_tg_bytes) {
+             moe_cache->set_prompt_room(fn_pp_bytes - fn_tg_bytes);
++            // rev 40.2: whenever the compute buffers are about to grow, the cache gives back what they need
++            ggml_backend_sched_set_grow_callback(sched.get(), [](void * user, size_t bytes) {
++                auto * ctx = (llama_context *) user;
++                if (ctx->moe_cache) {
++                    ctx->moe_cache->make_room(ctx, ctx->backend_ptrs, bytes);
++                }
++            }, this);
+         }
+     }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index c9b844033..f8cb5e0ea 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2672,6 +2672,12 @@ struct llama_moe_cache::impl {
+     ggml_backend_buffer_t (*el_alloc)(ggml_backend_buffer_type_t, size_t, size_t *) = nullptr;
+     bool   (*el_commit)(ggml_backend_buffer_t, size_t, size_t, bool) = nullptr;
+     size_t (*el_committed)(ggml_backend_buffer_t) = nullptr;
++    size_t (*el_spare)(ggml_backend_buffer_t, size_t) = nullptr;                                  // rev 40.2
++    bool   (*el_copy)(ggml_backend_buffer_t, size_t, const size_t *, const size_t *, size_t) = nullptr; // rev 40.2
++    size_t el_n_compact = 0;     // rev 40.2: experts moved out of slots a shrink retires
++    size_t el_n_room    = 0;     // rev 40.2: shrinks for compute buffers that were about to grow
++    double el_t_grow_ms = 0.0;   // rev 40.2: time spent growing (committing memory) and moving experts
++    double el_t_move_ms = 0.0;
+     size_t el_block = 0;
+     static constexpr size_t el_step = 128u << 20;
+     size_t el_max = 0;     // committed with every slot active
+@@ -2715,6 +2721,8 @@ struct llama_moe_cache::impl {
+             el_alloc     = (decltype(el_alloc))     ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_sparse_buffer_alloc");
+             el_commit    = (decltype(el_commit))    ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_sparse_buffer_commit");
+             el_committed = (decltype(el_committed)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_sparse_buffer_committed");
++            el_spare     = (decltype(el_spare))     ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_sparse_buffer_spare");
++            el_copy      = (decltype(el_copy))      ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_copy_regions");
+             if (el_alloc == nullptr || el_commit == nullptr || el_committed == nullptr) {
+                 return false;
+             }
+@@ -2748,7 +2756,108 @@ struct llama_moe_cache::impl {
+ 
+     // resize to about target bytes: every group keeps the same fraction of its slots (at least n_floor); the device must be
+     // idle and el_mutex held
++    // rev 40.2: before a shrink retires slots [n, n_active) of a group, move the experts worth more than the least valuable
++    // ones in [0, n) down into their slots (or into empty ones), so the shrink drops the coldest experts. Rev 40.1 dropped
++    // the top slots as they were: the ones grown last, filled with the experts decoding used most recently
++    void el_compact(group & g, int32_t n) {
++        moe_cache_lru & L = g.lru;
++        const int32_t cur = L.n_active;
++        if (el_copy == nullptr || n >= cur || n <= 0) {
++            return;
++        }
++        auto value = [&](int32_t key) { return L.decayed_crf(L.key_layer(key), key); };
++        std::vector<std::pair<float, int32_t>> keep;
++        for (int32_t sl = n; sl < cur; ++sl) {
++            if (L.key_of[sl] >= 0) {
++                keep.push_back({ value(L.key_of[sl]), sl });
++            }
++        }
++        if (keep.empty()) {
++            return;
++        }
++        std::vector<std::pair<float, int32_t>> vict;
++        vict.reserve(n);
++        for (int32_t sl = 0; sl < n; ++sl) {
++            vict.push_back({ L.key_of[sl] >= 0 ? value(L.key_of[sl]) : -1.0f, sl });
++        }
++        const size_t m = std::min(keep.size(), vict.size());
++        std::partial_sort(keep.begin(), keep.begin() + m, keep.end(), [](auto & a, auto & b) { return a.first > b.first; });
++        std::partial_sort(vict.begin(), vict.begin() + m, vict.end(), [](auto & a, auto & b) { return a.first < b.first; });
++        std::vector<std::pair<int32_t, int32_t>> moves; // (from, to)
++        for (size_t i = 0; i < m && keep[i].first > vict[i].first; ++i) {
++            moves.push_back({ keep[i].second, vict[i].second });
++        }
++        if (moves.empty()) {
++            return;
++        }
++        const int64_t t0 = ggml_time_us();
++        // the data: every bank, and the per-slot scales
++        auto copy = [&](ggml_tensor * t, size_t stride) {
++            if (t == nullptr || t->buffer == nullptr) {
++                return true;
++            }
++            const size_t base = (const uint8_t *) t->data - (const uint8_t *) ggml_backend_buffer_get_base(t->buffer);
++            std::vector<size_t> src(moves.size()), dst(moves.size());
++            for (size_t i = 0; i < moves.size(); ++i) {
++                src[i] = base + (size_t) moves[i].first*stride;
++                dst[i] = base + (size_t) moves[i].second*stride;
++            }
++            return el_copy(t->buffer, moves.size(), src.data(), dst.data(), stride);
++        };
++        bool ok = true;
++        for (size_t ip = 0; ip < g.banks.size() && ok; ++ip) {
++            ok = copy(g.banks[ip], g.banks[ip]->nb[2]);
++            for (size_t k = 0; ok && ip < g.scale_banks.size() && k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                if (ggml_tensor * sb = g.scale_banks[ip][k]) {
++                    ok = copy(sb, sb->nb[1]);
++                }
++            }
++        }
++        if (!ok) {
++            return; // nothing was moved in the maps: the shrink drops the top slots as before
++        }
++        for (auto [from, to] : moves) {
++            const int32_t kf = L.key_of[from];
++            const int32_t kt = L.key_of[to];
++            if (kt >= 0) {
++                L.slot_map[L.key_layer(kt)][L.key_expert(kt)] = L.empty; // the least valuable expert leaves the cache
++                L.n_filled--;
++            }
++            L.key_of[to]   = kf;
++            L.key_of[from] = -1;
++            L.slot_map[L.key_layer(kf)][L.key_expert(kf)] = to;
++            L.move(to, L.list_of[from]);
++        }
++        el_n_compact += moves.size();
++        el_t_move_ms += (ggml_time_us() - t0)/1000.0;
++        // FLASHNEXT_DEBUG_COMPACT=1: read the moved experts back and compare them with the model's (sandbox check)
++        static const bool dbg = getenv("FLASHNEXT_DEBUG_COMPACT") != nullptr;
++        if (dbg) {
++            size_t n_ok = 0, n_bad = 0, n_skip = 0;
++            std::vector<uint8_t> tmp;
++            for (size_t i = 0; i < std::min<size_t>(moves.size(), 16); ++i) {
++                const int32_t to  = moves[i].second;
++                const int32_t key = L.key_of[to];
++                const layer & ly  = layers[L.key_layer(key)];
++                for (size_t ip = 0; ip < g.banks.size() && ip < ly.experts.size(); ++ip) {
++                    const ggml_tensor * w = ly.experts[ip];
++                    const size_t es = w->nb[2];
++                    if (w->data == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
++                        n_skip++;
++                        continue;
++                    }
++                    tmp.resize(es);
++                    ggml_backend_tensor_get(g.banks[ip], tmp.data(), (size_t) to*es, es);
++                    (memcmp(tmp.data(), (const uint8_t *) w->data + (size_t) L.key_expert(key)*es, es) == 0 ? n_ok : n_bad)++;
++                }
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: flashnext compact check: %zu moves, %zu banks match, %zu differ, %zu not checked\n",
++                moves.size(), n_ok, n_bad, n_skip);
++        }
++    }
++
+     void el_apply(size_t target, const char * why) {
++        const int64_t t_apply = ggml_time_us();
+         auto n_of = [&](const group & g, double f) {
+             return std::clamp((int32_t) std::floor(g.n_slots*f), g.n_floor, g.n_slots);
+         };
+@@ -2780,6 +2889,7 @@ struct llama_moe_cache::impl {
+             const int32_t n   = n_of(g, f);
+             const int32_t cur = g.lru.n_active;
+             if (n < cur) {
++                el_compact(g, n);
+                 g.lru.shrink(n);
+                 for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                     const size_t nb2 = g.banks[ip]->nb[2];
+@@ -2816,8 +2926,10 @@ struct llama_moe_cache::impl {
+         }
+         if (active != el_active && el_active >= 0) {
+             (active < el_active ? el_n_shrink : el_n_grow)++;
+-            LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %s, %.0f -> %.0f MiB, %lld -> %lld slots%s\n", why,
+-                before/1048576.0, el_cur/1048576.0, (long long) el_active, (long long) active,
++            const double ms = (ggml_time_us() - t_apply)/1000.0;
++            el_t_grow_ms += ms;
++            LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %s, %.0f -> %.0f MiB, %lld -> %lld slots in %.0f ms%s\n", why,
++                before/1048576.0, el_cur/1048576.0, (long long) el_active, (long long) active, ms,
+                 grow_failed ? " (out of device memory, stopped growing)" : "");
+         }
+         el_active = active;
+@@ -2857,6 +2969,45 @@ struct llama_moe_cache::impl {
+ 
+     // every 200 ms: below el.low give back what is missing plus a step at once; above el.low + el.grow_gap + a step for (rev 25: 1 s, all the room at once)
+     // 3 s take a step back (up to el_max). Applied at once if the device is idle, else at the next begin_compute()
++    // rev 40.2: the sparse blocks a resize to target would commit, per bank buffer (the slots as el_apply plans them)
++    std::vector<std::pair<ggml_backend_buffer_t, size_t>> el_spare_plan(size_t target) const {
++        auto n_of = [&](const group & g, double f) {
++            return std::clamp((int32_t) std::floor(g.n_slots*f), g.n_floor, g.n_slots);
++        };
++        auto total = [&](double f) {
++            size_t t = 0;
++            for (const group & g : groups) {
++                if (!g.sparse.empty()) {
++                    t += el_bytes(g, n_of(g, f));
++                }
++            }
++            return t;
++        };
++        double f = 1.0;
++        if (total(1.0) > target) {
++            double lo = 0.0, hi = 1.0;
++            for (int i = 0; i < 40; ++i) {
++                const double mid = 0.5*(lo + hi);
++                (total(mid) <= target ? lo : hi) = mid;
++            }
++            f = lo;
++        }
++        std::vector<std::pair<ggml_backend_buffer_t, size_t>> res;
++        for (const group & g : groups) {
++            const int32_t n   = n_of(g, f);
++            const int32_t cur = g.lru.n_active;
++            for (size_t ip = 0; ip < g.sparse.size() && n > cur; ++ip) {
++                const size_t nb2 = g.banks[ip]->nb[2];
++                const size_t b0  = ((size_t) cur*nb2 + el_block - 1)/el_block;
++                const size_t b1  = ((size_t) n*nb2 + el_block - 1)/el_block;
++                if (b1 > b0) {
++                    res.push_back({ g.sparse[ip].get(), b1 - b0 });
++                }
++            }
++        }
++        return res;
++    }
++
+     void el_monitor() {
+         int64_t room_since = -1;
+         for (;;) {
+@@ -2871,7 +3022,13 @@ struct llama_moe_cache::impl {
+                 continue;
+             }
+             const int64_t now = ggml_time_ms();
+-            std::lock_guard<std::mutex> lk(el_mutex);
++            std::unique_lock<std::mutex> lk(el_mutex);
++            if (el_target < 0 && el_spare) {
++                // blocks allocated ahead for a growth that did not happen (a prompt came, or less was needed)
++                lk.unlock();
++                el_drop_spares();
++                lk.lock();
++            }
+             el_mem_min = std::min(el_mem_min, avail);
+             // rev 26: grow only into room that was there while computing. Rev 25 grew right after load (MemAvailable
+             // 1.9 GiB) before the first prompt's compute buffers were in use, and the requests then left 770 MiB
+@@ -2919,6 +3076,22 @@ struct llama_moe_cache::impl {
+             if (!el_busy()) {
+                 el_target = -1;
+                 el_apply(target, why);
++            } else if (target > el_cur && el_spare && !pending) {
++                // rev 40.2: a growth while decoding: allocate its blocks here first (the driver clears them, which took
++                // most of the ~0.5 s a 2 GiB growth stalled a decode step for), then let the next ubatch bind them
++                const auto plan = el_spare_plan(target);
++                lk.unlock();
++                const int64_t t0 = ggml_time_us();
++                for (const auto & [b, n] : plan) {
++                    el_spare(b, n);
++                }
++                const double ms = (ggml_time_us() - t0)/1000.0;
++                lk.lock();
++                if (el_target < 0 && !(el.room_cap > 0 && el_in_prompt)) {
++                    el_target = (int64_t) target;
++                    LLAMA_LOG_DEBUG("llama_moe_cache: flashnext elastic cache: %.0f MiB allocated ahead in %.0f ms\n",
++                        (target - el_cur)/1048576.0, ms);
++                }
+             } else {
+                 el_target = (int64_t) target;
+             }
+@@ -2961,33 +3134,10 @@ struct llama_moe_cache::impl {
+                 if (el_target >= 0 && (size_t) el_target > el_cur) {
+                     el_target = -1; // rev 40.1: no growth during a prompt
+                 }
+-                if (el_room > 0) {
+-                    // rev 40.1: the whole room for any prompt ubatch. Rev 40 scaled it by n_tokens/n_ubatch, but a
+-                    // 318-token ubatch took most of it (fixed-size scratch) and the board ran out of memory
+-                    (void) n_ubatch;
+-                    const size_t need = el_room;
+-                    if (need > el_prompt_given) {
+-                        const size_t more  = need - el_prompt_given;
+-                        const size_t avail = el_mem_available();
+-                        const size_t want  = el.low + el_step + more;
+-                        if (avail != SIZE_MAX && avail < want && el_cur > 0) {
+-                            const size_t give   = want - avail;
+-                            const size_t target = std::min(el_target >= 0 ? (size_t) el_target : el_cur, el_cur > give ? el_cur - give : 0);
+-                            if (!el_busy(who)) {
+-                                sync_all();
+-                                el_target = -1;
+-                                char why[128];
+-                                snprintf(why, sizeof(why), "room for the compute buffers of a %lld-token ubatch (MemAvailable %zu MiB)",
+-                                    (long long) n_tokens, avail >> 20);
+-                                el_apply(target, why);
+-                                el_n_prompt_shrink++;
+-                            } else {
+-                                el_target = (int64_t) target;
+-                            }
+-                        }
+-                        el_prompt_given = need;
+-                    }
+-                }
++                // rev 40.2: no give-back here. make_room() gives back what the compute buffers are about to grow by,
++                // exactly, when the scheduler reallocates them (rev 40.1 gave back the whole room, ~2 GiB, before
++                // every prompt, and long prompts with short replies got 9-23% slower)
++                (void) n_ubatch;
+             } else if (el_in_prompt) {
+                 el_in_prompt    = false;
+                 el_prompt_given = 0;
+@@ -3009,6 +3159,53 @@ struct llama_moe_cache::impl {
+         return release;
+     }
+ 
++    // rev 40.2: the compute buffers of `who` are about to grow by bytes (the scheduler has synchronized its backends)
++    void make_room(const void * who, const std::vector<ggml_backend_t> & backends, size_t bytes) {
++        // small growths (the decode graph as the context fills) are left to the monitor's low mark
++        if (!elastic || el.room_cap == 0 || bytes < ((size_t) 16 << 20)) {
++            return;
++        }
++        el_drop_spares(); // memory allocated ahead for growing comes back first
++        std::lock_guard<std::mutex> lk(el_mutex);
++        const size_t avail = el_mem_available();
++        const size_t want  = el.low + el_step + bytes;
++        if (avail == SIZE_MAX || avail >= want || el_cur == 0) {
++            return;
++        }
++        if (el_target >= 0 && (size_t) el_target > el_cur) {
++            el_target = -1; // a pending growth would take the same memory
++        }
++        const size_t give   = want - avail;
++        const size_t target = std::min(el_target >= 0 ? (size_t) el_target : el_cur, el_cur > give ? el_cur - give : 0);
++        if (el_busy(who)) {
++            el_target = (int64_t) target; // another context computes: at its next ubatch
++            return;
++        }
++        for (ggml_backend_t b : backends) {
++            ggml_backend_synchronize(b);
++        }
++        for (const device & d : devices) {
++            ggml_backend_synchronize(d.backend);
++        }
++        el_target = -1;
++        char why[128];
++        snprintf(why, sizeof(why), "the compute buffers grow by %zu MiB (MemAvailable %zu MiB)", bytes >> 20, avail >> 20);
++        el_apply(target, why);
++        el_n_room++;
++    }
++
++    // rev 40.2: free the blocks allocated ahead
++    void el_drop_spares() {
++        if (el_spare == nullptr) {
++            return;
++        }
++        for (const group & g : groups) {
++            for (const auto & b : g.sparse) {
++                el_spare(b.get(), 0);
++            }
++        }
++    }
++
+     void set_prompt_room(size_t bytes) {
+         if (!elastic || el.room_cap == 0) {
+             return;
+@@ -3021,7 +3218,7 @@ struct llama_moe_cache::impl {
+         el_room = room;
+         el_cap  = std::min(el_max, el_cap0 + room);
+         LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: prompts need %.0f MiB more compute buffers than decoding at the full context; "
+-            "the cache may grow to %.0f MiB while decoding and gives the room back before prompt ubatches\n",
++            "the cache may grow to %.0f MiB while decoding and gives back what the compute buffers need when they grow\n",
+             room/1048576.0, el_cap/1048576.0);
+     }
+ 
+@@ -3635,7 +3832,9 @@ struct llama_moe_cache::impl {
+                 el_mem_min == SIZE_MAX ? -1.0 : el_mem_min/1048576.0);
+             if (el.room_cap > 0) {
+                 LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: %.0f MiB, %zu shrinks before prompt ubatches, %zu compute "
+-                    "buffer releases\n", el_room/1048576.0, el_n_prompt_shrink, el_n_release);
++                    "buffer releases\n", el_room/1048576.0, el_n_room, el_n_release); // (the count: shrinks for compute buffers that grew)
++                LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %.0f ms resizing, %zu experts moved before shrinks "
++                    "(%.0f ms)\n", el_t_grow_ms, el_n_compact, el_t_move_ms);
+             }
+         }
+         auto log = [](const char * name, const stats & st) {
+@@ -3678,6 +3877,10 @@ void llama_moe_cache::set_prompt_room(size_t bytes) {
+     pimpl->set_prompt_room(bytes);
+ }
+ 
++void llama_moe_cache::make_room(const void * who, const std::vector<ggml_backend_t> & backends, size_t bytes) {
++    pimpl->make_room(who, backends, bytes);
++}
++
+ void llama_moe_cache::end_compute(const void * who) {
+     pimpl->end_compute(who);
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 05181b11e..f758580e0 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -73,6 +73,8 @@ public:
+     bool begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens = -1, int64_t n_ubatch = -1);
+     // rev 40: compute buffer bytes a full prompt ubatch needs beyond a decode ubatch (measured by the context)
+     void set_prompt_room(size_t bytes);
++    // rev 40.2: the compute buffers of `who` are about to grow by bytes: give back what MemAvailable lacks for them
++    void make_room(const void * who, const std::vector<ggml_backend_t> & backends, size_t bytes);
+     void end_compute(const void * who);
+     ~llama_moe_cache();
+ 
+-- 
+2.43.0
+
