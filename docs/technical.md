@@ -694,6 +694,42 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 40: compute buffers and the prompt room
+
+**What rev 39's board run showed.** ggml-alloc does not keep the buffers reserved at start: when a graph needs more
+than a buffer holds, `ggml_gallocr_reserve_n` frees it and allocates exactly that graph's need, and a smaller graph
+reuses the larger buffer. So the GPU compute buffers move with the work: balanced reserved 1472 MiB (the prompt
+graph at n_ctx), held 907 MiB at exit; the 32k long-prompt row grew to 1592 MiB after its first 2048-token ubatch at
+~9,500 tokens of context, and stayed there for the rest of the run. The launcher's reserve counts the prompt graph
+in full, so while decoding ~0.6 GiB (32k) to ~1.6 GiB (128k, measured on the sandbox model) is reserved for nothing.
+
+**The prompt room** (`--moe-prompt-room on`, sets `FLASHNEXT_PROMPT_ROOM=1`; opt-in):
+1. The elastic cache is created with `room_cap` (4 GiB, `FLASHNEXT_PROMPT_ROOM_MAX_MIB`) of extra slot capacity:
+   sparse buffers cost address space only. It starts at the planned size, and `el_cap` (what the monitor may grow
+   to) stays at plan + `--moe-cache-extra` until the room is measured.
+2. `begin_compute(who, backends, n_tokens, n_ubatch)` sees each ubatch before its graph is allocated. A ubatch of
+   more than 8 tokens is a prompt ubatch. The first ubatch of at most 8 tokens after one returns `true`.
+3. On `true` the context synchronizes and calls `ggml_backend_sched_release_buffers` (synchronize, reset,
+   `ggml_gallocr_release_buffers`: free the vbuffers and bump the pool generation, refused for buffers shared with
+   another context), and resets its graph-reuse state. The decode graph then allocates its own size (the scheduler's
+   realloc path, as for any graph that outgrows its buffers). Vulkan's command buffer reuse notices destroyed
+   buffers (`buffer_destroy_count`) and records again.
+4. After that ubatch the context sums `ggml_backend_sched_get_buffer_size` over its backends and passes
+   `prompt reserve − now` to `set_prompt_room`; `el_cap` becomes plan + extra + room (only ever raised).
+5. The monitor grows the cache into it by its usual rule (MemAvailable above low + grow gap + step for 1 s).
+6. Before each prompt ubatch the cache needs `room · min(1, n_tokens/n_ubatch)` back, less what earlier ubatches of
+   the same prompt already got. If MemAvailable is below low + step + that, it shrinks by the difference right away
+   when no other context sharing it is computing (after synchronizing every device), otherwise at the next
+   `begin_compute`. The layer-major prompt path asks for a full ubatch.
+7. The exit log adds "flashnext prompt room: R MiB, N shrinks before prompt ubatches, M compute buffer releases", and
+   the "compute buffer size does not match expectation" warning is quiet when a release explains it.
+
+Costs: one shrink before each prompt (whatever experts it evicts must be read again; the read-ahead and the warm
+regrow take some of that), and one compute buffer reallocation per request. The output does not change: in the
+sandbox the replies were identical with and without the release at the same slot capacity. (A different slot
+capacity changes the order in which the experts are summed, which on the sandbox's random-weight models flips the
+greedy replies; `--moe-cache-extra` does the same.)
+
 ### Rev 39: what rev 38.1's board run settled
 
 **Measuring.** With substitution routing the cache contents steer the reply, and the cache size is planned from the

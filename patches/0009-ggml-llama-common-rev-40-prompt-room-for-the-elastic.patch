@@ -1,0 +1,486 @@
+From 6b076535c77869d39a82abd7d42b4c26d3eb7ad1 Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:38:18 +0100
+Subject: [PATCH] ggml, llama, common: rev 40 prompt room for the elastic
+ expert cache (opt-in)
+
+A prompt ubatch needs larger compute buffers than decoding. With
+--moe-prompt-room on they are freed after each prompt
+(ggml_backend_sched_release_buffers), the elastic MoE cache may grow into
+that memory while decoding, and it gives back what the next prompt ubatch
+needs before the graph is allocated.
+
+Assisted-by: Claude
+---
+ common/arg.cpp              |   9 +++
+ common/common.h             |   1 +
+ common/flashnext.cpp        |   5 ++
+ ggml/include/ggml-alloc.h   |   4 ++
+ ggml/include/ggml-backend.h |   2 +
+ ggml/src/ggml-alloc.c       |  21 +++++++
+ ggml/src/ggml-backend.cpp   |   8 +++
+ src/llama-context.cpp       |  42 +++++++++++++-
+ src/llama-context.h         |   5 ++
+ src/llama-moe-cache.cpp     | 109 +++++++++++++++++++++++++++++++-----
+ src/llama-moe-cache.h       |   9 ++-
+ 11 files changed, 199 insertions(+), 16 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1ac4d61d4..e03a4de15 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3027,6 +3027,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.flashnext.gpu_replay = value == "on" || value == "1" || value == "true";
+         }
+     ).set_env("LLAMA_ARG_MOE_GPU_REPLAY"));
++    add_opt(common_arg(
++        {"--moe-prompt-room"}, "{on,off}",
++        "flashnext (experiment): a prompt ubatch needs larger compute buffers than decoding (~0.6 GiB more at 32k, more with a\n"
++        "longer context). With this on they are freed after each prompt, the elastic expert cache grows into that memory while\n"
++        "decoding and gives back what the next prompt ubatch needs before it runs (default: off; needs the elastic cache)",
++        [](common_params & params, const std::string & value) {
++            params.flashnext.prompt_room = value == "on" || value == "1" || value == "true";
++        }
++    ).set_env("LLAMA_ARG_MOE_PROMPT_ROOM"));
+     add_opt(common_arg(
+         {"--moe-cpu-boost"}, "{on,off}",
+         "flashnext: ask the CPU frequency governor (schedutil) for full speed while this process's threads run, through a\n"
+diff --git a/common/common.h b/common/common.h
+index 472627ec4..33f56a525 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -528,6 +528,7 @@ struct common_params_flashnext {
+     float   route_cap        = 0.0f;  // rev 32: max displaced share of the kept router weight per token and layer, 0 = no cap
+     int32_t route_protect    = 0;     // rev 32: the router's top N experts are never displaced
+     bool    gpu_replay       = true;  // rev 38.1: upstream's Vulkan command buffer reuse; false sets GGML_VK_DISABLE_GRAPH_REPLAY
++    bool    prompt_room      = false; // rev 40: the elastic cache takes the prompt-only compute buffers while decoding
+     std::string warm         = "save";
+     bool        vision       = true;   // rev 36: false drops the vision projector in NVMe mode (--moe-vision off)
+     std::string hot_path;
+diff --git a/common/flashnext.cpp b/common/flashnext.cpp
+index b2e99ae52..a4c829542 100644
+--- a/common/flashnext.cpp
++++ b/common/flashnext.cpp
+@@ -1012,6 +1012,11 @@ void common_flashnext_apply(common_params & params) {
+             LOG_INF("flashnext: CPU boost off\n");
+         }
+     }
++    // rev 40: prompt room, read by llama_context when it creates the elastic cache
++    if (fn.prompt_room) {
++        setenv("FLASHNEXT_PROMPT_ROOM", "1", 0);
++        LOG_INF("flashnext: prompt room on: the expert cache grows into the prompt-only compute buffers while decoding\n");
++    }
+     // rev 38.1: upstream's command buffer reuse (#34011) replaces the rev 32 replay; on unless --moe-gpu-replay off
+     if (!fn.gpu_replay) {
+         setenv("GGML_VK_DISABLE_GRAPH_REPLAY", "1", 0);
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 00278f04a..27587f868 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -73,6 +73,10 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
+ 
+ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+ 
++// flashnext rev 40: free the buffers (they are allocated again, at the size the next graph needs, by the next
++// ggml_gallocr_alloc_graph); false if they are shared with another allocator
++GGML_API bool ggml_gallocr_release_buffers(ggml_gallocr_t galloc);
++
+ // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+ // and are freed with the last of these allocators
+ // graphs of allocators that share buffers must not be computed at the same time, the caller orders them
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 38e6b9591..bf6f7e37c 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -379,6 +379,8 @@ extern "C" {
+ 
+     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
++    // flashnext rev 40: synchronize and free the compute buffers; the next graph allocates them at its own size
++    GGML_API bool                       ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
+ 
+     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 101eae652..da30bca78 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1190,6 +1190,27 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+     return true;
+ }
+ 
++bool ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
++    if (galloc == NULL || galloc->pool == NULL || ggml_gallocr_buf_pool_shared(galloc)) {
++        return false;
++    }
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        struct vbuffer * b = galloc->buffers[i];
++        if (b == NULL) {
++            continue;
++        }
++        for (int j = i; j < galloc->n_buffers; j++) {
++            if (galloc->buffers[j] == b) {
++                galloc->buffers[j] = NULL; // the same buffer can serve several buffer types
++            }
++        }
++        ggml_vbuffer_free(b);
++    }
++    // the tensors allocated in the old buffers are no longer valid
++    galloc->pool->gen++;
++    return true;
++}
++
+ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ae5f653fe..1797c650e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2887,6 +2887,14 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
+     return sched->bufts[backend_index];
+ }
+ 
++bool ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
++    for (int i = 0; i < sched->n_backends; i++) {
++        ggml_backend_synchronize(sched->backends[i]);
++    }
++    ggml_backend_sched_reset(sched);
++    return ggml_gallocr_release_buffers(sched->galloc);
++}
++
+ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
+     GGML_ASSERT(sched);
+     int backend_index = ggml_backend_sched_backend_id(sched, backend);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a4bd073b0..6b76fc1d0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -724,6 +724,13 @@ llama_context::llama_context(
+                 if ((e = getenv("FLASHNEXT_ELASTIC_GROW_GAP_MIB"))) {
+                     el.grow_gap = (size_t) std::max(0, atoi(e)) << 20;
+                 }
++                // rev 40: prompt room (--moe-prompt-room on): up to 4 GiB of capacity, taken only as measured
++                if ((e = getenv("FLASHNEXT_PROMPT_ROOM")) && atoi(e) != 0) {
++                    el.room_cap = (size_t) 4096 << 20;
++                    if ((e = getenv("FLASHNEXT_PROMPT_ROOM_MAX_MIB"))) {
++                        el.room_cap = (size_t) std::max(1, atoi(e)) << 20;
++                    }
++                }
+             }
+             moe_cache = std::make_shared<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, el);
+             if (!model.no_alloc()) {
+@@ -850,6 +857,10 @@ llama_context::~llama_context() {
+             if (size_exp == size_act) {
+                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
+                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
++            } else if (fn_released && size_act < size_exp) {
++                // flashnext rev 40 prompt room: the buffers were freed after a prompt and hold a decode graph
++                LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB after the prompt room released it, expectation %8.4f MiB\n",
++                    __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+             } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
+                 // shared compute buffers also fit the graphs of the parent or child contexts
+                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
+@@ -1244,6 +1255,10 @@ void llama_context::sched_reserve() {
+         ggml_backend_buffer_type_t buft    = backend_buft[i];
+         if (!model.no_alloc()) {
+             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
++            if (i == 0) {
++                fn_pp_bytes = 0;
++            }
++            fn_pp_bytes += backend_buf_exp_size[i]; // rev 40: what a full prompt ubatch needs
+         }
+         if (backend_buf_exp_size[i] > 1) {
+             LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+@@ -2574,7 +2589,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+     }
+ 
+     if (moe_cache) {
+-        moe_cache->begin_compute(this, backend_ptrs);
++        moe_cache->begin_compute(this, backend_ptrs, cparams.n_ubatch, cparams.n_ubatch); // rev 40: full-size prompt ubatches
+     }
+ 
+     // 1. apply every ubatch in order, keeping each one's view of the memory
+@@ -3008,10 +3023,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_status status;
+ 
+         if (moe_cache) {
+-            moe_cache->begin_compute(this, backend_ptrs); // flashnext elastic cache: no resize while the device may read the banks
++            // flashnext elastic cache: no resize while the device may read the banks
++            if (moe_cache->begin_compute(this, backend_ptrs, ubatch.n_tokens, cparams.n_ubatch)) {
++                // rev 40: the first decode ubatch after a prompt: free the compute buffers sized for the prompt, the decode
++                // graph allocates what it needs and the cache may take the rest (prompt room)
++                if (ggml_backend_sched_release_buffers(sched.get())) {
++                    for (auto & r : gf_res_prev) {
++                        r->reset();
++                    }
++                    gf_res_prev_active = nullptr;
++                    fn_measure_room = true;
++                    fn_released     = true;
++                }
++            }
+         }
+         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+ 
++        if (res && fn_measure_room && moe_cache) {
++            fn_measure_room = false;
++            size_t now = 0;
++            for (ggml_backend_t b : backend_ptrs) {
++                now += ggml_backend_sched_get_buffer_size(sched.get(), b);
++            }
++            if (fn_pp_bytes > now) {
++                moe_cache->set_prompt_room(fn_pp_bytes - now);
++            }
++        }
++
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+             llama_pos pos_min[LLAMA_MAX_SEQ];
+diff --git a/src/llama-context.h b/src/llama-context.h
+index dbb7006cf..9ed2d315f 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -557,6 +557,11 @@ private:
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
+ 
++    // flashnext rev 40: prompt room (see llama_moe_cache::set_prompt_room)
++    size_t fn_pp_bytes     = 0;     // compute buffers of a full prompt ubatch, from sched_reserve
++    bool   fn_measure_room = false; // measure the decode compute buffers after the next ubatch
++    bool   fn_released     = false; // the compute buffers were released at least once
++
+     // perf
+     mutable int64_t t_start_us  = 0;
+     mutable int64_t t_load_us   = 0;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 79cd5fc25..decb9c84e 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1827,7 +1827,7 @@ struct llama_moe_cache::impl {
+         if (el.enabled && !elastic && !no_alloc) {
+             LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: not available (needs Vulkan sparse-residency buffers and no CPU part), the cache keeps its size\n");
+         }
+-        const size_t size_cap = size + (elastic ? el.extra : 0);
++        const size_t size_cap = size + (elastic ? el.extra + el.room_cap : 0);
+ 
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+@@ -2182,10 +2182,18 @@ struct llama_moe_cache::impl {
+                     el_max += el_bytes(g, g.n_slots);
+                 }
+             }
+-            el_apply((size_t) ((double) el_max*size/size_cap), "start");
++            // the slots are planned for size_cap; rev 40: with the prompt room they may cover every expert of a small
++            // model, then el_max is less than planned and the planned sizes are taken as they are
++            const bool   el_clamped = el.room_cap > 0 && (double) el_max < 0.9*size_cap;
++            const double el_scale   = el_clamped ? 1.0 : (double) el_max/size_cap;
++            el_apply(std::min(el_max, (size_t) (el_scale*size)), "start");
+             if (el_full()) {
+                 el_max = el_cur; // the estimate counts the last, shorter blocks in full
+             }
++            // rev 40: the room for the prompt compute buffers is taken only once it is measured (set_prompt_room)
++            el_cap = el.room_cap > 0 ? std::max(el_cur, std::min(el_max, (size_t) (el_scale*(size + el.extra)))) : el_max;
++            el_cap0 = el_cap;
++            el_in_prompt = el.room_cap > 0; // the first decode ubatch releases the compute buffers sized for prompts
+             for (device & d : devices) {
+                 d.buf_size = d.buf ? ggml_backend_buffer_get_size(d.buf.get()) : 0;
+                 for (const group & g : groups) {
+@@ -2197,7 +2205,7 @@ struct llama_moe_cache::impl {
+                 }
+             }
+             LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %.0f MiB committed, up to %.0f MiB; gives memory back while "
+-                "MemAvailable < %zu MiB, takes it again above %zu MiB (blocks of %zu MiB)\n", el_cur/1048576.0, el_max/1048576.0,
++                "MemAvailable < %zu MiB, takes it again above %zu MiB (blocks of %zu MiB)\n", el_cur/1048576.0, el_cap/1048576.0,
+                 el.low >> 20, (el.low + el.grow_gap + el_step) >> 20, el_block >> 20);
+             el_thread = std::thread([this]() { el_monitor(); });
+         }
+@@ -2351,7 +2359,7 @@ struct llama_moe_cache::impl {
+         }
+         const int64_t t0 = ggml_time_us();
+         static const int who_warm = 0;
+-        begin_compute(&who_warm, {});
++        begin_compute(&who_warm, {}, -1, -1);
+         // the highest CRF first, as many as each group has active slots (minus the zero slots)
+         std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return std::get<0>(a) > std::get<0>(b); });
+         std::vector<int32_t> room(groups.size());
+@@ -2643,6 +2651,13 @@ struct llama_moe_cache::impl {
+     size_t el_block = 0;
+     static constexpr size_t el_step = 128u << 20;
+     size_t el_max = 0;     // committed with every slot active
++    size_t el_cap = 0;     // rev 40: grow up to this (el_max without the prompt room, or before it is measured)
++    size_t el_cap0 = 0;    // el_cap without the prompt room
++    size_t el_room = 0;    // rev 40: compute buffer bytes of a full prompt ubatch beyond a decode ubatch, 0 = not measured
++    bool   el_in_prompt = false;   // the last ubatch was a prompt ubatch (its compute buffers are allocated)
++    size_t el_prompt_given = 0;    // room already made for the prompt ubatches since then
++    size_t el_n_prompt_shrink = 0; // shrinks made before prompt ubatches
++    size_t el_n_release = 0;       // compute buffer releases asked for
+     size_t el_cur = 0;     // committed now
+     std::mutex el_mutex;   // el_apply, el_busy, el_target
+     std::map<const void *, bool> el_busy_by; // rev 25: per context (an MTP draft context shares the target's cache)
+@@ -2853,13 +2868,13 @@ struct llama_moe_cache::impl {
+                 room_since = -1;
+                 snprintf(why, sizeof(why), "MemAvailable %zu MiB < %zu MiB", avail >> 20, el.low >> 20);
+             } else if (el_busy_samples >= 5 && std::min(avail, el_busy_min) > el.low + el.grow_gap + el_step &&
+-                       el_cur < el_max && !el_full() && (!pending || cur >= el_cur)) {
++                       el_cur + el_block <= el_cap && !el_full() && (!pending || cur >= el_cur)) {
+                 if (room_since < 0) {
+                     room_since = now;
+                 }
+                 // rev 25: after 1 s of room, take all of it at once (rev 24: 128 MiB per 3 s, 1.3 GiB in ~1.5 min)
+                 if (now - room_since >= 1000) {
+-                    target = std::min(el_max, el_cur + (std::min(avail, el_busy_min) - el.low - el.grow_gap));
++                    target = std::min(el_cap, el_cur + (std::min(avail, el_busy_min) - el.low - el.grow_gap));
+                     target = std::max(target, cur);
+                     room_since = now;
+                     snprintf(why, sizeof(why), "MemAvailable %zu MiB (lowest while computing %zu MiB), room to grow",
+@@ -2892,27 +2907,87 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
+-    void begin_compute(const void * who, const std::vector<ggml_backend_t> & backends) {
++    bool begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens, int64_t n_ubatch) {
+         if (boost) {
+             boost->begin(who);
+         }
+         if (!elastic) {
+-            return;
++            return false;
+         }
+         std::lock_guard<std::mutex> lk(el_mutex);
+-        // a pending resize waits while another context sharing the cache may still be computing
+-        if (el_target >= 0 && !el_busy(who)) {
++        auto sync_all = [&]() {
+             for (ggml_backend_t b : backends) {
+                 ggml_backend_synchronize(b); // a previous ubatch of this context may still be running
+             }
+             for (const device & d : devices) {
+                 ggml_backend_synchronize(d.backend);
+             }
++        };
++        bool release = false;
++        // rev 40: prompt room. A prompt ubatch allocates compute buffers that decoding does not need (the attention
++        // scores and the activations of up to n_ubatch tokens: ~0.6 GiB at 32k, more with the context). The cache takes
++        // that memory while decoding and gives back the part this ubatch needs before the graph is allocated; after the
++        // prompt the caller releases the buffers, and the monitor lets the cache grow into the room again
++        if (el.room_cap > 0 && n_tokens > 0) {
++            if (n_tokens > 8) {
++                el_in_prompt = true;
++                if (el_room > 0) {
++                    const double frac = n_ubatch > 0 ? std::min(1.0, (double) n_tokens/n_ubatch) : 1.0;
++                    const size_t need = (size_t) (frac*el_room);
++                    if (need > el_prompt_given) {
++                        const size_t more  = need - el_prompt_given;
++                        const size_t avail = el_mem_available();
++                        const size_t want  = el.low + el_step + more;
++                        if (avail != SIZE_MAX && avail < want && el_cur > 0) {
++                            const size_t give   = want - avail;
++                            const size_t target = std::min(el_target >= 0 ? (size_t) el_target : el_cur, el_cur > give ? el_cur - give : 0);
++                            if (!el_busy(who)) {
++                                sync_all();
++                                el_target = -1;
++                                char why[128];
++                                snprintf(why, sizeof(why), "room for the compute buffers of a %lld-token ubatch (MemAvailable %zu MiB)",
++                                    (long long) n_tokens, avail >> 20);
++                                el_apply(target, why);
++                                el_n_prompt_shrink++;
++                            } else {
++                                el_target = (int64_t) target;
++                            }
++                        }
++                        el_prompt_given = need;
++                    }
++                }
++            } else if (el_in_prompt) {
++                el_in_prompt    = false;
++                el_prompt_given = 0;
++                el_n_release++;
++                release = true;
++            }
++        }
++        // a pending resize waits while another context sharing the cache may still be computing
++        if (el_target >= 0 && !el_busy(who)) {
++            sync_all();
+             const size_t target = (size_t) el_target;
+             el_target = -1;
+             el_apply(target, "before the next ubatch");
+         }
+         el_busy_by[who] = true;
++        return release;
++    }
++
++    void set_prompt_room(size_t bytes) {
++        if (!elastic || el.room_cap == 0) {
++            return;
++        }
++        std::lock_guard<std::mutex> lk(el_mutex);
++        const size_t room = std::min(bytes, el.room_cap);
++        if (room <= el_room) {
++            return;
++        }
++        el_room = room;
++        el_cap  = std::min(el_max, el_cap0 + room);
++        LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: prompts need %.0f MiB more compute buffers than decoding; "
++            "the cache may grow to %.0f MiB while decoding and gives the room back before prompt ubatches\n",
++            room/1048576.0, el_cap/1048576.0);
+     }
+ 
+     void end_compute(const void * who) {
+@@ -3521,8 +3596,12 @@ struct llama_moe_cache::impl {
+     void log_stats() const {
+         if (elastic) {
+             LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %zu shrinks, %zu grows, now %.0f MiB, smallest %.0f MiB of up to %.0f MiB, "
+-                "lowest MemAvailable seen %.0f MiB\n", el_n_shrink, el_n_grow, el_cur/1048576.0, el_lowest/1048576.0, el_max/1048576.0,
++                "lowest MemAvailable seen %.0f MiB\n", el_n_shrink, el_n_grow, el_cur/1048576.0, el_lowest/1048576.0, el_cap/1048576.0,
+                 el_mem_min == SIZE_MAX ? -1.0 : el_mem_min/1048576.0);
++            if (el.room_cap > 0) {
++                LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: %.0f MiB, %zu shrinks before prompt ubatches, %zu compute "
++                    "buffer releases\n", el_room/1048576.0, el_n_prompt_shrink, el_n_release);
++            }
+         }
+         auto log = [](const char * name, const stats & st) {
+             const size_t n = st.hits + st.misses;
+@@ -3556,8 +3635,12 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
+     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, elastic)) {
+ }
+ 
+-void llama_moe_cache::begin_compute(const void * who, const std::vector<ggml_backend_t> & backends) {
+-    pimpl->begin_compute(who, backends);
++bool llama_moe_cache::begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens, int64_t n_ubatch) {
++    return pimpl->begin_compute(who, backends, n_tokens, n_ubatch);
++}
++
++void llama_moe_cache::set_prompt_room(size_t bytes) {
++    pimpl->set_prompt_room(bytes);
+ }
+ 
+ void llama_moe_cache::end_compute(const void * who) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 16f03a6d8..05181b11e 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -51,6 +51,9 @@ struct llama_moe_cache_elastic {
+     size_t extra    = 0;          // capacity above the cache size that it may grow into while memory is free
+     size_t low      = 768u << 20; // shrink while MemAvailable is below this
+     size_t grow_gap = 256u << 20; // grow only while MemAvailable stays above low + grow_gap + one step
++    // rev 40: room the cache may take while decoding from the compute buffers that only prompts need (they are
++    // released after a prompt and allocated again for the next one); the capacity reserved for it, 0 = off
++    size_t room_cap = 0;
+ };
+ 
+ // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
+@@ -65,7 +68,11 @@ public:
+     // flashnext elastic cache: llama_context calls begin_compute() before it computes a ubatch and end_compute() once the
+     // device is idle again (synchronize); the cache is resized only in between, or at begin_compute()
+     // who: the calling context (rev 25: an MTP draft context shares the target's cache), backends: its backends
+-    void begin_compute(const void * who, const std::vector<ggml_backend_t> & backends);
++    // rev 40: n_tokens/n_ubatch of the coming ubatch; returns true when the caller should release its compute buffers
++    // (the first decode ubatch after a prompt), so that the decode graph allocates only what it needs
++    bool begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens = -1, int64_t n_ubatch = -1);
++    // rev 40: compute buffer bytes a full prompt ubatch needs beyond a decode ubatch (measured by the context)
++    void set_prompt_room(size_t bytes);
+     void end_compute(const void * who);
+     ~llama_moe_cache();
+ 
+-- 
+2.43.0
+

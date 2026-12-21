@@ -5,7 +5,73 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 39 — rev 38.1's board results: read-ahead in every NemoChonk preset, faster top-p (2026-12-20, not yet tested on the board)
+## rev 40 — rev 39's board results; the prompt room experiment (2026-12-21, not yet tested on the board)
+Rev 39 board run (fn-rev39-test-20261221-103219, 54 min, unsloth UD-Q4_K_XL, every row with the USB copy unless it
+says otherwise; ~20% of the expert reads came from the copy). 3 of 3 smoke answers right.
+
+NemoChonk, fixed text (2 × 512 tokens one at a time; KL against the exact run). This is the speed comparison:
+
+| run | ms/token | rev 38.1 (no copy) | KL |
+|---|---|---|---|
+| exact (router's own experts) | 382.1 | 481.9 | 0 |
+| quality-exact | 244.8 | 317.4 | 0.0350 |
+| quality (read-ahead 2, the rev 39 default) | 145.1 | 161.0 | 0.0740 |
+| quality, read-ahead 0 | 138.0 | 172.4 | 0.0867 |
+| balanced | **89.3** | 99.2 | 0.2011 |
+| balanced, rev 38 read-ahead (-pfold) | 99.9 | | |
+| balanced without the USB copy | 97.8 | 99.2 | identical to with the copy |
+
+Server rows (decode per token of the last request; the replies differ, ±10%):
+
+| row | ms/token | notes |
+|---|---|---|
+| balanced | **71.3** (17.5 tok/s) | lowest MemAvailable 1480–1520 MiB |
+| balanced without the copy / -pfold | 78.0 / 105.5 | |
+| quality / read-ahead 0 | 114.2 / 112.7 | lowest ~1085 MiB |
+| quality-exact | 205.6 | |
+| fast | 108.2 | still slower than balanced (no substitution routing) |
+| Studio's sampling, new / rev 38 top-p | 77.0 / 72.6 | between tokens 11.6 / 12.6 ms (greedy 7.2) |
+| long prompt (quality, 32k, ~9,500 tokens) | 134.9; prompts 67 tok/s | lowest 767 MiB, one cache shrink |
+
+Findings:
+- **The USB copy plus rev 38.1's read-ahead: −9 to −11% in balanced** (fixed text 97.8 → 89.3 ms), with the same output.
+  Rev 38's read-ahead is clearly slower (99.9).
+- **Read-ahead 2 in quality with the copy:** KL better (0.087 → 0.074) but 5% slower on the fixed text (138.0 → 145.1);
+  without the copy (rev 38.1) it was 7% faster. The disk has less to do with the copy, so wrong guesses cost more than
+  they save. Kept for its KL; rev 40 measures read-ahead 1 in between.
+- **Top-p:** between tokens 12.6 → 11.6 ms. Studio's sampling still costs ~4.4 ms a token over greedy.
+- **Compute buffers are sized per graph, not once.** ggml-alloc reallocates when a graph needs more than it has, and
+  keeps the new size. Balanced reserved 1472 MiB of GPU compute buffers for prompts but held 907 MiB at exit (decode
+  needs less); the long-prompt row grew to 1592 MiB after its 9,500-token prompt and stayed there. A prompt ubatch
+  needs ~0.6 GiB more than a decode step at 32k, more at a longer context (rev 39's context table: ~384 MiB of the
+  ~584 MiB each extra 32k costs is prompt scratch). That memory sits unused while decoding: rev 40's experiment.
+- **Studio's log** (2026-12-21) was still build 13451 (rev 37: 4 slots, no read-ahead in quality, a 2231 MiB cache at
+  64k with 11.7 GiB free). Install the new folder in Studio to get rev 38–40.
+
+Changes:
+- **Prompt room (opt-in, `--moe-prompt-room on`, `LLAMA_ARG_MOE_PROMPT_ROOM`).** The elastic cache gets up to 4 GiB of
+  extra capacity (sparse buffers: address space only; `FLASHNEXT_PROMPT_ROOM_MAX_MIB` lowers it). After the first decode
+  step that follows a prompt, the context frees its compute buffers (new `ggml_backend_sched_release_buffers`, built on
+  `ggml_gallocr_release_buffers`); the decode graph allocates only what it needs, and the difference to the prompt
+  reserve is the "room". The cache may then grow by the room (the usual rule: while MemAvailable stays above 1152 MiB).
+  Before each prompt ubatch the cache gives back what that ubatch needs (n_tokens/n_ubatch of the room) when
+  MemAvailable would otherwise fall under the low mark, waiting for the device to be idle first, and the next decode
+  frees the buffers again. Off by default until the board measures it: the cost is a shrink before each prompt (the
+  experts evicted then must be read again) and one buffer reallocation per request.
+- fn-bench.sh rev40 and `scripts/fn-rev40-test.sh`, NemoChonk only (~2.5 h): balanced and quality with and without the
+  room, balanced at 64k ± room, quality with read-ahead 1, fast with substitution routing (`--moe-route-bias 1
+  --moe-cache-aware 3`), Studio's sampling on the GPU (`-bs`); long prompts at 32k ± room and layer-major with the
+  room; 128k context with ~16,000-token prompts ± room (`FN_BENCH_RUNS=1` support); KL of quality, quality-ra1, two
+  "quality-lite" candidates (`--moe-dynamic-k 4:8:0.7`, ± `--moe-route-bias 0.5`), balanced and fast-route. A new
+  summary lists each row's compute buffers, the room, the cache's start/largest/last size, the shrinks before prompts
+  and the lowest MemAvailable.
+
+Sandbox (lavapipe): the release changes nothing in the output (same replies with and without it, at the same cache
+capacity); the decode buffers after a release were 0.2 + 1.0 MiB against 199 + 197 MiB reserved; the shrink before a
+prompt ubatch fires and the replies stay the same. Room measured on the test NemoChonk: 669 MiB at 32k (ub 2048),
+1617 MiB at 128k.
+
+## rev 39 — rev 38.1's board results: read-ahead in every NemoChonk preset, faster top-p (2026-12-20, board results in rev 40)
 Rev 38.1 board run (fn-rev381-test-20261220-201520, 102 min, unsloth UD-Q4_K_XL). **The rows ran without the USB copy:**
 fn-bench.sh sets `--moe-mirror off` unless a row asks for the copy, and the rev 38.1 rows did not. The server rows'
 replies differ from run to run (substitution routing), which moves their speed by ±10%; the KL runs decode the same

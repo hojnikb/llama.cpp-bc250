@@ -26,20 +26,19 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 39).** Rev 39 is checked in the sandbox only; it applies what rev 38.1's board run found
-> (NemoChonk-Nano, unsloth UD-Q4_K_XL; fixed-text decode, 2 × 512 tokens):
-> - **Read-ahead in every NemoChonk preset.** In quality it cut the time per token from 172 to 161 ms and brought the
->   output closer to the exact run (KL 0.080 → 0.073); quality-exact keeps the same output and gets 2% faster. `fast`
->   had none and was slower than balanced (122 vs 84 ms per token in the server rows).
-> - **Top-p in three passes** over the vocabulary instead of five plus sorts: Studio's NemoChonk sampling (top_k 0,
->   top_p 0.95 over 262,144 tokens) cost ~6 ms a token on the board; in the sandbox the new code takes 2 instead of
->   3.6 ms on confident tokens and 4 instead of 18 on flat ones, with the same tokens kept.
+> **Test status (rev 40).** Rev 40 is checked in the sandbox only. It adds one opt-in experiment, `--moe-prompt-room on`:
+> a prompt needs ~0.6 GiB more compute buffers than decoding (more at a longer context), and with the room on that
+> memory goes to the expert cache while decoding and comes back before the next prompt.
+> `scripts/fn-rev40-test.sh` (NemoChonk only, ~2.5 hours) measures it at 32k, 64k and 128k, along with a few preset
+> candidates.
 >
-> From rev 38.1 (llama.cpp b13539), measured on the board: the read-ahead in chunks on 4 threads (balanced 91.7 → 84.1 ms
-> a token), upstream's command buffer reuse (−6 ms between layers, about −3% overall), upstream's fused expert kernels.
-> Rev 38.1's test ran every row without the USB copy (a script slip), so reading the copy in the read-ahead is still
-> untested: `scripts/fn-rev39-test.sh` (NemoChonk only, ~2 hours) reads it as Studio does and compares with and
-> without it.
+> Rev 39, measured on the board (NemoChonk-Nano, unsloth UD-Q4_K_XL, with the USB copy): balanced 89.3 ms a token on
+> the fixed text (rev 38.1 without the copy: 99.2) and 71.3 ms (17.5 tok/s) in the server rows; quality 145.1 (161.0),
+> quality-exact 244.8 (317.4). Reading the copy in the read-ahead is worth 9–11% in balanced. Studio's sampling costs
+> 1 ms less a token than in rev 38.1.
+>
+> **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
+> Studio's custom llama.cpp folder to get rev 38–40.
 
 ## Which models
 
@@ -228,6 +227,10 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
   Rev 38.1 (unsloth's UD-Q4_K_XL, without the USB copy), ms per token: balanced 84 in the server rows (99 on the fixed
   text), quality 158 (172), quality with read-ahead 144 (161, the rev 39 default), quality-exact 260 (317), the exact
   run 482. KL against the exact run: quality-exact 0.035, quality 0.080, quality with read-ahead 0.073, balanced 0.199.
+
+  Rev 39 (UD-Q4_K_XL with the USB copy), ms per token: balanced 71 in the server rows (89 on the fixed text), quality
+  114 (145), quality-exact 206 (245), fast 108, the exact run 382. KL: quality-exact 0.035, quality 0.074, balanced
+  0.201. Long prompts at 32k go in at 67 tok/s.
 - unsloth's UD-Q4_K_XL GGUF works the same way.
 - Sparse attention (each token attends to the 2048 earlier tokens its indexer picks) is mainline's.
 - `--moe-mirror auto` works with the two shards: both go under `<usb drive>/models/`.
@@ -330,6 +333,9 @@ cd dist/llama.cpp-bc250
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
   some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
   Linux can share the 16 GB without either of them calling the out-of-memory killer.
+- **Prompt room (experiment, rev 40).** `--moe-prompt-room on`: prompts need larger compute buffers than decoding
+  (~0.6 GiB more at 32k). With this on they are freed after each prompt, the elastic cache grows into that memory
+  while decoding, and it gives back what the next prompt needs before that prompt runs. Off until the board says so.
 - **GPU clock boost.** Flash-Next keeps the GPU busy only about 13% of each token, in short
   bursts between disk reads. [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)
   reasonably concludes nothing is happening and naps at about 600 MHz, which makes
@@ -443,6 +449,7 @@ The eight patches:
 7. **rev 38.1:** the read-ahead in chunks and from the USB copy, the fused down projection with substitution routing,
    the top-p sort, command buffer reuse.
 8. **rev 39:** read-ahead in every NemoChonk preset, top-p in three passes.
+9. **rev 40:** the prompt room (opt-in): compute buffers freed after prompts, the elastic cache grows into them.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -458,6 +465,12 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev40-test.sh` (fn-bench.sh rev40) tests NemoChonk-Nano only, about 2.5 hours, with the USB copy when there is
+  one. `FN_PARTS="speed long kl"`:
+  - `speed`: balanced, quality and balanced at 64k, each with and without `--moe-prompt-room on`; quality with
+    read-ahead 1; fast with substitution routing; Studio's sampling on the CPU and on the GPU (`-bs`);
+  - `long`: ~9,500-token prompts at 32k ± the room and layer-major with it; 128k with ~16,000-token prompts ± the room;
+  - `kl`: fixed-text KL and speed of quality, quality-ra1, two "quality-lite" candidates, balanced, fast-route.
 - `fn-rev39-test.sh` (fn-bench.sh rev39) tests NemoChonk-Nano only, about 2 hours. The rows read the USB copy when
   there is one (as Studio does); server rows get a warm-up and 3 timed requests. `FN_PARTS="speed kl"`:
   - `speed`: balanced (also `-nomirror` and `-pfold`, rev 38's read-ahead), quality (also `-ra0`, rev 38.1's),
@@ -526,8 +539,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev39-test.sh` attached: board results are how defaults get changed around here.
-Rev 39 has not been run on the board yet.
+archive of `./fn-rev40-test.sh` attached: board results are how defaults get changed around here.
+Rev 40 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
