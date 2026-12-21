@@ -5,7 +5,57 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 40.2 — rev 40.1's board results: the prompt room gives back exactly what is needed (2026-12-21, not yet tested on the board)
+## rev 40.3 — rev 40.2's board results: a margin for prompts; context work (2026-12-21, not yet tested on the board)
+Rev 40.2 board run (fn-rev402-test-20261221-192638, 69 min, unsloth UD-Q4_K_XL, USB copy, desktop session running).
+Smoke 3/3, one CPU split per decode step in every row.
+
+NemoChonk server rows (client ms a token, mean of 3 runs; exit decode per token; lowest MemAvailable):
+
+| row | without the room | with `--moe-prompt-room on` | change |
+|---|---|---|---|
+| balanced | 66.5 (15.1 tok/s), 88.8, 1650 MiB | **50.8** (19.7), 65.8, 837 MiB | **−24%** |
+| quality | 84.8 (11.8), 109.1, 1205 MiB | **63.3** (15.8), 85.6, 901 MiB | **−25%** |
+| Studio's sampling (balanced) | 64.0 (15.6), 77.7 | 56.3 (17.8), 70.8 | −12% |
+| 32k, ~9,500-token prompt (quality), 64-token reply | 90.2, prompts 66.5 tok/s, 768 MiB | 78.5 (two requests), then killed | −13% |
+| the same, 256-token reply | 81.7 | killed in its first request | |
+| the same with 4096-token prompt batches | | 86.9, **prompts 94.2 tok/s**, 865 MiB | prompts +42% |
+| 128k, ~16,300-token prompt (balanced) | 72.5, prompts 73.7, compute buffers 2744 MiB | killed in its first request | |
+
+Findings:
+- **The room works for decoding:** the cache grows by the whole room (balanced 5872 → 7584 MiB) and keeps it;
+  ~500 experts moved before shrinks in each row (27–84 ms in all); the expert I/O falls by a quarter to a third.
+  (The plain rows were slower than in rev 40.1 — balanced 66.5 against 56.3 ms — with more expert I/O: 59 against
+  41 ms; the disk state varies between runs.)
+- **Long prompts went ~200 MiB lower than the room accounted for.** The cache gave back exactly what the compute
+  buffers grew by, leaving low + 128 = 896 MiB, and MemAvailable then fell to 690–698 within seconds (the watchdog
+  kills at 700): memory the graph allocator does not see (Vulkan's own scratch, context checkpoints of 54 MiB).
+- **4096-token prompt batches:** prompts 42% faster (every expert is read once per batch, half as often), decoding the
+  same; the larger compute buffers (3124 MiB at 32k) came out of the cache through the room.
+- The memory report: 14.0 GiB available at the start; the desktop held ~0.6 GiB (plasmashell 263, kwin 143 MiB).
+
+Changes:
+- **A margin for prompts.** When the compute buffers grow, the room keeps `low + 128 MiB + margin` free (margin
+  256 MiB to start; `FLASHNEXT_PROMPT_ROOM_MARGIN_MIB`). The monitor records the lowest MemAvailable during each
+  prompt; if it went under low + 128 MiB, the margin grows by the shortfall (at most 1 GiB), logged as "the prompt went
+  down to N MiB available, margin A -> B MiB".
+- **NemoChonk's indexer in chunks.** The DSA indexer scores 512 query tokens at a time (`FLASHNEXT_INDEXER_CHUNK=N`,
+  0 = the whole batch), so the scores of one chunk (n_kv × 512 floats) are live at a time instead of n_kv × the
+  batch (1 GiB at 128k with 2048-token batches). The selected keys are the same: the sandbox's replies were identical,
+  and its compute buffers at 16k went from 206 + 202 to 170 + 106 MiB (GPU + host).
+- **With the room on, NemoChonk gets 64k and 4096-token prompts.** The context cap becomes 64k (Studio's 64000 is
+  used as asked) and the prompt batch 4096 up to 64k of context. The launcher reserves the larger compute buffers at
+  start (1.4 GiB more at 32k, 2 GiB at 64k) and adds as much to the elastic cache's extra capacity, so the cache starts
+  smaller and grows back once the first prompt has freed them. `--nvme-ubatch` and `--nvme-ctx-cap` still decide.
+- fn-bench.sh: `FN_REQ_FOLLOWUP=1` sends a second turn of the same chat after each request (prompt, reply, a short
+  question, with the prompt cache on) and records how many tokens the server processed again and the time to its first
+  token. In the sandbox the second turn processed 84–89 tokens of ~2,600: the prompt cache and the context checkpoints
+  already restore NemoChonk's recurrent state.
+- fn-bench.sh rev403 and `scripts/fn-rev40.3-test.sh` (NemoChonk only, ~2.5 h): balanced, quality and Studio's sampling
+  with and without the room; 32k long prompts without the room, with it (4096-token batches), with it and 2048-token
+  batches, and with 256-token replies; 128k without and with the room and without the indexer chunks; second turns
+  after a 9,500-token prompt with and without the room. The memory summary shows the margin.
+
+## rev 40.2 — rev 40.1's board results: the prompt room gives back exactly what is needed (2026-12-21, board results in rev 40.3)
 Rev 40.1 board run (fn-rev401-test-20261221-173351, 62 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop
 session running). Smoke 3/3, no watchdog kills, one CPU split per decode step in every row: the bank cap works.
 

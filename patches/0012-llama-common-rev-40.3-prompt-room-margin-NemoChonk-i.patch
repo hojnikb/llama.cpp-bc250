@@ -1,0 +1,189 @@
+From f7a83ede1c913aff5de0fad6f48d61df7bf79c6c Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:57:38 +0100
+Subject: [PATCH] llama, common: rev 40.3 prompt room margin, NemoChonk indexer
+ chunks, 64k and 4096-token prompts with the room
+
+- the prompt room keeps an adaptive margin (256 MiB to start, raised by
+  how far a prompt went under low + step, at most 1 GiB) when the compute
+  buffers grow; rev 40.2's long prompts went ~200 MiB under it
+- NemoChonk's indexer scores 512 query tokens at a time
+  (FLASHNEXT_INDEXER_CHUNK, 0 = the whole batch): the same keys, a fraction
+  of the scratch at long contexts
+- with --moe-prompt-room on, NemoChonk's context cap becomes 64k and its
+  prompt batch 4096 up to 64k (the launcher reserves the larger buffers
+  and lets the cache grow back by as much)
+
+Assisted-by: Claude
+---
+ common/flashnext.cpp     | 24 ++++++++++++++++++++++++
+ src/llama-moe-cache.cpp  | 23 +++++++++++++++++++++--
+ src/models/nemochonk.cpp | 34 ++++++++++++++++++++++++++++++----
+ 3 files changed, 75 insertions(+), 6 deletions(-)
+
+diff --git a/common/flashnext.cpp b/common/flashnext.cpp
+index 72caa9b8e..fad012ee4 100644
+--- a/common/flashnext.cpp
++++ b/common/flashnext.cpp
+@@ -710,6 +710,12 @@ void common_flashnext_apply(common_params & params) {
+ 
+     // the context NVMe mode would run with
+     int32_t ctx_cap = fn.ctx_cap >= 0 ? fn.ctx_cap : pr.ctx_cap;
++    // rev 40.3: with the prompt room NemoChonk keeps only the KV cache and the indexer keys for a longer context while
++    // decoding (~200 MiB per extra 32k), the prompt scratch goes back to the expert cache: Studio's 64k is honored
++    const bool nc_room = s.arch == "nemochonk" && fn.prompt_room;
++    if (nc_room && fn.ctx_cap < 0 && ctx_cap > 0 && ctx_cap < 65536) {
++        ctx_cap = 65536;
++    }
+     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : (int32_t) s.n_ctx_train;
+     if (s.n_ctx_train > 0 && n_ctx > 0) {
+         n_ctx = (int32_t) std::min<uint32_t>((uint32_t) n_ctx, s.n_ctx_train);
+@@ -777,6 +783,16 @@ void common_flashnext_apply(common_params & params) {
+     // 32k tokens add the indexer keys (Flash-Next: 192 MiB per 32k, not in kv_bytes) and 256 MiB per 32k for the rest
+     // rev 32: the preset's prompt batch, 1024 above 32k tokens with an F16 KV (the room the q8_0 KV frees is not there)
+     int32_t n_ub = fn.ubatch > 0 ? fn.ubatch : pr.n_ubatch;
++    // rev 40.3: with the prompt room, NemoChonk's prompts go in 4096 tokens at a time up to 64k of context. A prompt batch
++    // reads nearly every expert of every layer once, so twice the batch halves the reads (rev 40.2 board, 9,500 tokens at
++    // 32k: 94 tok/s against 67); the larger compute buffers come out of the expert cache while the prompt runs
++    const bool nc_ub4k = nc_room && fn.ubatch <= 0 && n_ub == 2048 && n_ctx <= 65536;
++    if (nc_ub4k) {
++        n_ub = 4096;
++        if (params.n_batch < n_ub) {
++            params.n_batch = n_ub;
++        }
++    }
+     // rev 36: by the KV type in use, not only the q8_0 the launcher chose: Studio passes -ctk/-ctv q8_0 itself, and
+     // its quality runs fell to batch 1024 (long prompts 27-35 tok/s; rev 32.1: 39 at 1024 vs 54 at 2048)
+     if (fn.ubatch <= 0 && kv_bpe > 1.5 && n_ctx > 32768) {
+@@ -794,6 +810,14 @@ void common_flashnext_apply(common_params & params) {
+     // rev 38: +256 MiB on llama.cpp b13447: its compute buffers are 132 MiB larger at batch 2048 (GPU 1335 -> 1447, host
+     // 133 -> 153 for Flash-Next at 32k), and balanced at 32k went down to 700 MiB free on the board (rev 36: 972)
+     size_t reserve = 2816*MiB;
++    // rev 40.3: 4096-token prompt batches (above) need ~1.4 GiB more compute buffers at 32k, ~2 GiB at 64k (rev 40.2
++    // board: 3124 against 1738 MiB at 32k). They are allocated when the context is created, so the cache starts that much
++    // smaller and may grow back by as much (elastic extra) once the first prompt has freed them
++    if (nc_ub4k) {
++        const size_t more = (n_ctx > 32768 ? 2048 : 1408)*MiB;
++        reserve += more;
++        fn.cache_extra_mib += (int32_t) (more/MiB);
++    }
+     // rev 38: more slots, given with --parallel: their checkpoints and recurrent states (up to ~128 MiB each)
+     if (params.n_parallel > 1) {
+         // shared_limits() below lowers the checkpoints to 2 per slot
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index f8cb5e0ea..0cdbe8129 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2674,6 +2674,8 @@ struct llama_moe_cache::impl {
+     size_t (*el_committed)(ggml_backend_buffer_t) = nullptr;
+     size_t (*el_spare)(ggml_backend_buffer_t, size_t) = nullptr;                                  // rev 40.2
+     bool   (*el_copy)(ggml_backend_buffer_t, size_t, const size_t *, const size_t *, size_t) = nullptr; // rev 40.2
++    size_t el_margin    = 256u << 20; // rev 40.3: kept free beyond the compute buffers' own growth while a prompt runs
++    size_t el_prompt_low = SIZE_MAX;  // rev 40.3: lowest MemAvailable during the current prompt
+     size_t el_n_compact = 0;     // rev 40.2: experts moved out of slots a shrink retires
+     size_t el_n_room    = 0;     // rev 40.2: shrinks for compute buffers that were about to grow
+     double el_t_grow_ms = 0.0;   // rev 40.2: time spent growing (committing memory) and moving experts
+@@ -3023,6 +3025,9 @@ struct llama_moe_cache::impl {
+             }
+             const int64_t now = ggml_time_ms();
+             std::unique_lock<std::mutex> lk(el_mutex);
++            if (el.room_cap > 0 && el_in_prompt) {
++                el_prompt_low = std::min(el_prompt_low, avail);
++            }
+             if (el_target < 0 && el_spare) {
+                 // blocks allocated ahead for a growth that did not happen (a prompt came, or less was needed)
+                 lk.unlock();
+@@ -3143,6 +3148,14 @@ struct llama_moe_cache::impl {
+                 el_prompt_given = 0;
+                 el_n_release++;
+                 release = true;
++                // rev 40.3: a prompt that went under low + step needs that much more margin next time
++                if (el_prompt_low != SIZE_MAX && el_prompt_low < el.low + el_step) {
++                    const size_t before = el_margin;
++                    el_margin = std::min<size_t>((size_t) 1024 << 20, el_margin + (el.low + el_step - el_prompt_low));
++                    LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: the prompt went down to %zu MiB available, "
++                        "margin %zu -> %zu MiB\n", el_prompt_low >> 20, before >> 20, el_margin >> 20);
++                }
++                el_prompt_low = SIZE_MAX;
+                 // the monitor's samples from the prompt do not tell what decoding leaves free
+                 el_busy_min     = SIZE_MAX;
+                 el_busy_samples = 0;
+@@ -3168,7 +3181,9 @@ struct llama_moe_cache::impl {
+         el_drop_spares(); // memory allocated ahead for growing comes back first
+         std::lock_guard<std::mutex> lk(el_mutex);
+         const size_t avail = el_mem_available();
+-        const size_t want  = el.low + el_step + bytes;
++        // rev 40.3: and a margin. Rev 40.2 kept exactly low + step free after the buffers grew, and long prompts still
++        // went ~200 MiB lower (Vulkan's own scratch, context checkpoints) until the board's watchdog killed them
++        const size_t want  = el.low + el_step + bytes + el_margin;
+         if (avail == SIZE_MAX || avail >= want || el_cur == 0) {
+             return;
+         }
+@@ -3210,6 +3225,10 @@ struct llama_moe_cache::impl {
+         if (!elastic || el.room_cap == 0) {
+             return;
+         }
++        static const char * em = getenv("FLASHNEXT_PROMPT_ROOM_MARGIN_MIB");
++        if (em) {
++            el_margin = (size_t) std::max(0, atoi(em)) << 20;
++        }
+         std::lock_guard<std::mutex> lk(el_mutex);
+         const size_t room = std::min(bytes, el.room_cap);
+         if (room <= el_room) {
+@@ -3834,7 +3853,7 @@ struct llama_moe_cache::impl {
+                 LLAMA_LOG_INFO("llama_moe_cache: flashnext prompt room: %.0f MiB, %zu shrinks before prompt ubatches, %zu compute "
+                     "buffer releases\n", el_room/1048576.0, el_n_room, el_n_release); // (the count: shrinks for compute buffers that grew)
+                 LLAMA_LOG_INFO("llama_moe_cache: flashnext elastic cache: %.0f ms resizing, %zu experts moved before shrinks "
+-                    "(%.0f ms)\n", el_t_grow_ms, el_n_compact, el_t_move_ms);
++                    "(%.0f ms), prompt margin %zu MiB\n", el_t_grow_ms, el_n_compact, el_t_move_ms, el_margin >> 20);
+             }
+         }
+         auto log = [](const char * name, const stats & st) {
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index aa25da09d..0f74970af 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -388,10 +388,36 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
+     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+ 
+     auto * mask = attn->self_attn_mask.raw;
+-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
+-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+-    cb(scores, "indexer_score", il);
+-    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
++    auto * mask16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
++
++    // flashnext rev 40.3: score the keys for a chunk of query tokens at a time. The scores of a whole prompt batch are
++    // n_kv x n_tokens floats (2048 tokens at 128k: 1 GiB) and live only until the top-k; one chunk at a time the graph
++    // allocator reuses the same buffer. The selected keys are the same. FLASHNEXT_INDEXER_CHUNK=N (0 = whole batch)
++    static const int64_t chunk = [] {
++        const char * e = getenv("FLASHNEXT_INDEXER_CHUNK");
++        return e ? (int64_t) std::max(0, atoi(e)) : (int64_t) 512;
++    }();
++    ggml_tensor * indices = nullptr;
++    if (chunk > 0 && tokens > chunk) {
++        for (int64_t t0 = 0; t0 < tokens; t0 += chunk) {
++            const int64_t nt = std::min(chunk, tokens - t0);
++            auto * qc = ggml_view_4d(ctx0, q, dim, heads, nt, streams, q->nb[1], q->nb[2], q->nb[3], t0*q->nb[2]);
++            auto * wc = ggml_view_4d(ctx0, weights, heads, nt, 1, streams, weights->nb[1], weights->nb[2], weights->nb[3],
++                    t0*weights->nb[1]);
++            auto * mc = ggml_view_4d(ctx0, mask16, mask16->ne[0], nt, 1, mask16->ne[3], mask16->nb[1], mask16->nb[2],
++                    mask16->nb[3], t0*mask16->nb[1]);
++            auto * sc = ggml_lightning_indexer(ctx0, qc, keys, wc, mc);
++            cb(sc, "indexer_score", il);
++            auto * ic = ggml_top_k(ctx0, sc, hparams.indexer_top_k);
++            // the chunk's top-k before the next chunk's scores, so that they can share memory
++            ggml_build_forward_expand(gf, ic);
++            indices = indices ? ggml_concat(ctx0, indices, ic, 1) : ic;
++        }
++    } else {
++        auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask16);
++        cb(scores, "indexer_score", il);
++        indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
++    }
+     cb(indices, "indexer_top_k", il);
+     return build_top_k_mask(mask, indices, il);
+ }
+-- 
+2.43.0
+

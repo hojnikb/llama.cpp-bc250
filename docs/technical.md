@@ -694,6 +694,26 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 40.3: margins and context
+
+**Margin.** The grow callback sees the graph allocator's buffers only. On the board long prompts lost another
+~200 MiB right after the buffers grew (Vulkan's internal scratch for large matrix products, context checkpoints of
+54 MiB each, page cache of the USB copy), and rev 40.2 had kept exactly low + 128 MiB. `make_room` now keeps
+`low + step + bytes + el_margin` free. The monitor records `el_prompt_low`, the lowest MemAvailable while a prompt runs;
+at the release after the prompt, a shortfall under low + step is added to the margin (cap 1 GiB).
+
+**Indexer chunks.** `build_indexer_mask` splits the batch's query tokens into chunks of 512: for each, views of q
+(`[dim, heads, chunk, streams]`), the weights and the F16 mask rows go into `ggml_lightning_indexer`, then `ggml_top_k`;
+the chunk's top-k is expanded into the graph before the next chunk's scores, so the allocator can reuse the score
+buffer, and the indices are concatenated along the token dimension (I32, `top_k × tokens`). The mask built from them
+(`build_top_k_mask`) is unchanged and still `n_kv × tokens` F16. The views meet ggml-vulkan's alignment and stride
+rules for the indexer (offsets are multiples of whole rows).
+
+**With the room.** The launcher sets NemoChonk's context cap to 64k and its NVMe prompt batch to 4096 (when no
+`--nvme-ubatch` is given and the context is at most 64k), reserves 1.4 GiB (32k) or 2 GiB (64k) more at start for the
+larger compute buffers, and adds the same to `--moe-cache-extra`, so the elastic cache can grow back by it once the
+first prompt's buffers are released.
+
 ### Rev 40.2: giving back only what is needed
 
 **The grow callback.** `ggml_gallocr_reserve_n` (reached from the scheduler when a graph does not fit its buffers,
