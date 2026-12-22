@@ -1,7 +1,7 @@
-From 9db1c2fd81963296ae7470a7f004944a34b45541 Mon Sep 17 00:00:00 2001
+From 3b6145f30112af02c20af3195e913c6982b0d659 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 02:04:59 +0100
-Subject: [PATCH 5/8] llama, common: NemoChonk in NVMe mode; layer-major
+Subject: [PATCH 05/13] llama, common: NemoChonk in NVMe mode; layer-major
  stale-copy fix
 
 - flashnext launcher: NemoChonk support (recurrent layers out of the KV estimate, indexer-key reserve for the attention
@@ -126,10 +126,10 @@ index ee016c4ec..d25cf6dfd 100644
      if (fn.warm != "off") {
          fn.hot_path = common_flashnext_cache_path(params.model.path, ".hot");
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2f5bfef1c..00e3b93a5 100644
+index 592b607e6..4d5592a32 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2546,7 +2546,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2560,7 +2560,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all, bool has_samplers) {
      const bool layer_inp = std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
      // the model builders with layer windows: qwen4exp, and qwen35/qwen35moe (tests); the main model's graph only
@@ -138,7 +138,7 @@ index 2f5bfef1c..00e3b93a5 100644
          cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
      if (n_tokens_all <= cparams.n_ubatch || !arch_ok || cparams.embeddings || layer_inp || n_outputs_all > n_tokens_all) {
          static int n_skip_log = 0;
-@@ -3869,13 +3869,25 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3883,13 +3883,25 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
              k = &st.keep.back();
              k->src = src;
          }
@@ -180,7 +180,7 @@ index 308bf7e07..dbb7006cf 100644
          };
          bool              s_keep = false;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8b0b6a495..b59e5d654 100644
+index 61a7f79b0..178d285ce 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2752,16 +2752,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
@@ -217,7 +217,7 @@ index 8b0b6a495..b59e5d654 100644
                  gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT && !cparams.moe_random_routing && sorted_all->ne[0] == n_expert) {
              // a copy, so that the argsort stays readable by the host (a graph output view does not keep its source)
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index e637ce707..4ab244d9e 100644
+index 6e0045a0c..0e0c11b0e 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -1241,6 +1241,9 @@ struct llm_graph_context {
@@ -231,7 +231,7 @@ index e637ce707..4ab244d9e 100644
      virtual ~llm_graph_context() = default;
  
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index de7b9fa1d..aa25da09d 100644
+index 9734d2543..bce33fa77 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -219,6 +219,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :

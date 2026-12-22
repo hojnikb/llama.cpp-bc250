@@ -23,35 +23,34 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 40.3).** Rev 40.3 is checked in the sandbox only. On the board, rev 40.2's
-> `--moe-prompt-room on` made decoding 12–25% faster (balanced 19.7 tok/s against 15.1, quality 15.8 against 11.8)
-> and 4096-token prompt batches made long prompts 42% faster, but three long-prompt rows ran out of memory. Rev 40.3
-> keeps a margin for prompts, gives NemoChonk 64k and 4096-token prompts when the room is on, and scores the indexer in
-> chunks (less memory at long contexts). The room stays opt-in until `scripts/fn-rev40.3-test.sh` (NemoChonk only,
-> ~2.5 hours) shows long prompts are safe.
+> **Test status (rev 41).** Rev 41 is checked in the sandbox only. On the board, rev 40.3's prompt room made
+> NemoChonk 16–25% faster (balanced 20.9 tok/s against 17.6, quality 12.3 against 9.8, 128k 19.2 against 14.3) and long
+> prompts 43% faster, with no row under 950 MiB of free memory, so it is now the default. New and unmeasured:
+> `--moe-layer-major 1` with read-ahead, which reads every expert once per prompt instead of once per batch.
+> `scripts/fn-rev41-test.sh` (NemoChonk only, ~2.5 hours) measures it.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
-> Studio's custom llama.cpp folder to get rev 38–40.
+> Studio's custom llama.cpp folder to get rev 38–41.
 
 ## Which models
 
-The build is llama.cpp **b13539**, so it loads everything mainline loads. What the patches do depends on whether the
+The build is llama.cpp **b13586**, so it loads everything mainline loads. What the patches do depends on whether the
 model fits in the board's memory:
 
 | model | mode | status |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 38.1, no USB copy): 84 ms a token balanced (~12 tok/s), 144 quality with read-ahead (~7 tok/s), 257 quality-exact. [Details](#nemochonk-nano-mistral-5-nano) |
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 40.3, with the USB copy and the prompt room): 20.9 tok/s balanced, 12.3 quality. [Details](#nemochonk-nano-mistral-5-nano) |
 | **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
 | Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
 | **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
-| **Muse-Glimmer-1.5-30B** (`muse-glimmer`, dense) | regular | Plain mainline (11.8 GiB at IQ3_XXS). New in b13539: images *and video* through its mmproj (`--mmproj`, projector type `muse-glimmer-1.5`, upstream #35153). Not measured with this build |
+| **Muse-Glimmer-1.5-30B** (`muse-glimmer`, dense) | regular | Plain mainline (11.8 GiB at IQ3_XXS). Since b13539: images *and video* through its mmproj (`--mmproj`, projector type `muse-glimmer-1.5`, upstream #35153). Not measured with this build |
 | Qwen3.8-27B and other dense models that fit | regular | Plain mainline; the patches leave them alone |
 
 NVMe mode switches on by itself (`--nvme-mode auto`) for any MoE model whose routed experts don't fit in memory, as
 long as its experts are stored in the usual per-layer expert tensors. Layer-major prompts (`--moe-layer-major`) are
 implemented for `qwen4exp`, `qwen35`, `qwen35moe` and `nemochonk`.
 
-New in b13539 for NemoChonk:
+Since b13539 for NemoChonk:
 - **Recurrent rollback** (#35206), which speculative decoding needs for its linear-attention layers.
 - **Built-in MTP drafting** (#35052). It needs a separate MTP GGUF exported by upstream's converter (`--mtp`; the
   published GGUFs don't include one). It is not used by the presets and has not been tested in NVMe mode. On
@@ -192,7 +191,7 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 ### NemoChonk-Nano (Mistral 5 Nano)
 
 **NemoChonk-Nano-95B-A7B-Preview** (95B total, 7B active, 512 experts, top-10, MXFP4 experts) is supported by mainline
-llama.cpp since b13445 (this build: b13539). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
+llama.cpp since b13445 (this build: b13586). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
 Use [AtomicChat's GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF), variant MXFP4_MOE
 (two shards, 53.4 GB), and open the first shard:
 
@@ -228,6 +227,9 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
   Rev 40: fast with substitution routing (the rev 40.1 default) 63.5 ms a token in the server rows (85 on the fixed
   text, KL 0.384), balanced 68.8 (96, KL 0.193), quality 115 (132, KL 0.073). At 128k context: 109 ms a token with a
   4 GiB cache, prompts 77 tok/s.
+
+  Rev 40.3 with the prompt room (the rev 41 default), ms per token: balanced 47.9 (20.9 tok/s), quality 81.0 (12.3).
+  Prompts of ~9,500 tokens at 32k: 96 tok/s. At 128k: 52.1 ms a token, prompts 79 tok/s.
 - unsloth's UD-Q4_K_XL GGUF works the same way.
 - Sparse attention (each token attends to the 2048 earlier tokens its indexer picks) is mainline's.
 - `--moe-mirror auto` works with the two shards: both go under `<usb drive>/models/`.
@@ -241,7 +243,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
-./build.sh                      # clones llama.cpp b13539, applies the patches, builds
+./build.sh                      # clones llama.cpp b13586, applies the patches, builds
 ```
 
 Now make a coffee: since b13358 llama.cpp builds its own Shaderc (with glslang and SPIRV-Tools,
@@ -330,11 +332,11 @@ cd dist/llama.cpp-bc250
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
   some back, and it takes it again later. It uses Vulkan sparse buffers, so the GPU and
   Linux can share the 16 GB without either of them calling the out-of-memory killer.
-- **Prompt room (experiment, rev 40–40.2).** `--moe-prompt-room on`: prompts need larger compute buffers than decoding
-  (the board reserves 1.7 GiB of them at 32k and 2.7 GiB at 128k). With this on they are freed after each prompt, the
-  elastic cache grows into that memory while decoding, and gives back what the compute buffers need whenever they
-  grow again (plus a margin), keeping its most valuable experts. With it NemoChonk also gets a 64k context cap and
-  4096-token prompt batches. Off until the board says so.
+- **Prompt room (rev 40, default for NemoChonk since rev 41).** Prompts need larger compute buffers than decoding
+  (2.8 GiB at 32k with 4096-token batches). They are freed after each prompt, the elastic cache grows into that memory
+  while decoding, and gives back what the compute buffers need when they grow again (plus a margin), keeping its most
+  valuable experts. With it NemoChonk also gets a 64k context cap and 4096-token prompt batches. Board: 16–25% faster
+  decoding. `--moe-prompt-room off` turns it off, `on` turns it on for other models (not measured there).
 - **GPU clock boost.** Flash-Next keeps the GPU busy only about 13% of each token, in short
   bursts between disk reads. [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)
   reasonably concludes nothing is happening and naps at about 600 MHz, which makes
@@ -412,6 +414,9 @@ cd dist/llama.cpp-bc250
   (for its context checkpoints), so only the part before them runs layer-major. On the
   board a 9,500-token prompt went in 35–49% faster (61 → 82–91 tok/s). Use 1-layer
   windows: 2 ran out of memory.
+  - For NemoChonk (rev 41): up to 16384 tokens at a time, and reader threads fetch the next layer's experts while the
+    GPU computes the current one. It needs about 2.3 GiB of compute buffers at 64k instead of 3.6 (computed). Not
+    measured on the board yet.
 - **MTP drafting with a separate MTP head (rev 34, experiment).** `--moe-mtp auto` finds
   an MTP-only GGUF and drafts with it. For Qwen3.8 that is `ewhacc/qwen38-mtp-outq4_K-expsq4_K`
   (2.5 GiB; `hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K`). The head stays on the GPU,
@@ -432,12 +437,12 @@ Every option, its default and the measurements behind it are in
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout b13539                         # the release in patches/BASE
+git checkout b13586                         # the release in patches/BASE
 git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The eight patches:
+The thirteen patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -452,8 +457,9 @@ The eight patches:
 10. **rev 40.1:** cache banks capped at the GPU's op limit, the prompt room fixed, NemoChonk's fast with routing.
 11. **rev 40.2:** the prompt room gives back exactly what the compute buffers need, compacts before shrinking and
     allocates growth ahead.
-12. **rev 40.3:** a margin for prompts in the room, NemoChonk's indexer in chunks, 64k and 4096-token prompts with the
-    room.
+12. **rev 40.3:** a margin for prompts in the room, 64k and 4096-token prompts with it (its indexer chunks are taken
+    out again by the next patch).
+13. **rev 41:** the prompt room by default for NemoChonk, layer-major prompts with read-ahead.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -469,6 +475,10 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev41-test.sh` (fn-bench.sh rev41) tests NemoChonk-Nano only, about 2.5 hours, with the USB copy when there is
+  one: the new defaults for balanced and quality; layer-major prompts with and without read-ahead at 32k, 64k and
+  128k; q4_0 K/V at 128k and 256k, mainline's K/V file, and a recall check for the K/V types; a second turn with
+  layer-major prompts (`FN_PARTS="speed long kv chat"`, `kl` adds the fixed text).
 - `fn-rev40.3-test.sh` (fn-bench.sh rev403) tests NemoChonk-Nano only, about 2.5 hours, with the USB copy when there
   is one: balanced, quality and Studio's sampling with and without `--moe-prompt-room on`; 32k long prompts without
   the room, with it, with it and 2048-token batches, and with 256-token replies; 128k without and with the room and
@@ -555,8 +565,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev40.3-test.sh` attached: board results are how defaults get changed around here.
-Rev 40.3 has not been run on the board yet.
+archive of `./fn-rev41-test.sh` attached: board results are how defaults get changed around here.
+Rev 41 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

@@ -1,7 +1,7 @@
-From 8546bc2615898ede0c9f7b3d41205b17621bf323 Mon Sep 17 00:00:00 2001
+From a38c0426627e872e37842e72aaf8509d95c526e0 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 19:09:55 +0100
-Subject: [PATCH] ggml, llama: rev 40.2 prompt room: exact give-back,
+Subject: [PATCH 11/13] ggml, llama: rev 40.2 prompt room: exact give-back,
  compaction, growth allocated ahead
 
 - ggml-alloc: a grow callback runs before the compute buffers are
@@ -132,7 +132,7 @@ index da30bca78..8aa665a53 100644
      for (int i = 0; i < galloc->n_buffers; i++) {
          // if the buffer type is used multiple times, we reuse the same buffer
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 1797c650e..adc33dcad 100644
+index e91cd0a0c..37705eb86 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -2887,6 +2887,10 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
@@ -275,10 +275,10 @@ index 9e68e5404..ab35f304d 100644
  };
  
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 07ef47f66..d8d136da5 100644
+index 2bff58031..3c57ae800 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -21071,6 +21071,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -21088,6 +21088,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_backend_vk_max_tensor_bytes") == 0) {
          return (void *) ggml_backend_vk_max_tensor_bytes;
      }
@@ -292,10 +292,10 @@ index 07ef47f66..d8d136da5 100644
          return (void *) ggml_backend_vk_fusion_stats_init;
      }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d3272575d..6750ebd15 100644
+index 92f11c05b..097f87399 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1283,6 +1283,13 @@ void llama_context::sched_reserve() {
+@@ -1297,6 +1297,13 @@ void llama_context::sched_reserve() {
              fn_pp_bytes/1048576.0, fn_tg_bytes/1048576.0);
          if (fn_pp_bytes > fn_tg_bytes) {
              moe_cache->set_prompt_room(fn_pp_bytes - fn_tg_bytes);

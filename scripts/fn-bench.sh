@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev41 MODEL.gguf         # rev 41: NemoChonk-Nano only: layer-major prompts with read-ahead, q4_0 K/V, 256k (~2.5 h)
 #   ./fn-bench.sh rev403 MODEL.gguf        # rev 40.3: NemoChonk-Nano only: room margins, 64k and 4096-token prompts with the room, indexer chunks, second turns (~2.5 h)
 #   ./fn-bench.sh rev402 MODEL.gguf        # rev 40.2: NemoChonk-Nano only: the prompt room with exact give-back (~1.5 h)
 #   ./fn-bench.sh rev401 MODEL.gguf        # rev 40.1: NemoChonk-Nano only: the fixed prompt room, fast with routing (~1.5 h)
@@ -27,7 +28,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -579,6 +580,221 @@ rev32)
     fi
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
+    ;;
+rev41)
+    # rev 41: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2.5 h), with the USB copy when there is one.
+    # The prompt room is the default now. Layer-major prompts (--moe-layer-major 1) take a prompt of up to 16384 tokens in
+    # one pass over the experts and read the next layer while the current one computes.
+    # Parts (FN_PARTS, default "speed long kv chat"; "kl" adds the fixed-text KL of q4_0 K/V):
+    #   speed: smoke questions; balanced and quality with the new defaults, balanced without the room
+    #   long:  ~9,500-token prompts at 32k and 64k (quality): the default (4096-token batches), layer-major, layer-major
+    #          without its read-ahead; ~16,000-token prompts at 128k (balanced): the default and layer-major
+    #   kv:    K/V and indexer keys in q4_0 against q8_0 at 128k, and 256k in q4_0 (all layer-major); K/V in a mapped file
+    #          (mainline's --kv-offload-dir); a recall check: five codes out of a ~9,500-token list, q8_0 and q4_0
+    #   chat:  a second turn after a ~9,500-token prompt with layer-major prompts
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    export FN_BENCH_RUNS=${FN_BENCH_RUNS:-3}
+    echo "# GPU governor: $(fn_gov_status)"
+    echo "# CPU governor: $(fn_cpu_gov_info)"
+    trap 'restore_gov; on_exit' EXIT
+    parts=" ${FN_PARTS:-speed long kv chat} "
+    part() { [[ $parts == *" $1 "* ]]; }
+    nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
+    [ -n "$nc" ] || nc=$(fn_find_model '*NemoChonk*Nano*.gguf')
+    [ -n "$nc" ] || { echo "# NemoChonk-Nano not found (FN_NEMOCHONK=/path/...-00001-of-00002.gguf)"; exit 1; }
+    model=$nc
+    echo "# NemoChonk: $nc"
+    nc_usb=$(find_usb_copy)
+    if [ -n "$nc_usb" ]; then
+        echo "# copy on a USB drive: $nc_usb; every row reads it (--moe-mirror auto, as Studio does)"
+        export LLAMA_ARG_MOE_MIRROR=auto
+    else
+        echo "# no copy on a USB drive (<drive>/models/<the shards>): every row reads the M.2 drive only"
+    fi
+    mode_line() {
+        local f="$out.$1.log"
+        [ -f "$f" ] || return 0
+        echo "#   $1: $( { grep -h "flashnext: preset\|flashnext: nemochonk" "$f" || true; } | sed 's/.*flashnext: //' | cut -c1-160 | tr '\n' ' ')"
+    }
+    # the prompt room and the memory of each row: compute buffers reserved for prompts, the room measured after the first
+    # prompt, the cache at the start, its largest and its last size, shrinks before prompts, the lowest MemAvailable
+    room_summary() { # labels...
+        python3 - "$out" "$@" <<'PY'
+import re, sys, os
+out, labels = sys.argv[1], sys.argv[2:]
+rows = {}
+for line in open(out, errors="replace"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) >= 6 and f[1] in ("1", "2", "3"):
+        try:
+            rows.setdefault(f[0], []).append((float(f[2]), float(f[4])))
+        except ValueError:
+            pass
+print("    %-26s %8s %8s %9s %9s %7s %18s %8s %8s %6s %14s" % ("row", "ms/tok", "prompt/s", "compute", "room", "cache", "start/max/end", "pp shr", "lowest", "CPU sp", "resize/moved"))
+for l in labels:
+    p = f"{out}.{l}.log"
+    if not os.path.exists(p):
+        continue
+    t = open(p, errors="replace").read()
+    r = rows.get(l)
+    tg = 1000.0/(sum(x[1] for x in r)/len(r)) if r and all(x[1] > 0 for x in r) else 0
+    pp = sum(x[0] for x in r)/len(r) if r else 0
+    # GPU and host compute buffers of the last reserve (both are system memory on the board)
+    cg = re.findall(r"sched_reserve:\s+Vulkan0 compute buffer size =\s+([\d.]+) MiB", t)
+    ch = re.findall(r"sched_reserve:\s+Vulkan_Host compute buffer size =\s+([\d.]+) MiB", t)
+    comp = [str(float(cg[-1]) + (float(ch[-1]) if ch else 0))] if cg else []
+    room = re.findall(r"flashnext prompt room: (\d+) MiB, (\d+) shrinks", t)
+    if not room:  # rev 40.1: the room is known at the start, the exit line may be missing (a killed row)
+        room = [(x, "?") for x in re.findall(r"flashnext prompt room: prompts need (\d+) MiB", t)]
+    start = re.findall(r"flashnext elastic cache: (\d+) MiB committed", t)
+    summ = re.findall(r"flashnext elastic cache: (\d+) shrinks, (\d+) grows, now (\d+) MiB, smallest (\d+) MiB of up to (\d+) MiB, lowest MemAvailable seen (-?\d+) MiB", t)
+    grown = [int(x) for x in re.findall(r"flashnext elastic cache: [^\n]*?-> (\d+) MiB", t)]
+    s = summ[-1] if summ else None
+    rz = re.findall(r"flashnext elastic cache: (\d+) ms resizing, (\d+) experts moved", t)
+    mg = re.findall(r"prompt margin (\d+) MiB", t)
+    st = start[0] if start else "?"
+    mx = max(grown + [int(st)]) if st != "?" else "?"
+    print("    %-26s %8.1f %8.1f %9s %9s %7s %18s %8s %8s %6s %14s" % (l, tg, pp, ("%.0f MiB" % float(comp[0])) if comp else "-",
+          (room[-1][0] + " MiB") if room else "off", (s[4] if s else "-"), "%s/%s/%s" % (st, mx, s[2] if s else "?"),
+          room[-1][1] if room else "-", (s[5] + " MiB") if s else "-",
+          # decode splits on the CPU (1 = the input embeddings; rev 40's room rows had 29: the experts ran on the CPU)
+          (re.findall(r"\(decode\), per graph [\d.]+ ms in compute_splits: [\d.]+ GPU \+ ([\d.]+) CPU splits", t) or ["-"])[-1],
+          ("%s ms/%s" % rz[-1]) + ((" m%s" % mg[-1]) if mg else "") if rz else "-"))
+PY
+    }
+    # layer-major prompts: what each did (tokens, seconds, reads) and the context the server really used
+    lm_lines() { # labels...
+        local l
+        for l in "$@"; do
+            { grep -h "decode_layer_major: flashnext" "$out.$l.log" || true; } | sed "s/.*layer-major: /#   $l: /" | cut -c1-260
+        done
+    }
+    # five codes out of a long list, one question: the indexer has to find the rows and the K/V to be precise enough
+    needle_run() { # label, server args...
+        local label=$1; shift
+        echo "# $label: $(fn_wait_mem) MiB available before start"
+        while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
+        "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
+        local pid=$! ok=0
+        server_pid=$pid
+        for _ in $(seq 1 900); do
+            curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && { ok=1; break; }
+            kill -0 $pid 2>/dev/null || break
+            sleep 1
+        done
+        if [ $ok = 1 ]; then
+            python3 - "$port" "$label" "${FN_NEEDLE_LINES:-480}" "${FN_REQ_TIMEOUT_S:-900}" <<'PY' || true
+import json, random, sys, urllib.request
+port, label, n, tmo = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+random.seed(11)
+kinds = ["pump", "valve", "motor", "relay", "sensor", "heater", "inverter", "gearbox", "filter", "fan"]
+rows = [(f"{random.choice(kinds)} {i}", str(random.randint(100000, 999999))) for i in range(1, n + 1)]
+text = "\n".join(f"The access code of {a} in building {random.randint(1, 40)} is {c}." for a, c in rows)
+ask = [rows[int(n*f)] for f in (0.04, 0.27, 0.5, 0.73, 0.96)]
+q = text + "\n\nWhat are the access codes of " + ", ".join(a for a, _ in ask) + "? Answer with the five codes only, in that order."
+req = {"messages": [{"role": "user", "content": q}], "max_tokens": 512, "temperature": 0, "chat_template_kwargs": {"reasoning_effort": "low"}}
+try:
+    r = json.load(urllib.request.urlopen(urllib.request.Request(f"http://localhost:{port}/v1/chat/completions",
+        json.dumps(req).encode(), {"Content-Type": "application/json"}), timeout=tmo))
+    t = r["timings"]; m = r["choices"][0]["message"]
+    a = (m.get("content") or "").strip()
+    print("#   %s: %d/5 codes right, %d prompt tokens at %.1f tok/s, %d tokens at %.2f tok/s: %s" % (label,
+        sum(c in a for _, c in ask), t["prompt_n"], t["prompt_per_second"], t["predicted_n"], t["predicted_per_second"], a.replace("\n", " ")[:80]))
+except Exception as e:
+    print("#   %s: FAILED %s" % (label, e))
+PY
+        else
+            echo "#   $label: the server did not start: $(tail -n 2 "$out.$label.log" | tr '\n' ' ' | cut -c1-200)"
+        fi
+        stop_pid $pid || true
+        server_pid=
+        gov_unpin
+    }
+    if part speed; then
+        smoke_run "nc-smoke" --nvme-mode on --moe-layer-major 1
+        server_run "nc-balanced"            --nvme-mode on --moe-preset balanced
+        server_run "nc-balanced-noroom"     --nvme-mode on --moe-preset balanced --moe-prompt-room off
+        server_run "nc-quality"             --nvme-mode on --moe-preset quality
+        rows=(nc-balanced nc-balanced-noroom nc-quality)
+        for l in "${rows[@]}"; do mode_line "$l"; done
+        echo "# NemoChonk summary (rev 40.3 board, client ms a token without / with the room: balanced 56.8 / 47.9,"
+        echo "#   quality 101.9 / 81.0)"
+        rev32_summary "${rows[@]}" || true
+        echo "# memory and the prompt room"
+        room_summary "${rows[@]}" || true
+    fi
+    if part long; then
+        long_s=${FN_LONG_SENTENCES:-760}
+        s128=${FN_128K_SENTENCES:-1300}
+        lr=${FN_LONG_RUNS:-2}
+        FN_BENCH_RUNS=$lr FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-long"          --nvme-mode on --moe-preset quality -c 32768
+        FN_BENCH_RUNS=$lr FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-long-lm"       --nvme-mode on --moe-preset quality -c 32768 --moe-layer-major 1
+        FLASHNEXT_LM_READAHEAD_MIB=0 \
+        FN_BENCH_RUNS=$lr FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-long-lm-noahead" --nvme-mode on --moe-preset quality -c 32768 --moe-layer-major 1
+        FN_BENCH_RUNS=$lr FN_PROMPT_SENTENCES=$long_s n_gen=64 server_run "nc-64k-lm"        --nvme-mode on --moe-preset quality -c 65536 --moe-layer-major 1
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k"        --nvme-mode on --moe-preset balanced -c 131072
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k-lm"     --nvme-mode on --moe-preset balanced -c 131072 --moe-layer-major 1
+        lrows=(nc-long nc-long-lm nc-long-lm-noahead nc-64k-lm nc-128k nc-128k-lm)
+        for l in "${lrows[@]}"; do mode_line "$l"; done
+        echo "# layer-major prompts"
+        lm_lines "${lrows[@]}"
+        echo "# long prompts (rev 40.3 board: nc-long with the room 90.0 ms a token, prompts 95.6 tok/s; 128k with it 52.1, prompts 78.6)"
+        rev32_summary "${lrows[@]}" || true
+        room_summary "${lrows[@]}" || true
+    fi
+    if part kv; then
+        s128=${FN_128K_SENTENCES:-1300}
+        q4=(-ctk q4_0 -ctv q4_0)
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k-q4"     --nvme-mode on --moe-preset balanced -c 131072 --moe-layer-major 1 "${q4[@]}"
+        FLASHNEXT_MIN_CACHE_MIB=2048 \
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-256k-q4"     --nvme-mode on --moe-preset balanced -c 262144 --moe-layer-major 1 "${q4[@]}"
+        # on the disk of this folder, not in /tmp (often memory)
+        kvdir="$here/kv-offload.tmp"; mkdir -p "$kvdir"
+        FN_BENCH_RUNS=1 FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} FN_PROMPT_SENTENCES=$s128 n_gen=64 \
+        server_run "nc-128k-kvfile" --nvme-mode on --moe-preset balanced -c 131072 --moe-layer-major 1 --kv-offload-dir "$kvdir"
+        rmdir "$kvdir" 2>/dev/null || true
+        krows=(nc-128k-lm nc-128k-q4 nc-256k-q4 nc-128k-kvfile)
+        for l in "${krows[@]}"; do mode_line "$l"; done
+        lm_lines "${krows[@]}"
+        rev32_summary "${krows[@]}" || true
+        room_summary "${krows[@]}" || true
+        for l in "${krows[@]}"; do
+            { grep -h "llama_kv_cache: size" "$out.$l.log" || true; } | sed "s/.*size =/#   $l: KV/" | cut -c1-150
+        done
+        echo "# recall: five codes out of a ~9,500-token list"
+        needle_run "nc-recall-q8"    --nvme-mode on --moe-preset quality -c 32768 --moe-layer-major 1
+        needle_run "nc-recall-q4"    --nvme-mode on --moe-preset quality -c 32768 --moe-layer-major 1 "${q4[@]}"
+        needle_run "nc-recall-tm"    --nvme-mode on --moe-preset quality -c 32768
+    fi
+    if part chat; then
+        echo "# second turns (FN_REQ_FOLLOWUP=1): the +turn2 rows' prompt_n is what the server processed again"
+        FN_REQ_FOLLOWUP=1 FN_BENCH_RUNS=1 FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 \
+        server_run "nc-chat-lm"     --nvme-mode on --moe-preset balanced -c 65536 --moe-layer-major 1
+        grep -E "^nc-chat" "$out" | sed 's/^/    /'
+        echo "    (rev 40.3 board: 84 tokens processed again, first token after 5.6-5.7 s)"
+        room_summary nc-chat-lm || true
+    fi
+    if part kl && [ -x "$here/llama-perplexity" ]; then
+        echo "# KL divergence of q4_0 K/V against q8_0 (the router's own experts in both), 2 x 512 tokens, one at a time"
+        kl_base="$out.kld-nc-ref.bin"
+        ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+        kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+        if [ -s "$kl_base" ]; then
+            kv=(-b 512 --kl-divergence-base "$kl_base" --kl-divergence)
+            kld_run nc-exact-q4        "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -ctk q4_0 -ctv q4_0 "${kv[@]}"
+            kld_run nc-exact-v4        "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -ctv q4_0 "${kv[@]}"
+            klr=(nc-exact-q4 nc-exact-v4)
+            kld_table "${klr[@]}" || true
+            kld_speed nc-ref "${klr[@]}"
+        fi
+        rm -f "$kl_base"
+    fi
+    echo "# GPU governor at the end: $(fn_gov_status)"
     ;;
 rev403)
     # rev 40.3: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2.5 h), with the USB copy when there is one.

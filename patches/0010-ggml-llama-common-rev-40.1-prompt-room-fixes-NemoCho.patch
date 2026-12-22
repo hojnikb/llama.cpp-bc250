@@ -1,8 +1,8 @@
-From a44e8206150108f340c5ec4026b3a81f171547f1 Mon Sep 17 00:00:00 2001
+From 97e21cd9763e07504afb9b681187c56058a9a271 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 17:07:30 +0100
-Subject: [PATCH] ggml, llama, common: rev 40.1 prompt room fixes, NemoChonk
- fast with routing
+Subject: [PATCH 10/13] ggml, llama, common: rev 40.1 prompt room fixes,
+ NemoChonk fast with routing
 
 - the MoE cache caps each bank at the largest tensor a Vulkan op may read
   (new ggml_backend_vk_max_tensor_bytes); rev 40's 4 GiB of room capacity
@@ -60,10 +60,10 @@ index 4203c29ac..2728cce3c 100644
  // flashnext rev 25: fn(ud) runs once, right before the next submit of work to a Vulkan queue (nullptr clears it)
  GGML_BACKEND_API void ggml_backend_vk_set_pre_submit(void (*fn)(void *), void * ud);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index f0db614bd..07ef47f66 100644
+index a1f5b1b4f..2bff58031 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17297,6 +17297,16 @@ size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft
+@@ -17314,6 +17314,16 @@ size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft
      return std::max<size_t>(128, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
  }
  
@@ -80,7 +80,7 @@ index f0db614bd..07ef47f66 100644
  size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
      return ctx->device->suballocation_block_size;
-@@ -21058,6 +21068,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -21075,6 +21085,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_backend_vk_sparse_buffer_committed") == 0) {
          return (void *) ggml_backend_vk_sparse_buffer_committed;
      }
@@ -91,10 +91,10 @@ index f0db614bd..07ef47f66 100644
          return (void *) ggml_backend_vk_fusion_stats_init;
      }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6b76fc1d0..d3272575d 100644
+index 347568359..92f11c05b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1226,6 +1226,18 @@ void llama_context::sched_reserve() {
+@@ -1240,6 +1240,18 @@ void llama_context::sched_reserve() {
          n_nodes_tg         = ggml_graph_n_nodes(gf);
          n_inputs_tg        = get_gf_res_reserve()->inputs.size();
          n_input_tensors_tg = this->n_input_tensors;
@@ -113,7 +113,7 @@ index 6b76fc1d0..d3272575d 100644
      }
  
      // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-@@ -1266,6 +1278,13 @@ void llama_context::sched_reserve() {
+@@ -1280,6 +1292,13 @@ void llama_context::sched_reserve() {
                      backend_buf_exp_size[i] / 1024.0 / 1024.0);
          }
      }
@@ -127,7 +127,7 @@ index 6b76fc1d0..d3272575d 100644
  
      {
          const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
-@@ -3032,23 +3051,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3046,23 +3065,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                          r->reset();
                      }
                      gf_res_prev_active = nullptr;

@@ -1,7 +1,7 @@
-From 854816526d1122e59296b04c96720b903da73028 Mon Sep 17 00:00:00 2001
+From 9fbfa0c73a1641fb1cb25a1afbda627171947d27 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 13:04:06 +0100
-Subject: [PATCH 7/8] llama, common, ggml: rev 38.1 NemoChonk speedups on
+Subject: [PATCH 07/13] llama, common, ggml: rev 38.1 NemoChonk speedups on
  b13539
 
 - moe-cache: the read-ahead reads its entries in 256 KiB chunks shared by 4 threads
@@ -34,10 +34,10 @@ Assisted-by: Claude
  8 files changed, 145 insertions(+), 54 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e4f19a90e..1ac4d61d4 100644
+index 5b94995ae..ab372d4f3 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3020,8 +3020,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3027,8 +3027,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_env("LLAMA_ARG_MOE_ROUTE_PROTECT"));
      add_opt(common_arg(
          {"--moe-gpu-replay"}, "{on,off}",
@@ -50,7 +50,7 @@ index e4f19a90e..1ac4d61d4 100644
              params.flashnext.gpu_replay = value == "on" || value == "1" || value == "true";
          }
 diff --git a/common/common.h b/common/common.h
-index decbce45a..472627ec4 100644
+index 811df281f..3d5ec705d 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -527,7 +527,7 @@ struct common_params_flashnext {
@@ -93,10 +93,10 @@ index 288b196e9..9e68e5404 100644
      vk_cached_graph * active_capture_graph = nullptr;
      // pools of dropped captures, freed after the next synchronize
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 452f456e7..f0db614bd 100644
+index a69d893c7..a1f5b1b4f 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17013,7 +17013,14 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+@@ -17030,7 +17030,14 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
      ctx->descriptor_set_idx = 0;
  }
  
@@ -111,7 +111,7 @@ index 452f456e7..f0db614bd 100644
      VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
      if (ctx->keepalive_thread.joinable()) {
          ctx->keepalive_stop.set_value();
-@@ -18722,7 +18729,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -18739,7 +18746,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          }
      }
  
@@ -122,7 +122,7 @@ index 452f456e7..f0db614bd 100644
              ggml_vk_synchronize(ctx);
          }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index b59e5d654..b240e0a4d 100644
+index 178d285ce..6e573ff2d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3035,6 +3035,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(

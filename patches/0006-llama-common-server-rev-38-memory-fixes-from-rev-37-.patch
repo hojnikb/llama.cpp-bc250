@@ -1,8 +1,8 @@
-From f77aabc8ff3b470105a79c1c3795fbaea55cb5c6 Mon Sep 17 00:00:00 2001
+From 8ac6c2944836e00964748728c24538c71d0874a2 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 10:19:28 +0100
-Subject: [PATCH 6/8] llama, common, server: rev 38 memory fixes from rev 37's
- board run and Studio logs
+Subject: [PATCH 06/13] llama, common, server: rev 38 memory fixes from rev
+ 37's board run and Studio logs
 
 - launcher: layers with head_count_kv 0 have no KV cache (mainline nemochonk has no recurrent_layers key; its KV was
   counted for 40 layers instead of 8: 544 MiB too much at 32k, 1.1 GiB at 64k)
@@ -25,7 +25,7 @@ Assisted-by: Claude
  5 files changed, 67 insertions(+), 5 deletions(-)
 
 diff --git a/common/common.h b/common/common.h
-index 2d837f046..decbce45a 100644
+index ab8dc7566..811df281f 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -540,6 +540,7 @@ struct common_params_flashnext {
@@ -121,10 +121,10 @@ index d25cf6dfd..631284a44 100644
  
      // NVMe mode
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 00e3b93a5..a4bd073b0 100644
+index 4d5592a32..0e6d0623c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -750,6 +750,10 @@ llama_context::llama_context(
+@@ -764,6 +764,10 @@ llama_context::llama_context(
                  if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
                      const char * el = getenv("FLASHNEXT_LAYER_MAJOR");
                      lm_window = std::max(0, el ? atoi(el) : params.moe_layer_major);

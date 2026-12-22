@@ -1,7 +1,7 @@
-From 47b2717cc095fd26955941d3fe075e90ab2065a6 Mon Sep 17 00:00:00 2001
+From e6a3aabf0762383c6fdcafea86e6bdc472d1a3d0 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 2/8] ggml: BC-250 Vulkan additions (sparse expert-cache
+Subject: [PATCH 02/13] ggml: BC-250 Vulkan additions (sparse expert-cache
  buffers, pre-submit hook, fused ops)
 
 Vulkan sparse-residency buffers with commit/release for the elastic expert cache, a one-shot pre-submit hook and a barrier helper for overlapped expert reads, scheduler timing (GGML_SCHED_TIMING), fused Inkling-2 ops (depth mix, SITU GLU, short conv, l2-norm clip) and mat-vec tuning knobs.
@@ -234,7 +234,7 @@ index 9a824d401..c095a8343 100644
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c..ae5f653fe 100644
+index 2e7e0ed7f..af5824b7b 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1207,6 +1207,10 @@ struct ggml_backend_sched_split {
@@ -1410,7 +1410,7 @@ index fa841cb61..288b196e9 100644
  
  struct ggml_backend_vk_buffer_context {
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index dee7b3496..452f456e7 100644
+index f124593eb..a69d893c7 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1027,6 +1027,23 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
@@ -1602,7 +1602,7 @@ index dee7b3496..452f456e7 100644
          s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
      } else {
          s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
-@@ -10015,7 +10107,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+@@ -10033,7 +10125,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
              if (y_needs_k_padding) {
                  GGML_ASSERT(y_sz % 4 == 0);
                  // Zero B padding because clamping only A can produce 0 * Inf or NaN.
@@ -1611,7 +1611,7 @@ index dee7b3496..452f456e7 100644
                  ggml_vk_sync_buffers(ctx, subctx);
                  const ggml_tensor y_staged_dst = make_y_staged_dst();
                  const uint32_t y_staged_dst_type_size = ggml_type_size(y_staged_dst.type);
-@@ -12370,6 +12462,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
+@@ -12387,6 +12479,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
      case GGML_OP_UNARY:
          return ggml_vk_float_pipeline(ctx->device->pipeline_unary[ggml_get_unary_op(dst)], src0, dst);
      case GGML_OP_GLU:
@@ -1621,7 +1621,7 @@ index dee7b3496..452f456e7 100644
          return ggml_vk_float_pipeline(ctx->device->pipeline_glu[ggml_get_glu_op(dst)], src0, dst);
      case GGML_OP_SOFT_MAX:
          GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
-@@ -12631,6 +12726,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
+@@ -12648,6 +12743,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
          }
          return nullptr;
      case GGML_OP_SSM_CONV:
@@ -1631,7 +1631,7 @@ index dee7b3496..452f456e7 100644
          if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
              switch (ctx->epilogue ? 0 : ctx->num_additional_fused_ops) {
                  case 0:  return ctx->device->pipeline_ssm_conv_f32;
-@@ -13343,6 +13441,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+@@ -13360,6 +13458,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
          }
          ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
              { src0_buf, src1_buf, dst_buf, a_buf }, pc, elements);
@@ -1641,7 +1641,7 @@ index dee7b3496..452f456e7 100644
      } else if (op == GGML_OP_GLU) {
          // Empty src1 is possible in glu, but the shader needs a buffer
          vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
-@@ -14082,6 +14183,61 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+@@ -14099,6 +14200,61 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
      const ggml_tensor * src0 = conv->src[0];
      const ggml_tensor * src1 = conv->src[1];
  
@@ -1703,7 +1703,7 @@ index dee7b3496..452f456e7 100644
      // Pick the destination tensor (last node in the fused chain) and the optional bias.
      // Fusion modes: 0 = ssm_conv, 1 = ssm_conv+silu, 2 = ssm_conv+add(bias)+silu.
      ggml_tensor * dst = conv;
-@@ -15744,7 +15900,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
+@@ -15761,7 +15917,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
      if (ggml_is_empty(src0)) {
          const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
          const size_t size = ggml_nbytes(dst);
@@ -1712,7 +1712,7 @@ index dee7b3496..452f456e7 100644
          return;
      }
  
-@@ -16294,6 +16450,32 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+@@ -16311,6 +16467,32 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
  
          break;
      case GGML_OP_L2_NORM:
@@ -1745,7 +1745,7 @@ index dee7b3496..452f456e7 100644
          ggml_vk_l2_norm(ctx, compute_ctx, src0, node);
  
          break;
-@@ -16353,8 +16535,115 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+@@ -16370,8 +16552,115 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
          case GGML_GLU_OP_GEGLU_ERF:
          case GGML_GLU_OP_GEGLU_QUICK:
          case GGML_GLU_OP_SWIGLU_CLAMP:
@@ -1861,7 +1861,7 @@ index dee7b3496..452f456e7 100644
          default:
              return false;
          }
-@@ -16737,6 +17026,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -16754,6 +17043,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
  
      ggml_vk_graph_cleanup(ctx);
  
@@ -1869,7 +1869,7 @@ index dee7b3496..452f456e7 100644
      ggml_vk_destroy_buffer(ctx->prealloc_x);
      ggml_vk_destroy_buffer(ctx->prealloc_y);
      ggml_vk_destroy_buffer(ctx->prealloc_split_k);
-@@ -17154,7 +17444,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+@@ -17171,7 +17461,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
              }
          }
  
@@ -1878,7 +1878,7 @@ index dee7b3496..452f456e7 100644
  
          if (size == stride_data) {
              deferred_memcpy(ctx->sync_staging->ptr, data, staging_size, &cpy_ctx->in_memcpys);
-@@ -17210,7 +17500,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+@@ -17227,7 +17517,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
              }
          }
  
@@ -1887,7 +1887,7 @@ index dee7b3496..452f456e7 100644
  
          if (size == stride_data) {
              deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
-@@ -17307,6 +17597,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+@@ -17324,6 +17614,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
  void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
      VK_LOG_DEBUG("ggml_vk_synchronize()");
  
@@ -1895,7 +1895,7 @@ index dee7b3496..452f456e7 100644
      bool do_transfer = !ctx->compute_ctx.expired();
  
      if (ggml_vk_submit_transfer_ctx(ctx)) {
-@@ -17375,6 +17666,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -17392,6 +17683,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
      }
  }
  
@@ -1910,7 +1910,7 @@ index dee7b3496..452f456e7 100644
  static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
      VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-@@ -17674,7 +17973,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+@@ -17691,7 +17990,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
  bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                        int node_idx, int num_extra) {
      const ggml_tensor * conv = cgraph->nodes[node_idx];
@@ -1919,7 +1919,7 @@ index dee7b3496..452f456e7 100644
          return false;
      }
  
-@@ -18385,6 +18684,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -18402,6 +18701,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
      if (ctx->device->device_lost) {
          return GGML_STATUS_FAILED;
      }
@@ -1931,7 +1931,7 @@ index dee7b3496..452f456e7 100644
  
      ctx->device->diag_cgraph = nullptr;
      ctx->device->diag_prev_start = -1;
-@@ -18468,6 +18772,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -18485,6 +18789,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
  
      ggml_vk_submit_transfer_ctx(ctx);
  
@@ -1939,7 +1939,7 @@ index dee7b3496..452f456e7 100644
      vk_context compute_ctx;
      if (vk_perf_logger_enabled) {
          // allocate/resize the query pool
-@@ -18930,6 +19235,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -18947,6 +19252,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          ctx->fused_moe = VK_MOE_NONE;
      }
  
@@ -1947,7 +1947,7 @@ index dee7b3496..452f456e7 100644
      ctx->last_total_flops = total_flops;
  
      if (vk_perf_logger_enabled) {
-@@ -19806,6 +20112,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -19823,6 +20129,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
                      return ggml_vk_is_float_elementwise(op) && (!op->src[1] || op->src[1]->type == op->type);
@@ -1966,7 +1966,7 @@ index dee7b3496..452f456e7 100644
                  default:
                      return false;
              }
-@@ -20132,8 +20450,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -20149,8 +20467,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
              return true;
          case GGML_OP_GROUP_NORM:
              return ggml_is_contiguous(op->src[0]);
@@ -1981,7 +1981,7 @@ index dee7b3496..452f456e7 100644
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
          case GGML_OP_RMS_NORM:
              return ggml_vk_is_float_elementwise(op) && op->type != GGML_TYPE_F16;
-@@ -20456,6 +20779,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -20473,6 +20796,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                  return true;
              }
          case GGML_OP_SSM_CONV:
@@ -1996,7 +1996,7 @@ index dee7b3496..452f456e7 100644
              return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_CONV_TRANSPOSE_1D:
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
-@@ -20703,6 +21034,21 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -20720,6 +21051,21 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_backend_fusion_get") == 0) {
          return (void *) ggml_backend_vk_fusion_get;
      }
@@ -2018,7 +2018,7 @@ index dee7b3496..452f456e7 100644
      if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
          return (void *) ggml_backend_vk_fusion_stats_init;
      }
-@@ -21019,8 +21365,18 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+@@ -21036,8 +21382,18 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
      if (fusion_name) {
          fusion_str = fusion_name + std::string(" ");
      }
@@ -2038,7 +2038,7 @@ index dee7b3496..452f456e7 100644
      }
      if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
          const uint64_t m     = node->ne[0];
-@@ -21082,7 +21438,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+@@ -21099,7 +21455,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
              " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
          return name.str();
      }
@@ -3094,7 +3094,7 @@ index 741da34e4..b061c207a 100644
  
  struct ggml_tensor * ggml_ssm_scan(
 diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
-index 2c355c124..49ab87e89 100644
+index 1a427fa80..37cec35e9 100644
 --- a/tests/test-backend-ops/other.cpp
 +++ b/tests/test-backend-ops/other.cpp
 @@ -4035,6 +4035,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)

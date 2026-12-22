@@ -1,8 +1,8 @@
-From f7a83ede1c913aff5de0fad6f48d61df7bf79c6c Mon Sep 17 00:00:00 2001
+From 98c676b5ea5aa554445a460ff063046f704a3416 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 20:57:38 +0100
-Subject: [PATCH] llama, common: rev 40.3 prompt room margin, NemoChonk indexer
- chunks, 64k and 4096-token prompts with the room
+Subject: [PATCH 12/13] llama, common: rev 40.3 prompt room margin, NemoChonk
+ indexer chunks, 64k and 4096-token prompts with the room
 
 - the prompt room keeps an adaptive margin (256 MiB to start, raised by
   how far a prompt went under low + step, at most 1 GiB) when the compute
@@ -140,10 +140,10 @@ index f8cb5e0ea..0cdbe8129 100644
          }
          auto log = [](const char * name, const stats & st) {
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index aa25da09d..0f74970af 100644
+index bce33fa77..33a7f099d 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
-@@ -388,10 +388,36 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
+@@ -388,10 +388,36 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
  
      auto * mask = attn->self_attn_mask.raw;
@@ -182,7 +182,7 @@ index aa25da09d..0f74970af 100644
 +        indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
 +    }
      cb(indices, "indexer_top_k", il);
-     return build_top_k_mask(mask, indices, il);
+     return indices;
  }
 -- 
 2.43.0

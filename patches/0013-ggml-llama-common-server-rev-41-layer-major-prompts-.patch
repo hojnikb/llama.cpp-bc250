@@ -1,0 +1,1005 @@
+From dfa13b4aef397322178b5671986b1612c32a79bb Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:03:58 +0100
+Subject: [PATCH 13/13] ggml, llama, common, server: rev 41 layer-major prompts
+ with read-ahead, prompt room by default
+
+- layer-major prompts: the next layer's experts are read ahead with O_DIRECT
+  into a ring of host memory (fn_layer_reader) while the current layer
+  computes; the compute buffers are sized for every window first
+  (ggml_gallocr_set_keep_sizes), so no layer is read twice; the server no
+  longer cuts the last ubatch off (one pass over the experts)
+- NemoChonk with --moe-layer-major: logical batch 16384, prompt batch 1024
+  above 32k of context
+- --moe-prompt-room is on by default for NemoChonk on shared memory;
+  2048-token prompt batches when 4096 would leave under 2 GiB of cache
+- NemoChonk's indexer chunks removed: each chunk's view of the mask was
+  copied to the device besides the whole mask (+720 MiB at 128k)
+
+Assisted-by: Claude
+---
+ common/arg.cpp                  |   8 +-
+ common/common.h                 |   2 +-
+ common/flashnext.cpp            |  63 ++++-
+ ggml/include/ggml-alloc.h       |   2 +
+ ggml/src/ggml-alloc.c           |  14 +-
+ ggml/src/ggml-backend.cpp       |   2 +
+ src/llama-context.cpp           |  84 +++++-
+ src/llama-moe-cache.cpp         | 436 ++++++++++++++++++++++++++++++--
+ src/llama-moe-cache.h           |   7 +
+ src/models/nemochonk.cpp        |  31 +--
+ tools/server/server-context.cpp |   7 +
+ 11 files changed, 583 insertions(+), 73 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c47a9e6cf..b5ea942d0 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3035,12 +3035,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_env("LLAMA_ARG_MOE_GPU_REPLAY"));
+     add_opt(common_arg(
+-        {"--moe-prompt-room"}, "{on,off}",
+-        "flashnext (experiment): a prompt ubatch needs larger compute buffers than decoding (~0.6 GiB more at 32k, more with a\n"
++        {"--moe-prompt-room"}, "{auto,on,off}",
++        "flashnext: a prompt ubatch needs larger compute buffers than decoding (~0.6 GiB more at 32k, more with a\n"
+         "longer context). With this on they are freed after each prompt, the elastic expert cache grows into that memory while\n"
+-        "decoding and gives back what the next prompt ubatch needs before it runs (default: off; needs the elastic cache)",
++        "decoding and gives back what the next prompt ubatch needs before it runs (default: auto = on for NemoChonk; needs the elastic cache)",
+         [](common_params & params, const std::string & value) {
+-            params.flashnext.prompt_room = value == "on" || value == "1" || value == "true";
++            params.flashnext.prompt_room = value == "auto" ? -1 : value == "on" || value == "1" || value == "true" ? 1 : 0;
+         }
+     ).set_env("LLAMA_ARG_MOE_PROMPT_ROOM"));
+     add_opt(common_arg(
+diff --git a/common/common.h b/common/common.h
+index dcfb2c833..e41a65bb7 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -528,7 +528,7 @@ struct common_params_flashnext {
+     float   route_cap        = 0.0f;  // rev 32: max displaced share of the kept router weight per token and layer, 0 = no cap
+     int32_t route_protect    = 0;     // rev 32: the router's top N experts are never displaced
+     bool    gpu_replay       = true;  // rev 38.1: upstream's Vulkan command buffer reuse; false sets GGML_VK_DISABLE_GRAPH_REPLAY
+-    bool    prompt_room      = false; // rev 40: the elastic cache takes the prompt-only compute buffers while decoding
++    int32_t prompt_room      = -1;    // rev 40: the elastic cache takes the prompt-only compute buffers while decoding; rev 41: -1 = on for NemoChonk
+     std::string warm         = "save";
+     bool        vision       = true;   // rev 36: false drops the vision projector in NVMe mode (--moe-vision off)
+     std::string hot_path;
+diff --git a/common/flashnext.cpp b/common/flashnext.cpp
+index fad012ee4..2a69a7107 100644
+--- a/common/flashnext.cpp
++++ b/common/flashnext.cpp
+@@ -712,7 +712,12 @@ void common_flashnext_apply(common_params & params) {
+     int32_t ctx_cap = fn.ctx_cap >= 0 ? fn.ctx_cap : pr.ctx_cap;
+     // rev 40.3: with the prompt room NemoChonk keeps only the KV cache and the indexer keys for a longer context while
+     // decoding (~200 MiB per extra 32k), the prompt scratch goes back to the expert cache: Studio's 64k is honored
+-    const bool nc_room = s.arch == "nemochonk" && fn.prompt_room;
++    // rev 41: on by default for NemoChonk. Rev 40.3 board, with / without it: balanced 47.9 / 56.8 ms a token, quality 81.0 /
++    // 101.9, 9,500-token prompts 95.6 / 66.7 tok/s, 128k 52.1 / 69.7 ms, and no row went under 950 MiB available
++    if (fn.prompt_room < 0) {
++        fn.prompt_room = s.arch == "nemochonk" && fn.elastic_cache && shared ? 1 : 0;
++    }
++    const bool nc_room = s.arch == "nemochonk" && fn.prompt_room > 0;
+     if (nc_room && fn.ctx_cap < 0 && ctx_cap > 0 && ctx_cap < 65536) {
+         ctx_cap = 65536;
+     }
+@@ -786,7 +791,16 @@ void common_flashnext_apply(common_params & params) {
+     // rev 40.3: with the prompt room, NemoChonk's prompts go in 4096 tokens at a time up to 64k of context. A prompt batch
+     // reads nearly every expert of every layer once, so twice the batch halves the reads (rev 40.2 board, 9,500 tokens at
+     // 32k: 94 tok/s against 67); the larger compute buffers come out of the expert cache while the prompt runs
+-    const bool nc_ub4k = nc_room && fn.ubatch <= 0 && n_ub == 2048 && n_ctx <= 65536;
++    // rev 41: not with layer-major prompts, which read every expert once whatever the batch
++    const char * env_lm = getenv("FLASHNEXT_LAYER_MAJOR");
++    int lm_n = env_lm ? std::max(0, atoi(env_lm)) : fn.layer_major;
++    const bool lm_nc = lm_n > 0 && s.arch == "nemochonk";
++    bool nc_ub4k = nc_room && fn.ubatch <= 0 && n_ub == 2048 && n_ctx <= 65536 && lm_n == 0;
++    // rev 41: the batch size no longer decides how often the experts are read, and a smaller one needs much less memory
++    // (64k of context: 1.5 GiB of compute buffers at 1024 tokens, 3.7 at 4096)
++    if (lm_nc && fn.ubatch <= 0 && n_ctx > 32768) {
++        n_ub = std::min(n_ub, 1024);
++    }
+     if (nc_ub4k) {
+         n_ub = 4096;
+         if (params.n_batch < n_ub) {
+@@ -813,10 +827,10 @@ void common_flashnext_apply(common_params & params) {
+     // rev 40.3: 4096-token prompt batches (above) need ~1.4 GiB more compute buffers at 32k, ~2 GiB at 64k (rev 40.2
+     // board: 3124 against 1738 MiB at 32k). They are allocated when the context is created, so the cache starts that much
+     // smaller and may grow back by as much (elastic extra) once the first prompt has freed them
++    const size_t ub4k_more = nc_ub4k ? (n_ctx > 32768 ? 2048 : 1408)*MiB : 0;
+     if (nc_ub4k) {
+-        const size_t more = (n_ctx > 32768 ? 2048 : 1408)*MiB;
+-        reserve += more;
+-        fn.cache_extra_mib += (int32_t) (more/MiB);
++        reserve += ub4k_more;
++        fn.cache_extra_mib += (int32_t) (ub4k_more/MiB);
+     }
+     // rev 38: more slots, given with --parallel: their checkpoints and recurrent states (up to ~128 MiB each)
+     if (params.n_parallel > 1) {
+@@ -840,8 +854,6 @@ void common_flashnext_apply(common_params & params) {
+     // batch (2048) is one ubatch, so layer-major never ran there. With it on, the logical batch becomes 4 ubatches
+     // (less with a short context), and the reserve takes the carried residual stream (F32, up to 4 hyper-connection
+     // copies) of every token of the batch, held in pinned memory between windows
+-    const char * env_lm = getenv("FLASHNEXT_LAYER_MAJOR");
+-    int lm_n = env_lm ? std::max(0, atoi(env_lm)) : fn.layer_major;
+     // rev 38: windows of one layer. A window keeps the device copies of all its layers' experts at once (the copies are
+     // inputs and outputs of the window graphs), so 4-layer windows went down to 448 MiB free on the board (rev 34's
+     // 2-layer windows: 628). FLASHNEXT_LAYER_MAJOR_WIDE=1 keeps N
+@@ -850,8 +862,12 @@ void common_flashnext_apply(common_params & params) {
+         lm_n = 1;
+         fn.layer_major = 1;
+     }
+-    if (lm_n > 0 && params.n_batch <= n_ub) {
+-        const int32_t nb = std::max(n_ub, std::min(4*n_ub, n_ctx));
++    if (lm_n > 0) {
++        fn.layer_major = lm_n; // from FLASHNEXT_LAYER_MAJOR too: the server looks here
++    }
++    if (lm_n > 0 && (lm_nc || params.n_batch <= n_ub)) {
++        // rev 41: NemoChonk 16384 tokens: a prompt up to that long reads the experts once
++        const int32_t nb = std::max(n_ub, std::min(lm_nc ? std::max(4*n_ub, 16384) : 4*n_ub, n_ctx));
+         if (nb > params.n_batch) {
+             LOG_INF("flashnext: layer-major prompts: logical batch %d -> %d tokens (%d ubatches of %d)\n",
+                 params.n_batch, nb, (nb + n_ub - 1)/n_ub, n_ub);
+@@ -860,7 +876,10 @@ void common_flashnext_apply(common_params & params) {
+     }
+     if (lm_n > 0) {
+         const size_t hc = s.arch == "qwen4exp" ? 4 : s.arch == "nemochonk" ? 3 : 1;
+-        reserve += (size_t) std::max(params.n_batch, n_ub)*s.n_embd*hc*sizeof(float);
++        // rev 41: with the prompt room the carried streams and the read-ahead come out of the elastic cache while a prompt runs
++        if (!nc_room) {
++            reserve += (size_t) std::max(params.n_batch, n_ub)*s.n_embd*hc*sizeof(float);
++        }
+         // rev 38: the elastic cache can only shrink between llama_decode calls, and one layer-major call takes the whole
+         // logical batch (~70 s for 8192 tokens): rev 37's long prompts went down to 623-698 MiB free
+         reserve += 384*MiB;
+@@ -898,6 +917,28 @@ void common_flashnext_apply(common_params & params) {
+         }
+         const size_t floor = std::min<size_t>(512*MiB, s.bytes_experts);
+         cache = std::min(avail, s.bytes_experts + 256*MiB); // room for the slot alignment and the zero slots
++        // rev 41: with little memory free (a Studio session with 11.7 GiB: 2.2 GiB of cache at 64k) there is no room for the
++        // buffers of 4096-token batches: back to 2048
++        if (nc_ub4k && cache < 2048*MiB) {
++            const size_t mask = [&](size_t ub) { return ub*n_ctx > (size_t) 2048*32768 ? (ub*n_ctx - (size_t) 2048*32768)*2 : 0; }(4096)
++                              - (2048*(size_t) n_ctx > (size_t) 2048*32768 ? (2048*(size_t) n_ctx - (size_t) 2048*32768)*2 : 0);
++            // avail was clamped at 0: compute it again without the larger buffers
++            const size_t used2 = dense + kv + (reserve - ub4k_more - mask) + pred_bytes + mmproj_bytes;
++            size_t a2 = mem.free > used2 ? mem.free - used2 : 0;
++            if (shared) {
++                const size_t host  = host_available();
++                const size_t hused = used2 + 768*MiB + (size_t) std::max(0, params.cache_ram_mib)*MiB;
++                if (host > 0) {
++                    a2 = std::min(a2, host > hused ? host - hused : 0);
++                }
++            }
++            LOG_INF("flashnext: %.0f MiB for the expert cache with 4096-token prompt batches, %.0f MiB with 2048: using 2048\n",
++                cache/(double) MiB, a2/(double) MiB);
++            cache = std::min(a2, s.bytes_experts + 256*MiB);
++            n_ub  = 2048;
++            fn.cache_extra_mib -= (int32_t) (ub4k_more/MiB);
++            nc_ub4k = false;
++        }
+         // rev 35: a context above the preset's cap may not take the expert cache below FLASHNEXT_MIN_CACHE_MIB (3 GiB)
+         const char * env_mc = getenv("FLASHNEXT_MIN_CACHE_MIB");
+         const size_t min_cache = std::min(s.bytes_experts, (size_t) std::max(0, env_mc ? atoi(env_mc) : 3072)*MiB);
+@@ -1041,7 +1082,7 @@ void common_flashnext_apply(common_params & params) {
+         }
+     }
+     // rev 40: prompt room, read by llama_context when it creates the elastic cache
+-    if (fn.prompt_room) {
++    if (fn.prompt_room > 0) {
+         setenv("FLASHNEXT_PROMPT_ROOM", "1", 0);
+         LOG_INF("flashnext: prompt room on: the expert cache grows into the prompt-only compute buffers while decoding\n");
+     }
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 9ca025b0d..2f51540dd 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -79,6 +79,8 @@ GGML_API bool ggml_gallocr_release_buffers(ggml_gallocr_t galloc);
+ 
+ // flashnext rev 40.2: cb(user, bytes) runs before the buffers grow by bytes (not for measuring, not for shared buffers)
+ typedef void (*ggml_gallocr_grow_cb)(void * user, size_t bytes);
++// flashnext rev 41: a reallocated buffer keeps at least the size of every chunk it had
++GGML_API void ggml_gallocr_set_keep_sizes(ggml_gallocr_t galloc, bool keep);
+ GGML_API void ggml_gallocr_set_grow_callback(ggml_gallocr_t galloc, ggml_gallocr_grow_cb cb, void * user);
+ 
+ // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 8aa665a53..995fab4e4 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -522,8 +522,15 @@ struct ggml_gallocr {
+     // flashnext rev 40.2: called with the bytes the buffers are about to grow by, before they are reallocated
+     ggml_gallocr_grow_cb grow_cb;
+     void * grow_cb_user;
++
++    // flashnext rev 41: a reallocated buffer keeps at least the size of every chunk it had (as shared buffers do)
++    bool keep_sizes;
+ };
+ 
++void ggml_gallocr_set_keep_sizes(ggml_gallocr_t galloc, bool keep) {
++    galloc->keep_sizes = keep;
++}
++
+ void ggml_gallocr_set_grow_callback(ggml_gallocr_t galloc, ggml_gallocr_grow_cb cb, void * user) {
+     galloc->grow_cb      = cb;
+     galloc->grow_cb_user = user;
+@@ -993,7 +1000,7 @@ static bool ggml_gallocr_reserve_n_impl(
+             for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                 const size_t cur_chunk = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+                 const size_t new_chunk = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+-                new_size += new_chunk;
++                new_size += galloc->keep_sizes && cur_chunk > new_chunk ? cur_chunk : new_chunk;
+                 realloc = realloc || new_chunk > cur_chunk;
+             }
+             const size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
+@@ -1045,7 +1052,8 @@ static bool ggml_gallocr_reserve_n_impl(
+             // a shared buffer keeps the size of every chunk, the other allocators may need it
+             // free the old buffer first, so that growing it does not need room for both
+             size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+-            if (shared && galloc->buffers[i] != NULL) {
++            const bool keep_prev = shared || galloc->keep_sizes;
++            if (keep_prev && galloc->buffers[i] != NULL) {
+                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                 }
+@@ -1055,7 +1063,7 @@ static bool ggml_gallocr_reserve_n_impl(
+             // the tensors allocated in the old buffer are no longer valid
+             galloc->pool->gen++;
+             if (!no_alloc) {
+-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], keep_prev ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                 if (galloc->buffers[i] == NULL) {
+                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                     return false;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 37705eb86..4515f8f55 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2838,6 +2838,8 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+ 
+ void ggml_backend_sched_set_keep_host_copies(ggml_backend_sched_t sched, bool keep) {
+     sched->keep_host_copies = keep;
++    // rev 41: the graphs of the windows need different buffer chunks; a reallocation loses the kept copies
++    ggml_gallocr_set_keep_sizes(sched->galloc, keep);
+ }
+ 
+ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 097f87399..5a7319a4b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2653,12 +2653,28 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+     } while (mctx->next());
+ 
+     const size_t n_ub = ubs.size();
++    // rev 41: while the ubatches of one layer compute, the next layer's experts are read ahead (--moe-prompt-room on, or
++    // FLASHNEXT_LM_READAHEAD_MIB): rev 40.3's prompts waited for the disk 85-90% of the time, with the GPU idle meanwhile.
++    // The memory for it, and for the carried streams, comes from the expert cache while the prompt runs
++    size_t lm_ahead = 0;
++    if (moe_cache) {
++        const char * e = getenv("FLASHNEXT_LM_READAHEAD_MIB");
++        lm_ahead = e ? (size_t) std::max(0, atoi(e)) << 20 : moe_cache->lm_readahead_size();
++        const size_t hc = model.arch == LLM_ARCH_QWEN4EXP ? 4 : model.arch == LLM_ARCH_NEMOCHONK ? 3 : 1;
++        moe_cache->make_room(this, backend_ptrs, lm_ahead + (size_t) n_tokens_all*model.hparams.n_embd*hc*sizeof(float));
++        moe_cache->lm_begin(lm_ahead);
++    }
+     std::vector<llm_graph_carry> carry(n_ub);
+     const int32_t w = std::max(1, lm_window);
+     const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
+     const int64_t n_vocab = model.vocab.n_tokens();
+ 
++    size_t lr_read = 0, lr_taken = 0;
++    double lr_wait_ms = 0.0;
+     auto lm_end = [&]() {
++        if (moe_cache) {
++            moe_cache->lm_end(lr_read, lr_taken, lr_wait_ms);
++        }
+         lm_il0 = 0; lm_il1 = -1; lm_carry = nullptr; lm_skip_apply = false;
+         copy_experts.s_keep = false;
+         copy_experts.keep.clear();
+@@ -2695,12 +2711,61 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+     copy_experts.keep.clear();
+     copy_experts.keep_skipped = copy_experts.keep_copied = 0;
+     ggml_backend_sched_set_keep_host_copies(sched.get(), true);
++    // rev 41: size the compute buffers for the largest graph of every window first. They grew ubatch by ubatch in the first
++    // layers with attention (the scores and the mask grow with the context), and each reallocation lost the experts of
++    // that layer, which then were read again. The graphs are only sized here, with the carried tensors' shapes
++    {
++        size_t k_max = 0;
++        size_t w_max = 0;
++        for (size_t k = 0; k < n_ub; ++k) {
++            llama_pos p1 = 0;
++            for (uint32_t i = 0; i < ubs[k].n_tokens; ++i) {
++                p1 = std::max(p1, ubs[k].pos[i]);
++            }
++            const size_t wk = (size_t) ubs[k].n_tokens*(size_t) (p1 + 1);
++            if (wk >= w_max) {
++                w_max = wk;
++                k_max = k;
++            }
++        }
++        if (!mctx->lm_select(k_max)) {
++            GGML_ABORT("layer-major: lm_select failed");
++        }
++        llm_graph_carry shapes;
++        lm_carry  = &shapes;
++        n_outputs = n_out[k_max];
++        for (int32_t il0 = 0; il0 < n_layer; il0 += w) {
++            lm_il0 = il0;
++            lm_il1 = std::min(n_layer, il0 + w);
++            auto * res = get_gf_res_reserve();
++            res->reset();
++            gf_res_prev_active = nullptr;
++            ggml_backend_sched_reset(sched.get());
++            ggml_cgraph * gf = model.build_graph(graph_params(res, ubs[k_max], mctx, gtype));
++            if (gf == nullptr || !ggml_backend_sched_reserve(sched.get(), gf)) {
++                LLAMA_LOG_WARN("%s: layer-major: could not size the graph of window %d\n", __func__, il0);
++                break;
++            }
++            for (const auto & [name, t] : res->t_carry_out) {
++                auto & it = shapes.items[name];
++                it.type = t->type;
++                std::copy(t->ne, t->ne + 4, it.ne);
++            }
++        }
++        get_gf_res_reserve()->reset();
++        ggml_backend_sched_reset(sched.get());
++        lm_carry = nullptr;
++    }
+     int64_t n_outputs_prev = 0;
+     int64_t n_tokens_prev  = 0;
+     double  t_carry_ms     = 0.0;
+     for (int32_t il0 = 0; il0 < n_layer; il0 += w) {
+         const int32_t il1  = std::min(n_layer, il0 + w);
+         const bool    last = il1 >= n_layer;
++        if (moe_cache && il0 > 0) {
++            // rev 41: a shrink the cache's monitor asked for does not wait for the end of the whole prompt
++            moe_cache->begin_compute(this, backend_ptrs, cparams.n_ubatch, cparams.n_ubatch);
++        }
+         for (size_t k = 0; k < n_ub; ++k) {
+             if (!mctx->lm_select(k)) {
+                 GGML_ABORT("layer-major: lm_select failed");
+@@ -2713,6 +2778,19 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+             if (!res) {
+                 return fail(status);
+             }
++            static const bool lm_debug = getenv("FLASHNEXT_LM_DEBUG") != nullptr;
++            if (lm_debug) {
++                size_t nb = 0;
++                for (ggml_backend_t b : backend_ptrs) {
++                    nb += ggml_backend_sched_get_buffer_size(sched.get(), b);
++                }
++                LLAMA_LOG_INFO("%s: window %d ubatch %zu: %zu copied, %zu skipped so far, compute buffers %.1f MiB\n", __func__, il0, k,
++                    copy_experts.keep_copied, copy_experts.keep_skipped, nb/1048576.0);
++            }
++            if (k == 0 && moe_cache && lm_ahead > 0) {
++                // rev 41: this layer's experts are on the device (but for the few that only later ubatches use)
++                for (int32_t il = il1; il < n_layer && !moe_cache->lm_readahead(il); ++il) {}
++            }
+ 
+             if (!last) {
+                 const int64_t tc0 = ggml_time_us();
+@@ -2793,8 +2871,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+     static int n_log = 0;
+     if (n_log++ < 16) {
+         LLAMA_LOG_INFO("%s: flashnext layer-major: %u tokens in %zu ubatches, %d-layer windows, %.1f s (carries %.1f s), "
+-            "%zu expert copies, %zu skipped (already there)\n", __func__, n_tokens_all, n_ub, w,
+-            (ggml_time_us() - t0_us)/1e6, t_carry_ms/1000.0, copied, skipped);
++            "%zu expert copies, %zu skipped (already there); read-ahead %zu MiB: %.0f MiB read, %.0f MiB used, waited %.1f s for it\n",
++            __func__, n_tokens_all, n_ub, w,
++            (ggml_time_us() - t0_us)/1e6, t_carry_ms/1000.0, copied, skipped,
++            lm_ahead >> 20, lr_read/1048576.0, lr_taken/1048576.0, lr_wait_ms/1000.0);
+     }
+     return 0;
+ }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0cdbe8129..0386e011c 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -192,6 +192,27 @@ public:
+ 
+     size_t size() const { return entries.size(); }
+ 
++    static bool read_chunk(int fd, uint8_t * dst, size_t len, size_t foff) {
++#ifdef FLASHNEXT_HAVE_MADVISE
++        while (len > 0) {
++            const ssize_t n = pread(fd, dst, len, (off_t) foff);
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) {
++                return false;
++            }
++            dst  += n;
++            foff += n;
++            len  -= n;
++        }
++        return true;
++#else
++        GGML_UNUSED(fd); GGML_UNUSED(dst); GGML_UNUSED(len); GGML_UNUSED(foff);
++        return false;
++#endif
++    }
++
+ private:
+     void cancel_locked(entry & e) {
+         e.cancel = true;
+@@ -287,27 +308,6 @@ private:
+         }
+     }
+ 
+-    static bool read_chunk(int fd, uint8_t * dst, size_t len, size_t foff) {
+-#ifdef FLASHNEXT_HAVE_MADVISE
+-        while (len > 0) {
+-            const ssize_t n = pread(fd, dst, len, (off_t) foff);
+-            if (n < 0 && errno == EINTR) {
+-                continue;
+-            }
+-            if (n <= 0) {
+-                return false;
+-            }
+-            dst  += n;
+-            foff += n;
+-            len  -= n;
+-        }
+-        return true;
+-#else
+-        GGML_UNUSED(fd); GGML_UNUSED(dst); GGML_UNUSED(len); GGML_UNUSED(foff);
+-        return false;
+-#endif
+-    }
+-
+     const size_t cap;
+     const int    tail;
+     mirror_ctl   mc;
+@@ -325,6 +325,246 @@ private:
+     std::vector<std::thread> workers;
+ };
+ 
++// flashnext rev 41: whole-layer read-ahead for layer-major prompts. A prompt uses nearly every expert of a layer, so while
++// the GPU runs the ubatches of one layer, the experts of the next one that the cache does not hold are read with O_DIRECT
++// into a ring of slots in host memory, in the order the graph uploads them. The uploads take them from there and free the
++// slots, which the reader fills with the layer's next experts. What was not read ahead is read by the upload itself.
++class fn_layer_reader {
++public:
++    struct item {
++        int      fd;
++        int      fd_m;      // the same file on the other drive, -1 if none
++        size_t   foff;      // aligned file offset
++        size_t   span;      // aligned bytes
++        int      slot     = -1;
++        uint32_t next     = 0; // chunks claimed
++        uint32_t done     = 0; // chunks read
++        uint32_t inflight = 0; // chunks being read
++        bool     failed   = false;
++        bool     dropped  = false; // not needed (any more)
++    };
++
++    static constexpr size_t chunk = 1024*1024;
++
++    fn_layer_reader(int n_threads, int n_mirror, size_t cap, fn_prefetcher::mirror_ctl mc) : cap(GGML_PAD(cap, 4096)), mc(mc) {
++        void * p = nullptr;
++        if (posix_memalign(&p, 4096, this->cap) != 0) {
++            p = nullptr;
++        }
++        buf.reset((uint8_t *) p);
++        if (buf == nullptr) {
++            return;
++        }
++        for (int i = 0; i < std::max(1, n_threads); ++i) {
++            workers.emplace_back([this] { worker(0); });
++        }
++        for (int i = 0; i < n_mirror; ++i) {
++            workers.emplace_back([this] { worker(1); });
++        }
++    }
++
++    ~fn_layer_reader() {
++        clear();
++        {
++            std::lock_guard<std::mutex> lock(m);
++            stop = true;
++        }
++        cv.notify_all();
++        for (auto & t : workers) {
++            t.join();
++        }
++    }
++
++    bool ok() const { return buf != nullptr && !workers.empty(); }
++
++    // drops what is left of the previous layer and starts reading v
++    void begin(std::vector<item> v) {
++        clear();
++        std::lock_guard<std::mutex> lock(m);
++        size_t largest = 4096;
++        for (const item & it : v) {
++            largest = std::max(largest, it.span);
++        }
++        slot_size = GGML_PAD(largest, 4096);
++        n_slots   = (int) (cap/slot_size);
++        items     = std::move(v);
++        free_slots.clear();
++        for (int i = n_slots - 1; i >= 0; --i) {
++            free_slots.push_back(i);
++        }
++        cv.notify_all();
++    }
++
++    // drops everything and waits for the reads in progress
++    void clear() {
++        std::unique_lock<std::mutex> lock(m);
++        for (item & it : items) {
++            it.dropped = true;
++        }
++        cv_done.wait(lock, [&] { return n_reading == 0; });
++        items.clear();
++    }
++
++    // the item that holds the file range, -1 if none. items only changes in begin()/clear(), on the caller's thread
++    int find(int fd, size_t foff, size_t span) const {
++        for (size_t i = 0; i < items.size(); ++i) {
++            const item & it = items[i];
++            if (it.fd == fd && it.foff <= foff && foff + span <= it.foff + it.span) {
++                return (int) i;
++            }
++        }
++        return -1;
++    }
++
++    size_t offset_in(int i, size_t foff) const { return foff - items[i].foff; }
++
++    // an upload batch is about to wait for these items (ascending): the earlier ones are not needed any more, and the
++    // batch may not wait for more items than there are slots, as it frees them only at its end
++    void take(const std::vector<int> & idx) {
++        if (idx.empty()) {
++            return;
++        }
++        std::lock_guard<std::mutex> lock(m);
++        size_t j = 0;
++        for (int i = 0; i <= idx.back(); ++i) {
++            if (j < idx.size() && idx[j] == i) {
++                if ((int) j++ >= n_slots) {
++                    drop_locked(items[i]);
++                }
++                continue;
++            }
++            drop_locked(items[i]);
++        }
++        cv.notify_all();
++        cv_done.notify_all();
++    }
++
++    // the data of item i once it is read, nullptr if it was not (the caller reads it itself)
++    const uint8_t * wait(int i, int64_t & waited_us) {
++        std::unique_lock<std::mutex> lock(m);
++        const item & it = items[i];
++        auto ready = [&] { return it.dropped || (it.failed && it.inflight == 0) || it.done == n_chunks(it); };
++        if (!ready()) {
++            const int64_t t0 = ggml_time_us();
++            cv_done.wait(lock, ready);
++            waited_us += ggml_time_us() - t0;
++        }
++        return !it.dropped && it.done == n_chunks(it) ? buf.get() + (size_t) it.slot*slot_size : nullptr;
++    }
++
++    // the batch is copied out: its slots are free again
++    void release(const std::vector<int> & idx) {
++        std::lock_guard<std::mutex> lock(m);
++        for (int i : idx) {
++            drop_locked(items[i]);
++        }
++        cv.notify_all();
++    }
++
++    std::atomic<size_t> bytes_read{0};
++
++private:
++    static uint32_t n_chunks(const item & it) { return (uint32_t) ((it.span + chunk - 1)/chunk); }
++
++    void drop_locked(item & it) {
++        it.dropped = true;
++        if (it.inflight == 0 && it.slot >= 0) {
++            free_slots.push_back(it.slot);
++            it.slot = -1;
++        }
++    }
++
++    bool pick(int role, size_t & ii, uint32_t & ic) {
++        if (role == 1 && mc.off && mc.off->load(std::memory_order_relaxed)) {
++            return false;
++        }
++        for (size_t i = 0; i < items.size(); ++i) {
++            item & it = items[i];
++            if (it.dropped || it.failed || it.next >= n_chunks(it)) {
++                continue;
++            }
++            if (it.slot < 0) {
++                if (free_slots.empty()) {
++                    return false; // the slots go to the items in order
++                }
++                it.slot = free_slots.back();
++                free_slots.pop_back();
++            }
++            if (role == 1 && it.fd_m < 0) {
++                continue;
++            }
++            ii = i;
++            ic = it.next++;
++            return true;
++        }
++        return false;
++    }
++
++    void worker(int role) {
++        for (;;) {
++            size_t   i = 0;
++            uint32_t c = 0;
++            uint8_t * dst = nullptr;
++            {
++                std::unique_lock<std::mutex> lock(m);
++                cv.wait(lock, [&] { return stop || pick(role, i, c); });
++                if (stop) {
++                    return;
++                }
++                items[i].inflight++;
++                n_reading++;
++                dst = buf.get() + (size_t) items[i].slot*slot_size + (size_t) c*chunk;
++            }
++            // items is only replaced by clear(), which waits for n_reading == 0
++            item & it = items[i];
++            const size_t off = (size_t) c*chunk;
++            const size_t n   = std::min(chunk, it.span - off);
++            bool ok = false;
++            if (role == 1) {
++                ok = fn_prefetcher::read_chunk(it.fd_m, dst, n, it.foff + off);
++                if (ok && mc.bytes) {
++                    mc.bytes->fetch_add(n);
++                } else if (!ok && mc.fails && mc.off && mc.fails->fetch_add(1) + 1 >= 16 && !mc.off->exchange(true)) {
++                    LLAMA_LOG_WARN("llama_moe_cache: flashnext mirror: 16 reads from the copy failed, it is not read any more\n");
++                }
++            }
++            if (!ok) {
++                ok = fn_prefetcher::read_chunk(it.fd, dst, n, it.foff + off);
++            }
++            {
++                std::lock_guard<std::mutex> lock(m);
++                it.inflight--;
++                n_reading--;
++                if (ok) {
++                    it.done++;
++                    bytes_read += n;
++                } else {
++                    it.failed = true;
++                }
++                if (it.dropped) {
++                    drop_locked(it); // its slot was still being read into
++                }
++                cv_done.notify_all();
++                cv.notify_all();
++            }
++        }
++    }
++
++    const size_t cap;
++    fn_prefetcher::mirror_ctl mc;
++    std::unique_ptr<uint8_t, decltype(&free)> buf{nullptr, &free};
++    std::vector<item> items;
++    std::vector<int>  free_slots;
++    size_t slot_size = 4096;
++    int    n_slots   = 0;
++    int    n_reading = 0;
++    bool   stop      = false;
++    std::mutex m;
++    std::condition_variable cv;
++    std::condition_variable cv_done;
++    std::vector<std::thread> workers;
++};
++
+ // flashnext: a small persistent pool that reads the missed experts from the mapped GGUF
+ // the caller takes part, so n threads = n - 1 workers
+ #ifdef FLASHNEXT_HAVE_MADVISE
+@@ -1120,6 +1360,7 @@ struct llama_moe_cache::impl {
+         size_t          span = 0;  // bytes staged
+         int             pf   = -1; // flashnext: entry of the read-ahead that holds the span, -1 if none
+         int             fd_m = -1; // rev 28: the same span in the copy on another drive (--moe-mirror), -1 if none
++        int             lr   = -1; // rev 41: item of the layer reader that holds the span, -1 if none
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -1273,6 +1514,13 @@ struct llama_moe_cache::impl {
+     bool    pf_failed = false;
+     int32_t pf_layer  = -1;
+     std::atomic<int64_t> pf_wait_us{0};
++
++    // rev 41: layer-major prompts read the next layer ahead (lm_begin .. lm_end)
++    std::unique_ptr<fn_layer_reader> lr;
++    std::atomic<int64_t> lr_wait_us{0};
++    std::atomic<size_t> lr_taken{0};
++    // an item covers at most this many consecutive experts of a tensor, and the uploads are cut at the same experts
++    static int64_t lr_group(size_t expert_size) { return std::max<int64_t>(1, (int64_t) ((16u << 20)/std::max<size_t>(1, expert_size))); }
+     struct pf_stats {
+         size_t predicted = 0; // predicted experts of the next layer
+         size_t cached    = 0; // ... already in the cache
+@@ -1419,7 +1667,7 @@ struct llama_moe_cache::impl {
+         // the spans read ahead last, so that the threads start the reads from the disk before they wait for one
+         for (int pass = 0; pass < 2; ++pass) {
+             for (size_t i = 0; i < b.ups.size(); ++i) {
+-                if ((b.ups[i].pf >= 0) != (pass == 1)) {
++                if ((b.ups[i].pf >= 0 || b.ups[i].lr >= 0) != (pass == 1)) {
+                     continue;
+                 }
+                 for (size_t off = 0; off < b.ups[i].span; off += chunk) {
+@@ -1432,6 +1680,18 @@ struct llama_moe_cache::impl {
+     void io_job(io_batch & b, size_t j) {
+         const upload & u = b.ups[b.jobs[j][0]];
+         uint8_t * staging = b.staging;
++        if (u.lr >= 0) {
++            int64_t waited = 0;
++            const uint8_t * d = lr->wait(u.lr, waited);
++            if (waited > 0) {
++                lr_wait_us.fetch_add(waited);
++            }
++            if (d != nullptr) {
++                memcpy(staging + u.pos + b.jobs[j][1], d + lr->offset_in(u.lr, u.foff) + b.jobs[j][1], b.jobs[j][2]);
++                lr_taken.fetch_add(b.jobs[j][2], std::memory_order_relaxed);
++                return;
++            }
++        }
+         if (u.pf >= 0) {
+             int64_t waited = 0;
+             const uint8_t * d = pf->wait(u.pf, waited);
+@@ -1513,6 +1773,17 @@ struct llama_moe_cache::impl {
+             return;
+         }
+         io_batch b;
++        std::vector<int> lr_items;
++        if (lr) {
++            for (size_t i = beg; i < end; ++i) {
++                if (uploads[i].lr >= 0) {
++                    lr_items.push_back(uploads[i].lr);
++                }
++            }
++            std::sort(lr_items.begin(), lr_items.end());
++            lr_items.erase(std::unique(lr_items.begin(), lr_items.end()), lr_items.end());
++            lr->take(lr_items);
++        }
+         io_prepare(b, staging, beg, end);
+         const std::function<void(size_t)> f = [&](size_t j) { io_job(b, j); };
+         if (io_pool) {
+@@ -1522,6 +1793,9 @@ struct llama_moe_cache::impl {
+                 f(j);
+             }
+         }
++        if (lr) {
++            lr->release(lr_items);
++        }
+         io_fixup(b);
+         for (const upload & u : b.ups) {
+             ggml_backend_tensor_set_async(backend, u.bank, staging + u.pos + u.lead, u.offset, u.size);
+@@ -1718,6 +1992,10 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        for (upload & u : uploads) {
++            u.lr = lr && u.fd >= 0 && direct_ok ? lr->find(u.fd, u.foff, u.span) : -1;
++        }
++
+         // flashnext: the spans that were read ahead are taken from there, the other read-ahead is cancelled
+         if (pf && pf->size() > 0) {
+             std::vector<uint8_t> keep(pf->size(), 0);
+@@ -1786,13 +2064,103 @@ struct llama_moe_cache::impl {
+         // rev 37.1: a prompt can need a run of hundreds of consecutive experts (NemoChonk: 3.2 MiB each); one upload per
+         // 64 MiB keeps the pinned staging buffer at its 256 MiB instead of growing to the whole run
+         constexpr size_t piece = 64u << 20;
+-        for (size_t o = 0; o < size; o += piece) {
+-            const size_t n = std::min(piece, size - o);
++        // rev 41: with the layer reader, cut where its items end (the few padding bytes after the last expert stay with it)
++        const size_t item = lr ? (size_t) lr_group(dst->nb[2])*dst->nb[2] : 0;
++        for (size_t o = 0; o < size; ) {
++            size_t n = std::min(piece, size - o);
++            if (item > 0) {
++                n = std::min(size - o, item - (offset + o) % item);
++                if (size - o - n <= 4096) {
++                    n = size - o;
++                }
++            }
+             uploads.push_back({ (const uint8_t *) src + o, dst, offset + o, n, 0 });
++            o += n;
+         }
+         return true;
+     }
+ 
++    // rev 41: layer-major prompts. lm_begin() takes the memory of the read-ahead (cap bytes), lm_end() frees it
++    void lm_begin(size_t cap) {
++        lr_wait_us = 0;
++        lr_taken   = 0;
++        if (cap < ((size_t) 64 << 20) || io_mode != 2 || io_failed.load() || io_threads < 0) {
++            return;
++        }
++        const char * env_t = getenv("FLASHNEXT_LM_THREADS");
++        lr = std::make_unique<fn_layer_reader>(env_t ? std::clamp(atoi(env_t), 1, 16) : 4, mirror_threads, cap,
++            fn_prefetcher::mirror_ctl{ &mirror_off, &mirror_bytes, &mirror_fails });
++        if (!lr->ok()) {
++            lr.reset();
++        }
++    }
++
++    void lm_end(size_t & read, size_t & taken, double & wait_ms) {
++        read = taken = 0;
++        wait_ms = 0.0;
++        if (lr) {
++            lr->clear();
++            read    = lr->bytes_read.load();
++            taken   = lr_taken.load();
++            wait_ms = lr_wait_us.load()/1000.0;
++            lr.reset();
++        }
++    }
++
++    // reads the experts of layer il that the cache does not hold; false if the layer has none to read
++    bool lm_readahead(int32_t il) {
++        if (!lr || io_failed.load() || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
++            return false;
++        }
++        const layer & l = layers[il];
++        const group & g = groups[l.ig];
++        const int32_t * slots = g.lru.slot_map[il];
++        if (slots == nullptr) {
++            return false;
++        }
++        // in the order of the graph: the down projection last
++        std::vector<const ggml_tensor *> ws(l.experts.begin(), l.experts.end());
++        std::stable_sort(ws.begin(), ws.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
++            auto rank = [](const ggml_tensor * t) { return strstr(t->name, "down_exps") ? 2 : strstr(t->name, "gate_exps") ? 1 : 0; };
++            return rank(a) < rank(b);
++        });
++        std::vector<fn_layer_reader::item> v;
++        for (const ggml_tensor * w : ws) {
++            const int64_t n_expert = w->ne[2];
++            const int64_t n_group  = lr_group(w->nb[2]);
++            for (int64_t e = 0; e < n_expert; ) {
++                if (slots[e] < g.n_slots) {
++                    e++;
++                    continue;
++                }
++                const int64_t end = std::min(n_expert, (e/n_group + 1)*n_group);
++                int64_t z = e + 1;
++                while (z < end && slots[z] >= g.n_slots) {
++                    z++;
++                }
++                // llama_context uploads up to 512 bytes of the next expert as padding
++                const size_t beg_b = (size_t) e*w->nb[2];
++                const size_t end_b = std::min(ggml_nbytes(w), (size_t) z*w->nb[2] + 512);
++                llama_mmap_file_ref ref;
++                if (llama_mmap_find((const uint8_t *) w->data + beg_b, end_b - beg_b, ref) && ref.fd_direct >= 0) {
++                    const size_t a = ref.offset & ~(size_t) 4095;
++                    fn_layer_reader::item it;
++                    it.fd   = ref.fd_direct;
++                    it.fd_m = mirror_threads > 0 ? ref.fd_mirror : -1;
++                    it.foff = a;
++                    it.span = GGML_PAD(ref.offset + end_b - beg_b, 4096) - a;
++                    v.push_back(it);
++                }
++                e = z;
++            }
++        }
++        if (v.empty()) {
++            return false;
++        }
++        lr->begin(std::move(v));
++        return true;
++    }
++
+     void flush_staged(ggml_backend_t backend) {
+         if (device * d = device_of(backend)) {
+             ov_finish();
+@@ -3892,6 +4260,26 @@ bool llama_moe_cache::begin_compute(const void * who, const std::vector<ggml_bac
+     return pimpl->begin_compute(who, backends, n_tokens, n_ubatch);
+ }
+ 
++void llama_moe_cache::lm_begin(size_t cap) {
++    pimpl->lm_begin(cap);
++}
++
++void llama_moe_cache::lm_end(size_t & read, size_t & taken, double & wait_ms) {
++    pimpl->lm_end(read, taken, wait_ms);
++}
++
++bool llama_moe_cache::lm_readahead(int32_t il) {
++    return pimpl->lm_readahead(il);
++}
++
++size_t llama_moe_cache::lm_readahead_size() const {
++    if (!pimpl->elastic || pimpl->el.room_cap == 0) {
++        return 0;
++    }
++    std::lock_guard<std::mutex> lk(pimpl->el_mutex);
++    return std::min((size_t) 1024 << 20, pimpl->el_cur/4);
++}
++
+ void llama_moe_cache::set_prompt_room(size_t bytes) {
+     pimpl->set_prompt_room(bytes);
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index f758580e0..993b05e6b 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -73,6 +73,13 @@ public:
+     bool begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens = -1, int64_t n_ubatch = -1);
+     // rev 40: compute buffer bytes a full prompt ubatch needs beyond a decode ubatch (measured by the context)
+     void set_prompt_room(size_t bytes);
++    // the memory it takes: up to 1 GiB, a quarter of the elastic cache at most, 0 without the prompt room
++    size_t lm_readahead_size() const;
++    // rev 41: layer-major prompts: between lm_begin() and lm_end(), lm_readahead(il) reads the experts of layer il that the
++    // cache does not hold into up to cap bytes of host memory while the current layer computes (false if there are none)
++    void lm_begin(size_t cap);
++    bool lm_readahead(int32_t il);
++    void lm_end(size_t & read, size_t & taken, double & wait_ms);
+     // rev 40.2: the compute buffers of `who` are about to grow by bytes: give back what MemAvailable lacks for them
+     void make_room(const void * who, const std::vector<ggml_backend_t> & backends, size_t bytes);
+     void end_compute(const void * who);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 33a7f099d..0b8beb313 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -390,34 +390,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     auto * mask = attn->self_attn_mask.raw;
+     auto * mask16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+ 
+-    // flashnext rev 40.3: score the keys for a chunk of query tokens at a time. The scores of a whole prompt batch are
+-    // n_kv x n_tokens floats (2048 tokens at 128k: 1 GiB) and live only until the top-k; one chunk at a time the graph
+-    // allocator reuses the same buffer. The selected keys are the same. FLASHNEXT_INDEXER_CHUNK=N (0 = whole batch)
+-    static const int64_t chunk = [] {
+-        const char * e = getenv("FLASHNEXT_INDEXER_CHUNK");
+-        return e ? (int64_t) std::max(0, atoi(e)) : (int64_t) 512;
+-    }();
+-    ggml_tensor * indices = nullptr;
+-    if (chunk > 0 && tokens > chunk) {
+-        for (int64_t t0 = 0; t0 < tokens; t0 += chunk) {
+-            const int64_t nt = std::min(chunk, tokens - t0);
+-            auto * qc = ggml_view_4d(ctx0, q, dim, heads, nt, streams, q->nb[1], q->nb[2], q->nb[3], t0*q->nb[2]);
+-            auto * wc = ggml_view_4d(ctx0, weights, heads, nt, 1, streams, weights->nb[1], weights->nb[2], weights->nb[3],
+-                    t0*weights->nb[1]);
+-            auto * mc = ggml_view_4d(ctx0, mask16, mask16->ne[0], nt, 1, mask16->ne[3], mask16->nb[1], mask16->nb[2],
+-                    mask16->nb[3], t0*mask16->nb[1]);
+-            auto * sc = ggml_lightning_indexer(ctx0, qc, keys, wc, mc);
+-            cb(sc, "indexer_score", il);
+-            auto * ic = ggml_top_k(ctx0, sc, hparams.indexer_top_k);
+-            // the chunk's top-k before the next chunk's scores, so that they can share memory
+-            ggml_build_forward_expand(gf, ic);
+-            indices = indices ? ggml_concat(ctx0, indices, ic, 1) : ic;
+-        }
+-    } else {
+-        auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask16);
+-        cb(scores, "indexer_score", il);
+-        indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+-    }
++    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask16);
++    cb(scores, "indexer_score", il);
++    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+     cb(indices, "indexer_top_k", il);
+     return indices;
+ }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dffebc953..ccc7c3937 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4844,8 +4844,15 @@ private:
+                         if (do_checkpoint) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
++                            // flashnext rev 41: layer-major prompts read every expert once per logical batch, so the cut one
++                            // ubatch before the end would read them all again; the checkpoint 4 tokens before it stays
++                            const bool lm_prompts = params_base.flashnext.active && params_base.flashnext.layer_major > 0;
++
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
++                                if (lm_prompts && offset > 4) {
++                                    continue;
++                                }
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                     should_break = true;
+-- 
+2.43.0
+

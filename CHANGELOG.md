@@ -5,7 +5,65 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 40.3 — rev 40.2's board results: a margin for prompts; context work (2026-12-21, not yet tested on the board)
+## rev 41 — rev 40.3's board results: the prompt room by default, layer-major prompts with read-ahead, b13586 (2026-12-22, not yet tested on the board)
+Rev 40.3 board run (fn-rev403-test-20261221-230440, 95 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop
+session running). Smoke 3/3, no watchdog kills, one CPU split per decode step in every row.
+
+NemoChonk server rows (client ms a token; the lowest MemAvailable of any row with the room was 953 MiB):
+
+| row | without the room | with `--moe-prompt-room on` | change |
+|---|---|---|---|
+| balanced | 56.8 (17.6 tok/s) | **47.9** (20.9) | **−16%** |
+| quality | 101.9 (9.8) | **81.0** (12.3) | **−21%** |
+| Studio's sampling (balanced) | 64.8 | 62.5 | −4% |
+| 32k, ~9,500-token prompt (quality), 64-token reply | 91.4, prompts 66.7 tok/s | 90.0, **prompts 95.6 tok/s** | prompts +43% |
+| the same with 2048-token prompt batches | | 85.0, prompts 67.0 | −7% |
+| the same, 256-token reply | 95.9 | **70.7**, prompts 93.8 | **−26%** |
+| 128k, ~16,300-token prompt (balanced) | 69.7, prompts 76.4 | **52.1** (19.2 tok/s), prompts 78.6 | **−25%** |
+
+Findings:
+- **The room is safe now**: the margin never had to grow past its 256 MiB, and no row came near the watchdog's 700 MiB.
+- **A second turn is cheap**: after a 9,500-token prompt, the next turn processed 84 tokens again; first token after 5.7 s.
+- **Rev 40.3's indexer chunks were a mistake.** The changelog promised less memory at long contexts; the board used
+  **720 MiB more** at 128k (compute buffers 3464 MiB with the chunks, 2744 without). Every chunk's view of the
+  attention mask was copied to the GPU on top of the whole mask. Done right it would save about 200 MiB, so the chunks are gone.
+- A 9,500-token prompt still read all 44.6 GiB of experts three times (batches of 4096, 1370 and 4092 tokens; 27–36 s each).
+
+Changes:
+- **The prompt room is on by default for NemoChonk** with the elastic cache on shared memory.
+  `--moe-prompt-room {auto,on,off}`. If 4096-token prompt batches would leave the cache under 2 GiB at the start, the
+  launcher uses 2048.
+- **Layer-major prompts for NemoChonk, with read-ahead** (`--moe-layer-major 1`, still opt-in). A prompt goes through
+  one layer in ubatches of 1024 tokens (2048 up to 32k of context), then through the next, up to 16384 tokens at a time,
+  so each expert is read once.
+  - While the GPU computes a layer, reader threads fetch the next layer's experts into a ring (a quarter of the cache, at
+    most 1 GiB, taken from the prompt room; `FLASHNEXT_LM_READAHEAD_MIB=N`, 0 = off), also from the USB copy.
+  - The smaller ubatches need less compute memory: about 2.3 GiB instead of 3.6 at 64k (GPU and host, with the 816 MiB
+    of expert copies that layer-major keeps for one layer; computed for the real model, not measured on the board).
+  - The compute buffers are sized for all windows before the first one runs. Before, a growing buffer threw away the
+    experts it held and the first layers were read again.
+  - The server no longer cuts a layer-major prompt 2052 tokens before its end; the cut 4 tokens before the end stays.
+- NemoChonk's indexer scores the whole batch at once again; `FLASHNEXT_INDEXER_CHUNK` is gone.
+- **Rebased onto llama.cpp b13586** (47 commits). New there: `--kv-offload-dir`, which keeps the K/V of sparse-attention
+  layers in a mapped file, and an expert cache warmup, left out because it belongs to the cache this project replaces.
+- `--version` shows the right build again.
+- fn-bench.sh rev41 and `scripts/fn-rev41-test.sh` (NemoChonk only, ~2.5 h): the new defaults; layer-major with and
+  without read-ahead at 32k, 64k and 128k; q4_0 K/V at 128k and 256k; the K/V file; a recall check (five codes hidden in a
+  9,500-token list) with q8_0 and q4_0 K/V.
+
+K/V types (sizes are computed, the noise is measured on random data; the board test measures q4_0):
+
+| K/V and indexer | 64k | 128k | 256k | 1M | noise power / signal |
+|---|---|---|---|---|---|
+| q8_0 (the default) | 340 MiB | 680 | 1360 | 5440 | 0.00003 |
+| q4_0 | 180 | 360 | 720 | 2880 | 0.0074 |
+| 4-bit keys, 2-bit values ("K4V2") | 144 | 288 | 576 | 2304 | 0.12 for the values |
+
+NemoChonk keeps K/V for 8 of its 40 layers only, so K4V2 would save 72 MiB at 128k over q4_0 for about 17 times the
+noise in the values. Not implemented. The prompt's compute buffers are the larger cost of a long context, and
+layer-major prompts are what shrinks those.
+
+## rev 40.3 — rev 40.2's board results: a margin for prompts; context work (2026-12-21, board results in rev 41)
 Rev 40.2 board run (fn-rev402-test-20261221-192638, 69 min, unsloth UD-Q4_K_XL, USB copy, desktop session running).
 Smoke 3/3, one CPU split per decode step in every row.
 

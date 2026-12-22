@@ -1,7 +1,7 @@
-From 8ae683d28c14ce6f9b609e8f346b55b490458df2 Mon Sep 17 00:00:00 2001
+From 926e9b06e1b346f672f620d2c0359df2ea37b815 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 4/8] common, tools: flashnext launcher (NVMe mode, presets)
+Subject: [PATCH 04/13] common, tools: flashnext launcher (NVMe mode, presets)
  and options
 
 NVMe mode decision from the GGUF header, --moe-preset fast|balanced|quality, the flashnext command-line options, llama-fn-dump.
@@ -11,14 +11,14 @@ Claude-Session: https://claude.ai/code/session_01Rm3i6TEjqxeqVKQHkjnEJX
 ---
  common/CMakeLists.txt           |   2 +
  common/arg.cpp                  | 266 +++++++++
- common/common.cpp               |  32 ++
+ common/common.cpp               |  31 +
  common/common.h                 |  61 ++
  common/flashnext.cpp            | 963 ++++++++++++++++++++++++++++++++
  common/flashnext.h              |  44 ++
  examples/CMakeLists.txt         |   1 +
  examples/fn-dump/CMakeLists.txt |   5 +
  examples/fn-dump/fn-dump.cpp    | 117 ++++
- 9 files changed, 1491 insertions(+)
+ 9 files changed, 1490 insertions(+)
  create mode 100644 common/flashnext.cpp
  create mode 100644 common/flashnext.h
  create mode 100644 examples/fn-dump/CMakeLists.txt
@@ -38,7 +38,7 @@ index 592758d21..a3f1c613c 100644
      file-lock.cpp
      file-lock.h
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 15c6fd6d9..e4f19a90e 100644
+index ed4c98a81..5b94995ae 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1,4 +1,5 @@
@@ -57,7 +57,7 @@ index 15c6fd6d9..e4f19a90e 100644
      // infer the speculative type from the draft GGUF metadata when none is requested
      // note: reads only the first split - sharded drafts need an explicit --spec-type
      if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-@@ -2488,6 +2492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2495,6 +2499,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_k = kv_cache_type_from_str(value);
@@ -65,7 +65,7 @@ index 15c6fd6d9..e4f19a90e 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -2501,6 +2506,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2508,6 +2513,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_v = kv_cache_type_from_str(value);
@@ -73,7 +73,7 @@ index 15c6fd6d9..e4f19a90e 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -2831,6 +2837,266 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2838,6 +2844,266 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_fit_keep.cpu_share = true;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -341,7 +341,7 @@ index 15c6fd6d9..e4f19a90e 100644
          {"--moe-cache-fit"},
          "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119..718575ec9 100644
+index cfb4b299e..cd06a39b5 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -8,6 +8,7 @@
@@ -373,10 +373,10 @@ index 7fd7cb119..718575ec9 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -2243,6 +2251,30 @@ struct llama_context_params common_context_params_to_llama(const common_params &
-     cparams.moe_cache_size      = params.moe_cache_size;
+@@ -2244,6 +2252,29 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
+     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 +    cparams.moe_dyn_k_min  = params.flashnext.dyn_k_min;
 +    cparams.moe_dyn_k_max  = params.flashnext.dyn_k_max;
 +    cparams.moe_dyn_k_mass = params.flashnext.dyn_k_mass;
@@ -400,12 +400,11 @@ index 7fd7cb119..718575ec9 100644
 +    cparams.moe_layer_major      = params.flashnext.active ? std::max(0, params.flashnext.layer_major) : 0;
 +    cparams.moe_predictor        = params.flashnext.active && !params.flashnext.predictor.empty() && params.flashnext.predictor != "off" &&
 +                                   params.flashnext.predictor != "auto" ? params.flashnext.predictor.c_str() : nullptr;
-+
+ 
      return cparams;
  }
- 
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f95..2d837f046 100644
+index dc1710e03..ab8dc7566 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -483,6 +483,65 @@ struct lr_opt {
@@ -474,7 +473,7 @@ index 57c1e6f95..2d837f046 100644
  struct common_params {
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
      int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-@@ -640,6 +699,8 @@ struct common_params {
+@@ -642,6 +701,8 @@ struct common_params {
          bool cpu_share     = false;
      } moe_cache_fit_keep;
  
