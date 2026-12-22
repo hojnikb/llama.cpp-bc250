@@ -23,16 +23,16 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 41.2).** On the board (2026-12-22): NemoChonk balanced at **21.6 tok/s**, quality at **16.1**
-> (rev 41), and long prompts at **164–213 tok/s** with layer-major prompts instead of 80–93, with at least 1 GiB of
-> memory left (rev 41.1). They are now the default for NemoChonk. New and only checked in the sandbox: the expert cache
-> uses the memory that layer-major prompts left idle while decoding. `scripts/fn-rev41.2-test.sh` (~1 hour) measures it
-> and compares Omko's smaller NemoChonk quants with UD-Q4_K_XL.
+> **Test status (rev 41.3).** Board run of 2026-12-22 (rev 41.2): with **Omko's IQ3_XXS quant** NemoChonk runs at
+> **29.3 tok/s** balanced and **20–25 tok/s** quality, against 18.5 and 13.8 with UD-Q4_K_XL in the same run, at about
+> the same distance from the full model. ~9,500-token prompts go in at **196 tok/s** (Q4: 163). Nothing was killed and
+> at least 844 MiB of memory stayed free. Rev 41.3 makes one setting from that run a default: the quality preset with
+> 3-bit quants. See [the results](#nemochonk-nano-95b-a7b).
 >
 > **Don't use rev 41 with `--moe-layer-major 1`:** it runs the board out of memory. Rev 41.1 fixed that.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
-> Studio's custom llama.cpp folder to get rev 38–41.2.
+> Studio's custom llama.cpp folder to get rev 38–41.3.
 
 ## Which models
 
@@ -41,7 +41,7 @@ model fits in the board's memory:
 
 | model | mode | status |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 41, with the USB copy): **21.6 tok/s** balanced, **16.1** quality, 20.9 balanced at 128k of context; long prompts 164–213 tok/s (rev 41.1). [Details](#nemochonk-nano-mistral-5-nano) |
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. **Recommended: [Omko's IQ3_XXS](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF)** (41.4 GB): 29.3 tok/s balanced, 20–25 quality, long prompts 196 tok/s. unsloth's UD-Q4_K_XL (53.4 GB): 18.5–21.6 balanced, 13.8–16.1 quality, long prompts 163–213. AtomicChat's MXFP4_MOE works too. All with a copy on a USB drive. [Details](#nemochonk-nano-mistral-5-nano) |
 | **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
 | Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
 | **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
@@ -63,8 +63,37 @@ Since b13539 for NemoChonk:
 
 ### NemoChonk-Nano-95B-A7B
 
-unsloth's UD-Q4_K_XL (49.7 GiB of weights on a board with 16 GB) on one BC-250, with a second copy of the model on a USB
-drive from rev 39 on. Decode speed is the mean of three 128-token replies:
+**What you get now** (rev 41.2 board run, 2026-12-22; one BC-250 with 16 GB, a second copy of each model on a USB drive).
+KLD and top-1 are against UD-Q4_K_XL with the router's own experts, on the same 2 × 512 tokens; lower KLD is closer:
+
+| quant | preset | KLD | same top token | short chats | after a ~9,500-token prompt |
+|---|---|---|---|---|---|
+| **Omko IQ3_XXS** (41.4 GB) | `balanced` | 0.204 | 79.8% | **29.3 tok/s** | |
+| **Omko IQ3_XXS** | `quality --moe-route-bias 1` | 0.097 | 85.9% | **24.9** | 22.8 |
+| **Omko IQ3_XXS** | `quality` (rev 41.3's default) | **0.067** | **87.8%** | **20.0** | |
+| UD-Q4_K_XL (53.4 GB) | `balanced` | 0.182 | 81.4% | 18.5 | |
+| UD-Q4_K_XL | `quality` | 0.077 | 86.3% | 13.8 | 11.7 |
+
+- The KLDs carry an error of ±0.004 to ±0.012, top-1 of about ±1.6 points. IQ3_XXS alone (exact routing) is at 0.032.
+- Omko's IQ3_XXS with `quality` is faster than Q4 with `quality` and no further from the full model. Its `balanced` is
+  within the error of Q4's.
+- Speeds are the mean of three 128-token replies (64 tokens after the long prompt). A server's first reply is slower
+  (8–13 tok/s) while the cache fills.
+
+Prompts (layer-major, the default):
+
+| prompt | context | quant | speed | time |
+|---|---|---|---|---|
+| ~9,500 tokens | 64k | Omko IQ3_XXS | **196 tok/s** | 48 s |
+| ~9,500 tokens | 64k | UD-Q4_K_XL | 163 | 58 s |
+| ~16,300 tokens | 128k | UD-Q4_K_XL | 211 | 77 s |
+| ~16,300 tokens | 256k, q4_0 K/V | UD-Q4_K_XL | 210 | 78 s |
+| ~330 tokens | 64k | Omko IQ3_XXS / UD-Q4_K_XL | 26–36 / 17–24 | 9–20 s |
+
+After the 16,300-token prompts balanced decoded at 16.0 tok/s at 128k and 12.5 at 256k (9.9 and 15.1 in the two replies).
+A second turn of a chat processes only the new tokens and ~84 old ones: first token after about 5.5 s (rev 41.1).
+
+**How it got here** (UD-Q4_K_XL from rev 39 on, with the USB copy):
 
 | rev | what made it faster | balanced | quality | ~9,500-token prompt |
 |---|---|---|---|---|
@@ -72,28 +101,19 @@ drive from rev 39 on. Decode speed is the mean of three 128-token replies:
 | 38.1 | read-ahead of predicted experts, command buffer reuse | 11.9 | 6.9 | |
 | 39 | read-ahead in every preset, the USB copy | 14.1 | 8.8 | 67 |
 | 40.3 | prompt room: the cache uses the prompt's buffers while decoding; 4096-token prompt batches | 20.9 | 12.3 | 96 |
-| **41** | prompt room by default | **21.6** | **16.1** | 93 |
-| **41.1** | layer-major prompts (the default since 41.2) | | | **167** |
+| 41 | prompt room by default | 21.6 | 16.1 | 93 |
+| 41.1 | layer-major prompts (the default since 41.2) | | | 167 |
+| 41.2 | the cache may use all free memory | 18.5 | 13.8 | 163 |
+| **41.2** | **the same with Omko's IQ3_XXS** | **29.3** | **24.9** | **196** |
 
-Runs differ by up to ~25% with the state of the disk: 40.3 and 41 ran quality with the same settings, so that gain is
-mostly the disk's. Within one run each:
+Q4's 18.5 and 13.8 in rev 41.2 against 21.6 and 16.1 in rev 41 look like the spread between runs, not the code: the first
+reply missed the same experts in both runs while the disk took 142 instead of 86 ms a token, and quality on the fixed text
+takes 132 ms a token as in rev 40. Compare within one run: the prompt room gave +45% (balanced, rev 41), layer-major
+prompts +77% (64k, rev 41.1), Omko's quant +58% (balanced) and +80% (quality, bias 1).
 
-| | before | after | |
-|---|---|---|---|
-| balanced, prompt room off → on | 14.9 tok/s | **21.6** | +45% |
-| 9,500-token prompt at 64k, default order → layer-major | 92.5 tok/s (103 s) | **164** (58 s) | +77% |
-
-Long contexts with layer-major prompts (balanced, ~16,300-token prompt, rev 41.1):
-
-| context | K/V | prompt | decode | free memory at the lowest |
-|---|---|---|---|---|
-| 128k | q8_0 | **213 tok/s** (80 without) | 16.1 tok/s | 1158 MiB |
-| 128k | q4_0 | 214 | 15.6 | 1027 |
-| 256k | q4_0 | 213 | 15.2 | 1146 |
-
-The model found five codes in a ~7,800-token list with either K/V type. Decoding at 128k ran at 20.9 tok/s without
-layer-major prompts (rev 41), most likely because the cache was a gigabyte larger; rev 41.2 gives it that memory back (not measured
-yet). More in [NemoChonk-Nano](#nemochonk-nano-mistral-5-nano).
+At 128k the reply after a layer-major prompt is slower than after a prompt in the default order (16 against 19–21
+tok/s): the prompt takes 2.6 GiB back from the cache instead of 1.8, and those experts have to be read again. The prompt
+itself is about two minutes faster. More in [NemoChonk-Nano](#nemochonk-nano-mistral-5-nano).
 
 ### Qwen3.8 Flash-Next
 
@@ -230,15 +250,20 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 
 **NemoChonk-Nano-95B-A7B-Preview** (95B total, 7B active, 512 experts, top-10, MXFP4 experts) is supported by mainline
 llama.cpp since b13445 (this build: b13586). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
-Use [AtomicChat's GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF), variant MXFP4_MOE
-(two shards, 53.4 GB), and open the first shard:
+Recommended for the board: [Omko's IQ3_XXS](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF)
+(one file, 41.4 GB; 33.1 GiB of experts), the fastest one measured:
 
 ```sh
-hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/*' \
-    --local-dir ~/models/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF
-./llama-server -m ~/models/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+hf download omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF \
+    NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ3_XXS-41.4GB.gguf --local-dir ~/models/omko
+./llama-server -m ~/models/omko/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ3_XXS-41.4GB.gguf --moe-preset quality
 ```
 
+- `--moe-preset balanced` is the default and the fastest (29.3 tok/s). `quality` stays closest to the full model (20.0),
+  and `--moe-preset quality --moe-route-bias 1` is in between (24.9).
+- For a second copy of the file on a USB drive, put it under `<usb drive>/models/`; it is found by itself.
+- unsloth's UD-Q4_K_XL and AtomicChat's MXFP4_MOE (two shards each, 53.4 GB, open the first shard) work the same way. They
+  keep the native 4-bit experts and are slower.
 - The presets work as for Flash-Next. The read-ahead is adapted: NemoChonk picks its experts from a separate input
   (the block's shortcut), so the next layer's router reads that input. `FLASHNEXT_NC_EXACT=1` turns off everything
   that changes the routing.
@@ -259,9 +284,8 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF --include 'NemoChonk-
   fast 0.384. Speed in the server rows: quality-exact 206 ms a token (rev 39), fast 47 (rev 40.1).
 - A second turn of a chat is cheap: after a 9,500-token prompt the next turn processed 84 tokens again, and its first
   token came after 5.7 s (rev 40.3).
-- unsloth's UD-Q4_K_XL GGUF works the same way.
 - Sparse attention (each token attends to the 2048 earlier tokens its indexer picks) is mainline's.
-- `--moe-mirror auto` works with the two shards: both go under `<usb drive>/models/`.
+- `--moe-mirror auto` works with two shards as well: both go under `<usb drive>/models/`.
 - AtomicChat's GGUF carries a text-only chat template. `--chat-template-file nemochonk.jinja` (in the built folder)
   adds tools and thinking.
 - The [nemochonk fork](https://github.com/hojnikb/llama.cpp-bc250-nemochonk) was its testing ground; it is no longer
@@ -364,7 +388,7 @@ cd dist/llama.cpp-bc250
 - **Prompt room (rev 40, default for NemoChonk since rev 41).** Prompts need larger compute buffers than decoding
   (2.8 GiB at 32k with 4096-token batches). They are freed after each prompt, the elastic cache grows into that memory
   while decoding, and gives back what the compute buffers need when they grow again (plus a margin), keeping its most
-  valuable experts. With it NemoChonk also gets a 64k context cap and 4096-token prompt batches. Board: 16–31% less time
+  valuable experts. With it NemoChonk also gets a 64k context cap and layer-major prompts. Board: 16–31% less time
   a token (up to 45% more tok/s). `--moe-prompt-room off` turns it off, `on` turns it on for other models (not measured there).
 - **GPU clock boost.** Flash-Next keeps the GPU busy only about 13% of each token, in short
   bursts between disk reads. [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor)
@@ -468,7 +492,7 @@ git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The fifteen patches:
+The sixteen patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -489,6 +513,7 @@ The fifteen patches:
 14. **rev 41.1:** the memory of layer-major prompts counted once, their read-ahead reworked and off by default.
 15. **rev 41.2:** layer-major prompts by default for NemoChonk, the cache uses all free memory while decoding, the
     read-ahead removed.
+16. **rev 41.3:** NemoChonk's quality preset substitutes half as eagerly with experts under 3.5 bits.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -601,7 +626,7 @@ This project has been built and tested on exactly one board: a BC-250, CachyOS, 
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
 archive of `./fn-rev41.2-test.sh` attached: board results are how defaults get changed around here.
-Rev 41.2 has not been run on the board yet.
+Rev 41.3 is rev 41.2 with one default changed; the setting was measured with rev 41.2.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

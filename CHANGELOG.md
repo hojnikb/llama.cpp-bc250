@@ -5,7 +5,46 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 41.2 — rev 41.1's board results: layer-major prompts by default for NemoChonk; Omko's quants in the test (2026-12-22, not yet tested on the board)
+## rev 41.3 — rev 41.2's board results: Omko's IQ3_XXS recommended, quality adjusted for 3-bit quants (2026-12-22)
+Rev 41.2 board run (fn-rev412-test-20261222-173907, 44 min, kernel 7.4.0, USB copies of both models, ~20% of the reads).
+Smoke 3/3 with both files, no watchdog kills. om3 = Omko's IQ3_XXS (41.4 GB, its MTP head is not loaded), nc = UD-Q4_K_XL:
+
+| row | ms a token | tok/s | KLD | same top token | fixed text, ms a token |
+|---|---|---|---|---|---|
+| nc balanced | 54.0 | 18.5 | 0.182 ± 0.012 | 81.4% | 84.4 |
+| nc quality | 72.4 | 13.8 | 0.077 ± 0.007 | 86.3% | 132.2 |
+| **om3 balanced** | **34.1** | **29.3** | 0.204 ± 0.012 | 79.8% | 53.4 |
+| **om3 quality, route bias 1** | **40.1** | **24.9** | 0.097 ± 0.007 | 85.9% | 73.2 |
+| **om3 quality, route bias 0.5** | **49.9** | **20.0** | **0.067 ± 0.004** | **87.8%** | 97.0 |
+| om3 exact routing | | | 0.032 ± 0.002 | 91.8% | 222.7 |
+
+| long prompts | prompt | decode | cache start / most | lowest MemAvailable |
+|---|---|---|---|---|
+| nc 64k quality, ~9,500 tokens | 163 tok/s | 85.4 ms | 4976 / 7472 MiB | 1026 MiB |
+| om3 64k quality (bias 1), ~9,500 tokens | **196** | **43.8** | 6203 / 8659 | 1035 |
+| nc 128k balanced, ~16,300 tokens | 211 | 62.5 | 3940 / 7108 | 1017 |
+| nc 256k balanced, q4_0 K/V, ~16,300 tokens | 210 | 80.1 (101 and 66) | 2365 / 6477 | 844 |
+
+Findings:
+- **A smaller quant is worth more than estimated**: experts of 2.4 instead of 3.2 MiB, and 3,600 instead of 2,300 of them in
+  the cache.
+- **The cache now fills the free memory** (7.1–7.5 GiB at 64k and 128k, was 5.9–6.0). Replies of 64 tokens after a long
+  prompt are too short to gain from it: 91.5 → 85.4 ms at 64k, the same at 128k.
+- **128k decoding did not go back to rev 41's 20.9 tok/s, and the cache's limit was not the reason.** Before a second prompt
+  layer-major takes 2.6 GiB back from the cache (default order 1.8), so the reply after it misses more.
+- The 844 MiB at 256k was a dip of a few seconds in one prompt, probably the desktop's lock screen starting (252 MiB in
+  the memory report at the end); the next prompt stayed above 1.2 GiB.
+- Q4's short chats were slower than in rev 41 (18.5 and 13.8 against 21.6 and 16.1 tok/s). The first reply missed the same
+  experts in both runs with a slower disk, later replies differ in their text, and quality on the fixed text is unchanged
+  (132.2 ms, as in rev 40).
+
+Changes:
+- **NemoChonk's quality preset uses route bias 0.5 instead of 1 when the experts are under 3.5 bits a weight** (IQ3_XXS:
+  3.15). That keeps its KLD at the level it has with the 4-bit experts. `--moe-route-bias 1` gives the faster 24.9 tok/s.
+- Omko's IQ3_XXS is the recommended file for the board. Its IQ1_M was not tested.
+- README: NemoChonk's current speeds by quant and preset. The explanation for the slower decoding at 128k is corrected.
+
+## rev 41.2 — rev 41.1's board results: layer-major prompts by default for NemoChonk; Omko's quants in the test (2026-12-22, board results in rev 41.3)
 Rev 41.1 board run (fn-rev411-test-20261222-121649, 40 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop session
 running). Smoke 3/3, no watchdog kills.
 

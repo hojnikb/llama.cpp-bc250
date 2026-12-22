@@ -1,7 +1,7 @@
 From 8ac6c2944836e00964748728c24538c71d0874a2 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 10:19:28 +0100
-Subject: [PATCH 06/15] llama, common, server: rev 38 memory fixes from rev
+Subject: [PATCH 06/16] llama, common, server: rev 38 memory fixes from rev
  37's board run and Studio logs
 
 - launcher: layers with head_count_kv 0 have no KV cache (mainline nemochonk has no recurrent_layers key; its KV was

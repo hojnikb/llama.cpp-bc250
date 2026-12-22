@@ -785,7 +785,7 @@ PY
             for i in "${!om_files[@]}"; do
                 model=${om_files[$i]}; t=${om_tags[$i]}
                 smoke_run "$t-smoke"       --nvme-mode on
-                server_run "$t-quality"     --nvme-mode on --moe-preset quality
+                server_run "$t-quality"     --nvme-mode on --moe-preset quality --moe-route-bias 1 # rev 41.3: 0.5 is the default for ~3 bits
                 server_run "$t-quality-b05" --nvme-mode on --moe-preset quality "${b05[@]}"
                 server_run "$t-balanced"    --nvme-mode on --moe-preset balanced
                 long_run   "$t-64k"         --nvme-mode on --moe-preset quality -c 65536
@@ -806,7 +806,7 @@ PY
                 for i in "${!om_files[@]}"; do
                     model=${om_files[$i]}; t=${om_tags[$i]}
                     kld_run "$t-exact"       "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact "${kv[@]}"
-                    kld_run "$t-quality"     "$ncr" --moe-preset quality "${kv[@]}"
+                    kld_run "$t-quality"     "$ncr" --moe-preset quality --moe-route-bias 1 "${kv[@]}"
                     kld_run "$t-quality-b05" "$ncr" --moe-preset quality "${b05[@]}" "${kv[@]}"
                     kld_run "$t-balanced"    "$ncr" --moe-preset balanced "${kv[@]}"
                     klr+=("$t-exact" "$t-quality" "$t-quality-b05" "$t-balanced")

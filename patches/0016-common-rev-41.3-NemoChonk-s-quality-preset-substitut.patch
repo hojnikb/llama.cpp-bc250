@@ -1,0 +1,78 @@
+From 880caff7db740b73608e14aacb74aa515fcce85b Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:34:50 +0100
+Subject: [PATCH 16/16] common: rev 41.3 NemoChonk's quality preset substitutes
+ half as eagerly with ~3-bit experts
+
+Rev 41.2 board, KLD to the exact 4-bit model / tok/s in the server: UD-Q4_K_XL
+quality 0.077 / 13.8; Omko's IQ3_XXS with bias 1 0.097 / 24.9, with bias 0.5
+0.067 / 20.0. Quality uses bias 0.5 when the experts are under 3.5 bits a weight;
+--moe-route-bias overrides it.
+
+Assisted-by: Claude
+---
+ common/arg.cpp       |  3 ++-
+ common/flashnext.cpp | 14 +++++++++++++-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index d7f95fdaa..70812bc31 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2981,7 +2981,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         "flashnext (experimental): substitution cache-aware routing while decoding. Of a token's top 16 router candidates the\n"
+         "ones in the GPU expert cache score log(weight) + B, the others log(weight); the best keep their places, so an uncached\n"
+         "expert is replaced by a cached one whose weight is at least e^-B of its own (B = 1: 37%), which gets its own weight.\n"
+-        "Changes the output (approximate); 0 = off (default: from --moe-preset: balanced and quality 1, fast and quality-exact 0)",
++        "Changes the output (approximate); 0 = off (default: from --moe-preset: balanced and quality 1, fast and\n"
++        "quality-exact 0; NemoChonk: fast 1, quality 0.5 with experts under 3.5 bits)",
+         [](common_params & params, const std::string & value) {
+             params.flashnext.route_bias = std::stof(value);
+         }
+diff --git a/common/flashnext.cpp b/common/flashnext.cpp
+index af90b3dc6..89028216d 100644
+--- a/common/flashnext.cpp
++++ b/common/flashnext.cpp
+@@ -144,10 +144,13 @@ struct gguf_scan {
+     uint32_t    loop_count    = 0;
+     size_t      bytes_total   = 0;
+     size_t      bytes_experts = 0; // routed experts of the main layers
++    size_t      elems_experts = 0; // their weights
+     size_t      bytes_host    = 0; // input embeddings, read from the mapping on the CPU (token_embd, per_layer_token_embd)
+     size_t      bytes_mtp     = 0; // MTP blocks
+     size_t      bytes_mtp_exps = 0; // their routed experts (streamed through the cache when MTP drafting is kept)
+ 
++    double expert_bpw() const { return elems_experts > 0 ? 8.0*bytes_experts/elems_experts : 0.0; }
++
+     // the weights that go to the GPU in NVMe mode
+     size_t dense() const { return bytes_total - bytes_experts - bytes_host - bytes_mtp; }
+ };
+@@ -316,6 +319,8 @@ gguf_scan scan_model(const std::vector<std::string> & paths_in) {
+                 s.bytes_host += sz;
+             } else if (std::regex_search(name, re_exps)) {
+                 s.bytes_experts += sz;
++                const ggml_type t = gguf_get_tensor_type(ctx.get(), i);
++                s.elems_experts += sz/ggml_type_size(t)*ggml_blck_size(t);
+             }
+         }
+     }
+@@ -1057,8 +1062,15 @@ void common_flashnext_apply(common_params & params) {
+     if (fn.cache_aware_rank < 0) {
+         fn.cache_aware_rank = nc_fast ? 3 : pr.cache_aware_rank;
+     }
++    // rev 41.3: with experts of about 3 bits NemoChonk's quality preset substitutes half as eagerly, which keeps its KLD where it
++    // is with the native 4-bit experts. Rev 41.2 board, KLD to the exact 4-bit model on 2 x 512 tokens / tok/s in the server:
++    // 4-bit bias 1 0.077 / 13.8; IQ3_XXS (3.15 bits, 0.032 on its own) bias 1 0.097 / 24.9, bias 0.5 0.067 / 20.0
++    const bool nc_q3 = s.arch == "nemochonk" && strcmp(pr.name, "quality") == 0 && s.expert_bpw() > 0.0 && s.expert_bpw() < 3.5;
+     if (fn.route_bias < 0.0f) {
+-        fn.route_bias = nc_fast ? 1.0f : pr.route_bias;
++        fn.route_bias = nc_fast ? 1.0f : nc_q3 ? 0.5f : pr.route_bias;
++        if (nc_q3) {
++            LOG_INF("flashnext: quality preset with %.2f-bit experts: route bias 0.5 (--moe-route-bias 1 is faster and less exact)\n", s.expert_bpw());
++        }
+     }
+     // nc4: FLASHNEXT_NC_EXACT=1 keeps the router's own experts (the nc1-nc3 behaviour) whatever the preset
+     if (s.arch == "nemochonk") {
+-- 
+2.43.0
+

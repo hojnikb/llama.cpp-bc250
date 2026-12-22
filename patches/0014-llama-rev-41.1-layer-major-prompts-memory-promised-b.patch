@@ -1,7 +1,7 @@
 From cc2114ece65215007df3149e68430f934dea0922 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 11:20:32 +0100
-Subject: [PATCH 14/15] llama: rev 41.1 layer-major prompts: memory promised
+Subject: [PATCH 14/16] llama: rev 41.1 layer-major prompts: memory promised
  but not allocated yet counts as used, read-ahead reworked and off by default
 
 The read-ahead ring and the carried streams were asked for before they were

@@ -1,7 +1,7 @@
 From 926e9b06e1b346f672f620d2c0359df2ea37b815 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 04/15] common, tools: flashnext launcher (NVMe mode, presets)
+Subject: [PATCH 04/16] common, tools: flashnext launcher (NVMe mode, presets)
  and options
 
 NVMe mode decision from the GGUF header, --moe-preset fast|balanced|quality, the flashnext command-line options, llama-fn-dump.

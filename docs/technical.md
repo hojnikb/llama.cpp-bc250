@@ -70,7 +70,7 @@ model Studio launches.
 | `--gpu-boost MHZ` | 2000 in NVMe mode (rev 27); `0` = off | while ubatches run, asks cyan-skillfish-governor for its performance mode at MHZ over D-Bus (needs `dbus.enabled = true`), and gives the clock back 3 s after the last one (`FLASHNEXT_GPU_BOOST_HOLD_MS`). Leaves the governor alone if performance mode is already on, and stays off where the governor does not answer. Rev 26 under the governor: balanced 6.95 / 9.24 / 8.13 tok/s with it, 5.41 / 6.82 / 5.74 without (pinned 2000 MHz: 6.86 / 8.97 / 7.99). Env `LLAMA_ARG_GPU_BOOST` (Unsloth Studio) or `FLASHNEXT_GPU_BOOST` |
 | `--nvme-spec` | off | keeps speculative decoding in NVMe mode (rev 25): `--spec-type draft-mtp` with a GGUF that has an MTP head (Qwen4-35B-A3B; the ISTA-DASLab Flash-Next GGUF has none), `--spec-type ngram-mod`, or a draft model. Without it NVMe mode turns speculative decoding off |
 | `--moe-cache-aware N` | from preset (balanced 3, others 0) | while decoding, an expert after a token's first N that is not in the GPU expert cache is not read from disk; its output is left out. 0 = off |
-| `--moe-route-bias B` | preset: balanced and quality 1 (rev 30), fast and quality-exact 0 | rev 29: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
+| `--moe-route-bias B` | preset: balanced and quality 1 (rev 30), fast and quality-exact 0; NemoChonk: fast 1 (rev 40.1), quality 0.5 with experts under 3.5 bits (rev 41.3) | rev 29: substitution cache-aware routing while decoding. The router's top 16 candidates score log(weight) + B if cached or read ahead, log(weight) otherwise; the best keep their places, so an uncached kept expert gives its place to a cached candidate with at least e^-B of its weight, which gets its own weight. Single-token ubatches only. Env `LLAMA_ARG_MOE_ROUTE_BIAS` or `FLASHNEXT_ROUTE_BIAS`; `FLASHNEXT_ROUTE_CAND` (16) candidates, `FLASHNEXT_ROUTE_RENORM=1` scales the weights back to their sum |
 | `--moe-route-bias-mtp B` | 0 (off) | rev 29: the same in the MTP draft context only (`--nvme-spec --spec-type draft-mtp`); the target verifies the drafts with exact routing, so the output does not change. `FLASHNEXT_ROUTE_BIAS_MTP` |
 | `--moe-route-cap F` | 0 (no cap) | rev 32, experimental: substitution routing displaces at most a share F of a token's kept router weight per layer (the weakest kept experts go first, so it stops at the first pair over the cap). `FLASHNEXT_ROUTE_CAP` |
 | `--moe-route-protect N` | 0 | rev 32, experimental: the router's top N experts are never displaced. `FLASHNEXT_ROUTE_PROTECT`. The exit log counts the pairs stopped by the cap or the protection |
@@ -694,6 +694,17 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 41.3: the quality preset and the quant
+
+The quality preset's KLD has three parts: the quant, dynamic K (4–8 experts at 80% of the router's weight) and the
+substitution of cached experts. With the 4-bit experts the quant adds nothing, dynamic K 0.035 (quality-exact, rev 39) and
+the substitution about 0.04. IQ3_XXS brings 0.032 of its own. The substitution's part grows roughly with the square of the
+displaced router weight, so halving the bias (12.4% → 6.7% displaced) takes off about as much as the quant adds:
+0.097 → 0.067, for 23 ms more expert I/O a token on the fixed text.
+
+The launcher computes the bits per expert weight from the GGUF's tensor types and sizes and applies bias 0.5 under 3.5
+bits, for NemoChonk's quality preset only. `--moe-route-bias` overrides it, `FLASHNEXT_ROUTE_BIAS` as well.
 
 ### Rev 41.2: the cache's limit while decoding, layer-major by default
 
