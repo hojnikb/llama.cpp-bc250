@@ -43,6 +43,8 @@ Changes:
   3.15). That keeps its KLD at the level it has with the 4-bit experts. `--moe-route-bias 1` gives the faster 24.9 tok/s.
 - Omko's IQ3_XXS is the recommended file for the board. Its IQ1_M was not tested.
 - README: NemoChonk's current speeds by quant and preset. The explanation for the slower decoding at 128k is corrected.
+- `scripts/fn-rev41.3-test.sh` (fn-bench.sh rev413, ~45 min, added after the release): four options for Omko's IQ3_XXS that
+  need only flags: read-ahead 3 and 4 and up to 10 experts in quality, bias 0.5 in balanced, the warm start.
 
 ## rev 41.2 — rev 41.1's board results: layer-major prompts by default for NemoChonk; Omko's quants in the test (2026-12-22, board results in rev 41.3)
 Rev 41.1 board run (fn-rev411-test-20261222-121649, 40 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop session

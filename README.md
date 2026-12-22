@@ -529,6 +529,9 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev41.3-test.sh` (fn-bench.sh rev413) tests NemoChonk-Nano with Omko's IQ3_XXS, about 45 minutes: wider read-ahead
+  and more experts in quality, bias 0.5 in balanced, and the warm start, with the KLD of each
+  (`FN_PARTS="quality balanced warm kl"`).
 - `fn-rev41.2-test.sh` (fn-bench.sh rev412) tests NemoChonk-Nano, about 1 hour: the new defaults at 32k to 256k, and
   Omko's IQ3_XXS and IQ1_M against UD-Q4_K_XL when they are downloaded (speed, KLD and top-1;
   `FN_PARTS="speed long omko kl"`).
@@ -625,7 +628,7 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev41.2-test.sh` attached: board results are how defaults get changed around here.
+archive of `./fn-rev41.3-test.sh` attached: board results are how defaults get changed around here.
 Rev 41.3 is rev 41.2 with one default changed; the setting was measured with rev 41.2.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
