@@ -5,7 +5,43 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 41 — rev 40.3's board results: the prompt room by default, layer-major prompts with read-ahead, b13586 (2026-12-22, not yet tested on the board)
+## rev 41.1 — rev 41's board results: layer-major prompts without running out of memory (2026-12-22, not yet tested on the board)
+Rev 41 board run (fn-rev41-test-20261222-100417, 36 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop session
+running). Smoke 3/3. The watchdog killed nine servers, every one with layer-major prompts and read-ahead.
+
+| row | ms a token | prompts | lowest MemAvailable |
+|---|---|---|---|
+| balanced (prompt room, the default) | **46.3** (21.6 tok/s) | | 1048 MiB |
+| balanced without the room | 67.1 (14.9) | | 1608 |
+| quality | **62.1** (16.1) | | 970 |
+| 32k, ~9,500-token prompt (quality) | 96.2 | 93.0 tok/s | 1028 |
+| the same, layer-major without read-ahead | 86.5 | **169.1** | 750 |
+| 128k, ~16,300-token prompt (balanced) | **47.8** (20.9) | 79.5 | 1106 |
+| layer-major with read-ahead (32k, 64k, 128k, 256k, recall, second turn) | | 118 at 64k, 163–165 at 128k and 256k (first prompt only) | killed |
+
+Findings:
+- **Layer-major order is the gain**: +82% on a 9,500-token prompt (56 s instead of 103).
+- **The memory was given out twice.** The cache made room for the read-ahead (1 GiB) and the streams carried between the
+  layers (334 MiB at 9,500 tokens), but neither was in use yet, so Linux still counted it as available when the compute
+  buffers grew a moment later. Without read-ahead only the streams were counted twice, hence 750 MiB.
+- **The read-ahead read twice what it used** (51.5 GiB read, 24.3 used). 12 of NemoChonk's 40 layers have no experts, and
+  at each of them it started the next layer over; and it dropped the experts that only later parts of the prompt use.
+
+Changes:
+- Layer-major prompts: memory promised to the prompt but not allocated yet counts as used; the upload buffer gets its full
+  size at the start. Replayed with the board's figures, the lowest point at 32k, 64k and 128k is 1152 MiB (before what the
+  accounting can't see, ~200 MiB on earlier runs).
+- **The read-ahead is off by default.** `FLASHNEXT_LM_READAHEAD_MIB=1024` turns it on. It no longer starts over at layers
+  without experts, and keeps what it read for the later parts of the prompt until the space is needed.
+- Layer-major prompts stay opt-in (`--moe-layer-major 1`) until the board shows they keep about 900 MiB free.
+- fn-bench.sh rev411 and `scripts/fn-rev41.1-test.sh` (~50 min): the killed rows again, the read-ahead last.
+- The programs find their libraries in their own folder. Before, `./llama-server` only started from inside the folder (Studio
+  was not affected).
+- Sandbox: identical replies for the default order and layer-major with exact routing; the ring stress-tested with random
+  layers, batches and failing reads (143 GB compared, no wrong byte).
+- README: NemoChonk's results by revision.
+
+## rev 41 — rev 40.3's board results: the prompt room by default, layer-major prompts with read-ahead, b13586 (2026-12-22, board results in rev 41.1)
 Rev 40.3 board run (fn-rev403-test-20261221-230440, 95 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop
 session running). Smoke 3/3, no watchdog kills, one CPU split per decode step in every row.
 

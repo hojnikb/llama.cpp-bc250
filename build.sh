@@ -105,6 +105,7 @@ say "configuring ($build)"
 # shellcheck disable=SC2086
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON "${cpu_flags[@]}" \
     -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_UI=OFF \
+    -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
     -DLLAMA_BUILD_NUMBER="${ref#b}" -DLLAMA_BUILD_COMMIT="$(git -C "$src" rev-parse --short "$commit")-bc250" \
     $extra_cmake
 say "building with $jobs jobs (Shaderc, SPIRV-Tools and glslang take a while)"

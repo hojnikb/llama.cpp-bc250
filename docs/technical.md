@@ -77,9 +77,9 @@ model Studio launches.
 | `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped. Board: −3% (rev 32.1), −4.5% with the CPU boost (rev 34) |
 | `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK. Board: balanced −11% ms per token, quality −4.5% |
 | `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST`. Board: the first reply 8.5 → 14.0 tok/s, load +15.5 s (6.6 GiB at 430 MiB/s) |
-| `--moe-prompt-room auto\|on\|off` | auto (rev 41) | free the prompt-only compute buffers after each prompt and let the elastic cache use them while decoding. Auto = on for NemoChonk with the elastic cache on shared memory. Board: 16–25% faster decoding |
-| `FLASHNEXT_LM_READAHEAD_MIB=N` | auto (rev 41) | layer-major read-ahead ring: min(1 GiB, a quarter of the cache), 0 = off. `FLASHNEXT_LM_THREADS` (4) sets its reader threads |
-| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe, nemochonk; NemoChonk with read-ahead since rev 41). `FLASHNEXT_LAYER_MAJOR`. Board (Flash-Next): N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
+| `--moe-prompt-room auto\|on\|off` | auto (rev 41) | free the prompt-only compute buffers after each prompt and let the elastic cache use them while decoding. Auto = on for NemoChonk with the elastic cache on shared memory. Board: 16–31% less time a token |
+| `FLASHNEXT_LM_READAHEAD_MIB=N` | 0 (rev 41.1; rev 41: up to 1024) | layer-major read-ahead ring in MiB, 0 = off, at least 64. Experiment. `FLASHNEXT_LM_THREADS` (4) sets its reader threads |
+| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe, nemochonk since rev 41). `FLASHNEXT_LAYER_MAJOR`. Board (Flash-Next): N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
 | `--moe-mtp auto\|FILE` | off | rev 34 experiment: MTP drafting with an MTP-only GGUF as the draft model, resident on the GPU, sized out of the expert cache; `auto` searches the Hugging Face cache, the model's folder, `~/models` and `<USB drive>/models`. Board (rev 35): slower, 103 vs 66 ms/token balanced and 360 vs 210 quality-exact at 60% / 90% acceptance; leave it off |
 | `FLASHNEXT_AUX=0` | (1) | rev 33/34: the per-layer readbacks one by one, as before (for comparison) |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
@@ -695,6 +695,23 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 41.1: the memory of a layer-major prompt
+
+`make_room(bytes)` shrinks the elastic cache until MemAvailable covers low + step + margin + bytes. That only holds for
+memory that is allocated right after it. Rev 41 asked for the read-ahead ring and the carried streams together, before
+either was touched, and the compute buffers' own calls then found the same memory free. On the board (64k, second prompt):
+1358 MiB asked with 2208 available, 39 ms later 1574 MiB asked with 2304 available, then 666 MiB and the watchdog.
+
+`lm_begin()` now makes room for all of it at once, then
+- allocates the staging buffer at its full size (256 MiB, or the largest layer) and touches the ring;
+- keeps the carried streams in `el_promised`, which `make_room` subtracts from MemAvailable; `lm_carried(n)` takes each
+  stream off as it is allocated, `lm_end()` clears the rest.
+
+**The ring** (`FLASHNEXT_LM_READAHEAD_MIB=N`, 0 by default): `lm_readahead(il)` does nothing when *il* is already being read.
+Items the layer went past stay in the ring as "passed" and give up their slot only when an item of the next layer needs one:
+those that were copied out nearly whole first, then the oldest. Items that were passed before a read started are not
+read. An upload batch holds its items until it is copied.
 
 ### Rev 41: layer-major prompts with read-ahead, the room by default
 

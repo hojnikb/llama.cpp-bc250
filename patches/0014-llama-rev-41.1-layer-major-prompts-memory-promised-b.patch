@@ -1,0 +1,505 @@
+From cc2114ece65215007df3149e68430f934dea0922 Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:20:32 +0100
+Subject: [PATCH 14/14] llama: rev 41.1 layer-major prompts: memory promised
+ but not allocated yet counts as used, read-ahead reworked and off by default
+
+The read-ahead ring and the carried streams were asked for before they were
+touched, so the compute buffers' own give-backs found the same memory free and
+the board ran out of it. lm_begin() makes room once for all of it, allocates the
+staging buffer and touches the ring, and make_room() subtracts what is promised.
+
+The ring no longer starts over at layers without experts, and keeps what it read
+for the later ubatches of the layer until the slot is needed.
+FLASHNEXT_LM_READAHEAD_MIB=N turns it on (0 by default).
+
+Assisted-by: Claude
+---
+ src/llama-context.cpp   |  12 ++-
+ src/llama-moe-cache.cpp | 221 +++++++++++++++++++++++++++++-----------
+ src/llama-moe-cache.h   |   6 +-
+ 3 files changed, 174 insertions(+), 65 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5a7319a4b..023dedb14 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2653,16 +2653,15 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+     } while (mctx->next());
+ 
+     const size_t n_ub = ubs.size();
+-    // rev 41: while the ubatches of one layer compute, the next layer's experts are read ahead (--moe-prompt-room on, or
+-    // FLASHNEXT_LM_READAHEAD_MIB): rev 40.3's prompts waited for the disk 85-90% of the time, with the GPU idle meanwhile.
++    // rev 41, off since rev 41.1: FLASHNEXT_LM_READAHEAD_MIB=N reads the next layer's experts ahead into N MiB while the
++    // ubatches of one layer compute (on the board it read twice what it used and ran out of memory).
+     // The memory for it, and for the carried streams, comes from the expert cache while the prompt runs
+     size_t lm_ahead = 0;
+     if (moe_cache) {
+         const char * e = getenv("FLASHNEXT_LM_READAHEAD_MIB");
+-        lm_ahead = e ? (size_t) std::max(0, atoi(e)) << 20 : moe_cache->lm_readahead_size();
++        lm_ahead = e ? (size_t) std::max(0, atoi(e)) << 20 : 0;
+         const size_t hc = model.arch == LLM_ARCH_QWEN4EXP ? 4 : model.arch == LLM_ARCH_NEMOCHONK ? 3 : 1;
+-        moe_cache->make_room(this, backend_ptrs, lm_ahead + (size_t) n_tokens_all*model.hparams.n_embd*hc*sizeof(float));
+-        moe_cache->lm_begin(lm_ahead);
++        moe_cache->lm_begin(this, backend_ptrs, (size_t) n_tokens_all*model.hparams.n_embd*hc*sizeof(float), lm_ahead);
+     }
+     std::vector<llm_graph_carry> carry(n_ub);
+     const int32_t w = std::max(1, lm_window);
+@@ -2819,6 +2818,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
+                             it.data = it.vec.data();
+                         }
+                         it.size = nb;
++                        if (moe_cache) {
++                            moe_cache->lm_carried(nb);
++                        }
+                     }
+                     ggml_backend_tensor_get(t, it.data, 0, nb);
+                 }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0386e011c..7084a8dde 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -15,6 +15,7 @@
+ #include <chrono>
+ #include <map>
+ #include <condition_variable>
++#include <deque>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -340,8 +341,11 @@ public:
+         uint32_t next     = 0; // chunks claimed
+         uint32_t done     = 0; // chunks read
+         uint32_t inflight = 0; // chunks being read
++        size_t   used     = 0; // bytes copied out
+         bool     failed   = false;
+-        bool     dropped  = false; // not needed (any more)
++        bool     held     = false; // an upload batch needs it now
++        bool     passed   = false; // the layer went past it: kept for its later ubatches until the slot is needed
++        bool     dropped  = false; // gone
+     };
+ 
+     static constexpr size_t chunk = 1024*1024;
+@@ -355,6 +359,9 @@ public:
+         if (buf == nullptr) {
+             return;
+         }
++        // rev 41.1: touched now. Rev 41 left the pages to the first reads, MemAvailable still counted them as free when the
++        // compute buffers grew, and the memory was given out twice
++        memset(buf.get(), 0, this->cap);
+         for (int i = 0; i < std::max(1, n_threads); ++i) {
+             workers.emplace_back([this] { worker(0); });
+         }
+@@ -377,20 +384,38 @@ public:
+ 
+     bool ok() const { return buf != nullptr && !workers.empty(); }
+ 
+-    // drops what is left of the previous layer and starts reading v
++    // starts reading v, the experts of the next layer. What was read of the current layer stays for its later ubatches
++    // until v needs the slots (rev 41.1)
+     void begin(std::vector<item> v) {
+-        clear();
+-        std::lock_guard<std::mutex> lock(m);
+         size_t largest = 4096;
+         for (const item & it : v) {
+             largest = std::max(largest, it.span);
+         }
+-        slot_size = GGML_PAD(largest, 4096);
+-        n_slots   = (int) (cap/slot_size);
+-        items     = std::move(v);
+-        free_slots.clear();
+-        for (int i = n_slots - 1; i >= 0; --i) {
+-            free_slots.push_back(i);
++        largest = GGML_PAD(largest, 4096);
++        const bool resize = largest > slot_size || n_slots == 0;
++        if (resize) {
++            clear();
++        }
++        std::lock_guard<std::mutex> lock(m);
++        if (resize) {
++            slot_size = largest;
++            n_slots   = (int) (cap/slot_size);
++            free_slots.clear();
++            for (int i = n_slots - 1; i >= 0; --i) {
++                free_slots.push_back(i);
++            }
++        }
++        for (size_t i = i_prev; i < items.size(); ++i) {
++            if (i < i_cur || items[i].slot < 0) {
++                drop_locked(items[i]);
++            } else {
++                items[i].passed = true;
++            }
++        }
++        i_prev = i_cur;
++        i_cur  = items.size();
++        for (item & it : v) {
++            items.push_back(it);
+         }
+         cv.notify_all();
+     }
+@@ -399,64 +424,79 @@ public:
+     void clear() {
+         std::unique_lock<std::mutex> lock(m);
+         for (item & it : items) {
+-            it.dropped = true;
++            drop_locked(it);
+         }
+         cv_done.wait(lock, [&] { return n_reading == 0; });
+         items.clear();
++        i_prev = i_cur = 0;
+     }
+ 
+-    // the item that holds the file range, -1 if none. items only changes in begin()/clear(), on the caller's thread
+-    int find(int fd, size_t foff, size_t span) const {
+-        for (size_t i = 0; i < items.size(); ++i) {
++    // the item that holds the file range, -1 if none. items only grows and shrinks in begin()/clear(), on the caller's thread
++    int find(int fd, size_t foff, size_t span) {
++        std::lock_guard<std::mutex> lock(m);
++        for (size_t i = i_prev; i < items.size(); ++i) {
+             const item & it = items[i];
+-            if (it.fd == fd && it.foff <= foff && foff + span <= it.foff + it.span) {
++            if (!it.dropped && it.fd == fd && it.foff <= foff && foff + span <= it.foff + it.span) {
+                 return (int) i;
+             }
+         }
+         return -1;
+     }
+ 
+-    size_t offset_in(int i, size_t foff) const { return foff - items[i].foff; }
+-
+-    // an upload batch is about to wait for these items (ascending): the earlier ones are not needed any more, and the
+-    // batch may not wait for more items than there are slots, as it frees them only at its end
++    // an upload batch is about to wait for these items (ascending). The batch may not wait for more items than there are
++    // slots, as it lets go of them only at its end. The items before them: not started = not read any more, else kept
++    // until their slot is needed
+     void take(const std::vector<int> & idx) {
+         if (idx.empty()) {
+             return;
+         }
+         std::lock_guard<std::mutex> lock(m);
+         size_t j = 0;
+-        for (int i = 0; i <= idx.back(); ++i) {
++        for (int i = (int) i_prev; i <= idx.back(); ++i) {
++            item & it = items[i];
+             if (j < idx.size() && idx[j] == i) {
+                 if ((int) j++ >= n_slots) {
+-                    drop_locked(items[i]);
++                    drop_locked(it);
++                } else if (!it.dropped) {
++                    it.held = true;
+                 }
+-                continue;
++            } else if (it.slot < 0) {
++                drop_locked(it);
++            } else {
++                it.passed = true;
+             }
+-            drop_locked(items[i]);
+         }
+         cv.notify_all();
+         cv_done.notify_all();
+     }
+ 
+-    // the data of item i once it is read, nullptr if it was not (the caller reads it itself)
+-    const uint8_t * wait(int i, int64_t & waited_us) {
++    // the data at file offset foff of item i once the item is read, nullptr if it was not (the caller reads it itself)
++    const uint8_t * wait(int i, size_t foff, size_t n, int64_t & waited_us) {
+         std::unique_lock<std::mutex> lock(m);
+-        const item & it = items[i];
++        item & it = items[i];
+         auto ready = [&] { return it.dropped || (it.failed && it.inflight == 0) || it.done == n_chunks(it); };
+         if (!ready()) {
+             const int64_t t0 = ggml_time_us();
+             cv_done.wait(lock, ready);
+             waited_us += ggml_time_us() - t0;
+         }
+-        return !it.dropped && it.done == n_chunks(it) ? buf.get() + (size_t) it.slot*slot_size : nullptr;
++        if (it.dropped || it.done != n_chunks(it)) {
++            return nullptr;
++        }
++        it.used += n;
++        return buf.get() + (size_t) it.slot*slot_size + (foff - it.foff);
+     }
+ 
+-    // the batch is copied out: its slots are free again
++    // the batch is copied out. Its items may hold experts that only later ubatches use, so they stay while there is room
+     void release(const std::vector<int> & idx) {
+         std::lock_guard<std::mutex> lock(m);
+         for (int i : idx) {
+-            drop_locked(items[i]);
++            items[i].held = false;
++            if (items[i].failed) {
++                drop_locked(items[i]);
++            } else {
++                items[i].passed = true;
++            }
+         }
+         cv.notify_all();
+     }
+@@ -474,27 +514,50 @@ private:
+         }
+     }
+ 
+-    bool pick(int role, size_t & ii, uint32_t & ic) {
++    // frees the slot of an item the layer went past: one that was copied out nearly whole first, then the oldest
++    bool evict_locked() {
++        item * oldest = nullptr;
++        for (size_t i = i_prev; i < items.size(); ++i) {
++            item & it = items[i];
++            if (it.dropped || it.held || !it.passed || it.slot < 0 || it.inflight > 0) {
++                continue;
++            }
++            if (it.used + it.span/8 >= it.span) {
++                drop_locked(it);
++                return true;
++            }
++            if (oldest == nullptr) {
++                oldest = &it;
++            }
++        }
++        if (oldest == nullptr) {
++            return false;
++        }
++        drop_locked(*oldest);
++        return true;
++    }
++
++    bool pick(int role, item * & res, uint32_t & ic) {
+         if (role == 1 && mc.off && mc.off->load(std::memory_order_relaxed)) {
+             return false;
+         }
+-        for (size_t i = 0; i < items.size(); ++i) {
++        for (size_t i = i_prev; i < items.size(); ++i) {
+             item & it = items[i];
+             if (it.dropped || it.failed || it.next >= n_chunks(it)) {
+                 continue;
+             }
+             if (it.slot < 0) {
+-                if (free_slots.empty()) {
+-                    return false; // the slots go to the items in order
++                if (free_slots.empty() && !evict_locked()) {
++                    return false; // the slots go to the items in order, or a batch could wait for one that never gets a slot
+                 }
+                 it.slot = free_slots.back();
+                 free_slots.pop_back();
+             }
+             if (role == 1 && it.fd_m < 0) {
+-                continue;
++                continue; // not on the other drive: the main drive's threads read it
+             }
+-            ii = i;
+-            ic = it.next++;
++            res = &it;
++            ic  = it.next++;
+             return true;
+         }
+         return false;
+@@ -502,21 +565,21 @@ private:
+ 
+     void worker(int role) {
+         for (;;) {
+-            size_t   i = 0;
+-            uint32_t c = 0;
++            item   * pi = nullptr;
++            uint32_t c  = 0;
+             uint8_t * dst = nullptr;
+             {
+                 std::unique_lock<std::mutex> lock(m);
+-                cv.wait(lock, [&] { return stop || pick(role, i, c); });
++                cv.wait(lock, [&] { return stop || pick(role, pi, c); });
+                 if (stop) {
+                     return;
+                 }
+-                items[i].inflight++;
++                pi->inflight++;
+                 n_reading++;
+-                dst = buf.get() + (size_t) items[i].slot*slot_size + (size_t) c*chunk;
++                dst = buf.get() + (size_t) pi->slot*slot_size + (size_t) c*chunk;
+             }
+-            // items is only replaced by clear(), which waits for n_reading == 0
+-            item & it = items[i];
++            // a deque: begin() appends without moving the items, clear() waits for n_reading == 0
++            item & it = *pi;
+             const size_t off = (size_t) c*chunk;
+             const size_t n   = std::min(chunk, it.span - off);
+             bool ok = false;
+@@ -553,7 +616,9 @@ private:
+     const size_t cap;
+     fn_prefetcher::mirror_ctl mc;
+     std::unique_ptr<uint8_t, decltype(&free)> buf{nullptr, &free};
+-    std::vector<item> items;
++    std::deque<item>  items;
++    size_t i_prev = 0; // the current layer's first item (kept for its later ubatches)
++    size_t i_cur  = 0; // the first item of the layer read ahead
+     std::vector<int>  free_slots;
+     size_t slot_size = 4096;
+     int    n_slots   = 0;
+@@ -1518,6 +1583,7 @@ struct llama_moe_cache::impl {
+     // rev 41: layer-major prompts read the next layer ahead (lm_begin .. lm_end)
+     std::unique_ptr<fn_layer_reader> lr;
+     std::atomic<int64_t> lr_wait_us{0};
++    int32_t lr_il = -1; // rev 41.1: the layer read ahead last
+     std::atomic<size_t> lr_taken{0};
+     // an item covers at most this many consecutive experts of a tensor, and the uploads are cut at the same experts
+     static int64_t lr_group(size_t expert_size) { return std::max<int64_t>(1, (int64_t) ((16u << 20)/std::max<size_t>(1, expert_size))); }
+@@ -1682,12 +1748,12 @@ struct llama_moe_cache::impl {
+         uint8_t * staging = b.staging;
+         if (u.lr >= 0) {
+             int64_t waited = 0;
+-            const uint8_t * d = lr->wait(u.lr, waited);
++            const uint8_t * d = lr->wait(u.lr, u.foff + b.jobs[j][1], b.jobs[j][2], waited);
+             if (waited > 0) {
+                 lr_wait_us.fetch_add(waited);
+             }
+             if (d != nullptr) {
+-                memcpy(staging + u.pos + b.jobs[j][1], d + lr->offset_in(u.lr, u.foff) + b.jobs[j][1], b.jobs[j][2]);
++                memcpy(staging + u.pos + b.jobs[j][1], d, b.jobs[j][2]);
+                 lr_taken.fetch_add(b.jobs[j][2], std::memory_order_relaxed);
+                 return;
+             }
+@@ -2080,11 +2146,42 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
+-    // rev 41: layer-major prompts. lm_begin() takes the memory of the read-ahead (cap bytes), lm_end() frees it
+-    void lm_begin(size_t cap) {
++    // rev 41: layer-major prompts. lm_begin() takes the memory of the prompt: carried bytes of streams between the layers,
++    // which the caller allocates as it goes and reports with lm_carried(), the staging buffer at its full size, and cap
++    // bytes to read ahead (0 = none). lm_end() ends the prompt and frees the read-ahead.
++    // rev 41.1: what is promised but not allocated yet is still in MemAvailable, so make_room() counts it as used
++    void lm_begin(const void * who, const std::vector<ggml_backend_t> & backends, size_t carried, size_t cap) {
+         lr_wait_us = 0;
+         lr_taken   = 0;
++        lr_il      = -1;
+         if (cap < ((size_t) 64 << 20) || io_mode != 2 || io_failed.load() || io_threads < 0) {
++            cap = 0;
++        }
++        size_t staging = 0; // what a layer uploads at once, 256 MiB at most
++        for (const layer & l : layers) {
++            size_t n = 0;
++            for (const ggml_tensor * w : l.experts) {
++                n += ggml_nbytes(w);
++            }
++            staging = std::max(staging, n);
++        }
++        staging = io_threads < 0 ? 0 : std::min(staging, (size_t) 256 << 20);
++        size_t staging_new = 0;
++        for (const device & d : devices) {
++            staging_new += d.staging_failed || d.staging_size >= staging ? 0 : staging - d.staging_size;
++        }
++        make_room(who, backends, carried + staging_new + cap);
++        el_promised = carried;
++        if (staging_new > 0) {
++            for (device & d : devices) {
++                if (d.staging_busy && d.staging_backend) {
++                    ggml_backend_synchronize(d.staging_backend);
++                    d.staging_busy = false;
++                }
++                get_staging(d, staging);
++            }
++        }
++        if (cap == 0) {
+             return;
+         }
+         const char * env_t = getenv("FLASHNEXT_LM_THREADS");
+@@ -2095,7 +2192,13 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
++    // the caller allocated n of the carried bytes
++    void lm_carried(size_t n) {
++        el_promised -= std::min(el_promised, n);
++    }
++
+     void lm_end(size_t & read, size_t & taken, double & wait_ms) {
++        el_promised = 0;
+         read = taken = 0;
+         wait_ms = 0.0;
+         if (lr) {
+@@ -2112,6 +2215,9 @@ struct llama_moe_cache::impl {
+         if (!lr || io_failed.load() || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+             return false;
+         }
++        if (il == lr_il) {
++            return true; // rev 41.1: a layer without experts before it asked again (rev 41 started over, 12 times a prompt)
++        }
+         const layer & l = layers[il];
+         const group & g = groups[l.ig];
+         const int32_t * slots = g.lru.slot_map[il];
+@@ -2158,6 +2264,7 @@ struct llama_moe_cache::impl {
+             return false;
+         }
+         lr->begin(std::move(v));
++        lr_il = il;
+         return true;
+     }
+ 
+@@ -3043,6 +3150,7 @@ struct llama_moe_cache::impl {
+     size_t (*el_spare)(ggml_backend_buffer_t, size_t) = nullptr;                                  // rev 40.2
+     bool   (*el_copy)(ggml_backend_buffer_t, size_t, const size_t *, const size_t *, size_t) = nullptr; // rev 40.2
+     size_t el_margin    = 256u << 20; // rev 40.3: kept free beyond the compute buffers' own growth while a prompt runs
++    size_t el_promised   = 0;         // rev 41.1: memory a layer-major prompt will still allocate (the context's thread)
+     size_t el_prompt_low = SIZE_MAX;  // rev 40.3: lowest MemAvailable during the current prompt
+     size_t el_n_compact = 0;     // rev 40.2: experts moved out of slots a shrink retires
+     size_t el_n_room    = 0;     // rev 40.2: shrinks for compute buffers that were about to grow
+@@ -3548,7 +3656,10 @@ struct llama_moe_cache::impl {
+         }
+         el_drop_spares(); // memory allocated ahead for growing comes back first
+         std::lock_guard<std::mutex> lk(el_mutex);
+-        const size_t avail = el_mem_available();
++        size_t avail = el_mem_available();
++        if (avail != SIZE_MAX) {
++            avail -= std::min(avail, el_promised); // rev 41.1: promised to the prompt, not allocated yet
++        }
+         // rev 40.3: and a margin. Rev 40.2 kept exactly low + step free after the buffers grew, and long prompts still
+         // went ~200 MiB lower (Vulkan's own scratch, context checkpoints) until the board's watchdog killed them
+         const size_t want  = el.low + el_step + bytes + el_margin;
+@@ -4260,8 +4371,8 @@ bool llama_moe_cache::begin_compute(const void * who, const std::vector<ggml_bac
+     return pimpl->begin_compute(who, backends, n_tokens, n_ubatch);
+ }
+ 
+-void llama_moe_cache::lm_begin(size_t cap) {
+-    pimpl->lm_begin(cap);
++void llama_moe_cache::lm_begin(const void * who, const std::vector<ggml_backend_t> & backends, size_t carried, size_t cap) {
++    pimpl->lm_begin(who, backends, carried, cap);
+ }
+ 
+ void llama_moe_cache::lm_end(size_t & read, size_t & taken, double & wait_ms) {
+@@ -4272,12 +4383,8 @@ bool llama_moe_cache::lm_readahead(int32_t il) {
+     return pimpl->lm_readahead(il);
+ }
+ 
+-size_t llama_moe_cache::lm_readahead_size() const {
+-    if (!pimpl->elastic || pimpl->el.room_cap == 0) {
+-        return 0;
+-    }
+-    std::lock_guard<std::mutex> lk(pimpl->el_mutex);
+-    return std::min((size_t) 1024 << 20, pimpl->el_cur/4);
++void llama_moe_cache::lm_carried(size_t n) {
++    pimpl->lm_carried(n);
+ }
+ 
+ void llama_moe_cache::set_prompt_room(size_t bytes) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 993b05e6b..a2c59514e 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -73,11 +73,11 @@ public:
+     bool begin_compute(const void * who, const std::vector<ggml_backend_t> & backends, int64_t n_tokens = -1, int64_t n_ubatch = -1);
+     // rev 40: compute buffer bytes a full prompt ubatch needs beyond a decode ubatch (measured by the context)
+     void set_prompt_room(size_t bytes);
+-    // the memory it takes: up to 1 GiB, a quarter of the elastic cache at most, 0 without the prompt room
+-    size_t lm_readahead_size() const;
+     // rev 41: layer-major prompts: between lm_begin() and lm_end(), lm_readahead(il) reads the experts of layer il that the
+     // cache does not hold into up to cap bytes of host memory while the current layer computes (false if there are none)
+-    void lm_begin(size_t cap);
++    // rev 41.1: carried: bytes of the streams between the layers; lm_carried(n) once n of them are allocated
++    void lm_begin(const void * who, const std::vector<ggml_backend_t> & backends, size_t carried, size_t cap);
++    void lm_carried(size_t n);
+     bool lm_readahead(int32_t il);
+     void lm_end(size_t & read, size_t & taken, double & wait_ms);
+     // rev 40.2: the compute buffers of `who` are about to grow by bytes: give back what MemAvailable lacks for them
+-- 
+2.43.0
+

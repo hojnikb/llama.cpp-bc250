@@ -1,7 +1,7 @@
 From 171ca2acd18dbe9a43ebe6a2ff22a6dc387248cf Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:48:26 +0100
-Subject: [PATCH 08/13] common, llama: rev 39 read-ahead in every NemoChonk
+Subject: [PATCH 08/14] common, llama: rev 39 read-ahead in every NemoChonk
  preset, top-p in three passes
 
 - launcher: NemoChonk gets read-ahead 2 in the presets that have none (quality,
