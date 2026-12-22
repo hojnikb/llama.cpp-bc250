@@ -1,7 +1,7 @@
 From 105f55c03861cf35ceaf97247a9fa0ed1bc9d29a Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 00:46:56 +0100
-Subject: [PATCH 01/14] llama: revert the prefill-scratch MoE cache (upstream
+Subject: [PATCH 01/15] llama: revert the prefill-scratch MoE cache (upstream
  #33473) for the flashnext expert cache
 
 Upstream b13358 reuses the prefill compute buffers as extra MoE cache during decode

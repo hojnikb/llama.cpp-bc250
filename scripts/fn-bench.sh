@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev412 MODEL.gguf        # rev 41.2: NemoChonk-Nano: the new defaults, Omko's IQ3_XXS / IQ1_M against Q4 (~1 h)
 #   ./fn-bench.sh rev411 MODEL.gguf        # rev 41.1: NemoChonk-Nano only: the layer-major rows rev 41 ran out of memory in (~50 min)
 #   ./fn-bench.sh rev41 MODEL.gguf         # rev 41: NemoChonk-Nano only: layer-major prompts with read-ahead, q4_0 K/V, 256k (~2.5 h)
 #   ./fn-bench.sh rev403 MODEL.gguf        # rev 40.3: NemoChonk-Nano only: room margins, 64k and 4096-token prompts with the room, indexer chunks, second turns (~2.5 h)
@@ -29,7 +30,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev412 | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -582,7 +583,7 @@ rev32)
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
-rev41 | rev411)
+rev41 | rev411 | rev412)
     # rev 41: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2.5 h), with the USB copy when there is one.
     # The prompt room is the default now. Layer-major prompts (--moe-layer-major 1) take a prompt of up to 16384 tokens in
     # one pass over the experts and read the next layer while the current one computes.
@@ -605,8 +606,17 @@ rev41 | rev411)
     echo "# GPU governor: $(fn_gov_status)"
     echo "# CPU governor: $(fn_cpu_gov_info)"
     trap 'restore_gov; on_exit' EXIT
+    # rev 41.2 (~1 h with one Omko file, ~1 h 20 min with both): layer-major prompts are NemoChonk's default and the cache
+    # may use all the memory that is free while decoding; Omko's smaller quants against UD-Q4_K_XL.
+    # Parts (FN_PARTS, default "speed long omko kl"):
+    #   speed: smoke; balanced and quality with the new defaults
+    #   long:  64k (quality), 128k (balanced), 256k (balanced, q4_0 K/V)
+    #   omko:  each Omko file found (FN_OMKO=FILE[:FILE], else *OM-IQ3_XXS*, *OM-IQ1_M* in the HF cache and ~/models): smoke,
+    #          quality, quality with route bias 0.5, balanced, a ~9,500-token prompt at 64k
+    #   kl:    KLD and top-1 of all of them against Q4 with the router's own experts, on the same text
     r411=0; [ "$mode" = rev411 ] && r411=1
-    if [ $r411 = 1 ]; then parts=" ${FN_PARTS:-long kv chat ahead} "; else parts=" ${FN_PARTS:-speed long kv chat} "; fi
+    if [ "$mode" = rev412 ]; then parts=" ${FN_PARTS:-speed long omko kl} "
+    elif [ $r411 = 1 ]; then parts=" ${FN_PARTS:-long kv chat ahead} "; else parts=" ${FN_PARTS:-speed long kv chat} "; fi
     part() { [[ $parts == *" $1 "* ]]; }
     nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
     [ -n "$nc" ] || nc=$(fn_find_model '*NemoChonk*Nano*.gguf')
@@ -720,7 +730,126 @@ PY
         gov_unpin
     }
     lm=(--nvme-mode on --moe-layer-major 1)
-    if [ $r411 = 1 ]; then
+    if [ "$mode" = rev412 ]; then
+        q4_model=$nc
+        long_run() { FN_BENCH_RUNS=${FN_LONG_RUNS:-2} FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 server_run "$@"; }
+        k128_run() { FN_BENCH_RUNS=${FN_LONG_RUNS:-2} FN_REQ_TIMEOUT_S=${FN_128K_TIMEOUT_S:-1800} \
+                     FN_PROMPT_SENTENCES=${FN_128K_SENTENCES:-1300} n_gen=64 server_run "$@"; }
+        b05=(--moe-route-bias 0.5)
+        rows=(); klr=()
+        # Omko's files: label prefix om3 / om1
+        om_files=(); om_tags=()
+        if [ -n "${FN_OMKO:-}" ]; then
+            IFS=: read -r -a om_files <<< "$FN_OMKO"
+        else
+            for q in IQ3_XXS IQ1_M; do
+                f=$(fn_find_model "*NemoChonk*Nano*OM-$q*.gguf")
+                [ -n "$f" ] && om_files+=("$f")
+            done
+        fi
+        om_no_usb=0
+        for f in "${om_files[@]}"; do
+            [ -f "$f" ] || { echo "# FN_OMKO: no such file: $f"; exit 1; }
+            case "$f" in *IQ3_XXS*) t=om3 ;; *IQ1_M*) t=om1 ;; *) t=om$(( ${#om_tags[@]} + 1 ))x ;; esac
+            om_tags+=("$t")
+            model=$f; u=$(find_usb_copy); model=$q4_model
+            echo "# $t: $f ($(( $(stat -L -c %s "$f") / 1000000 )) MB)${u:+, copy on the USB drive}"
+            if [ -z "$u" ] && [ -n "$nc_usb" ]; then
+                om_no_usb=1
+                echo "#   no copy of it in <USB drive>/models, so Q4 is also measured without its copy (the -nousb rows): compare with those"
+            fi
+        done
+        if [ ${#om_files[@]} = 0 ] && { part omko || part kl; }; then
+            echo "# no Omko file found, its rows are skipped. To get them (41.4 and 25.4 GB):"
+            echo "#   hf download omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ3_XXS-41.4GB.gguf"
+            echo "#   hf download omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ1_M-25.4GB.gguf"
+        fi
+        if part speed; then
+            smoke_run "nc-smoke" --nvme-mode on
+            server_run "nc-balanced" --nvme-mode on --moe-preset balanced
+            server_run "nc-quality"  --nvme-mode on --moe-preset quality
+            rows+=(nc-balanced nc-quality)
+        fi
+        if part long; then
+            long_run "nc-64k"   --nvme-mode on --moe-preset quality -c 65536
+            k128_run "nc-128k"  --nvme-mode on --moe-preset balanced -c 131072
+            k128_run "nc-256k"  --nvme-mode on --moe-preset balanced -c 262144 -ctk q4_0 -ctv q4_0
+            rows+=(nc-64k nc-128k nc-256k)
+        fi
+        if part omko && [ ${#om_files[@]} -gt 0 ]; then
+            if [ $om_no_usb = 1 ]; then
+                server_run "nc-balanced-nousb" --nvme-mode on --moe-preset balanced --moe-mirror off
+                server_run "nc-quality-nousb"  --nvme-mode on --moe-preset quality --moe-mirror off
+                rows+=(nc-balanced-nousb nc-quality-nousb)
+            fi
+            for i in "${!om_files[@]}"; do
+                model=${om_files[$i]}; t=${om_tags[$i]}
+                smoke_run "$t-smoke"       --nvme-mode on
+                server_run "$t-quality"     --nvme-mode on --moe-preset quality
+                server_run "$t-quality-b05" --nvme-mode on --moe-preset quality "${b05[@]}"
+                server_run "$t-balanced"    --nvme-mode on --moe-preset balanced
+                long_run   "$t-64k"         --nvme-mode on --moe-preset quality -c 65536
+                rows+=("$t-quality" "$t-quality-b05" "$t-balanced" "$t-64k")
+            done
+            model=$q4_model
+        fi
+        if part kl && [ -x "$here/llama-perplexity" ]; then
+            echo "# KLD against Q4 with the router's own experts, 2 x 512 tokens one at a time, the same text for every file"
+            kl_base="$out.kld-nc-ref.bin"
+            ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+            kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+            if [ -s "$kl_base" ]; then
+                kv=(-b 512 --kl-divergence-base "$kl_base" --kl-divergence)
+                kld_run nc-quality  "$ncr" --moe-preset quality  "${kv[@]}"
+                kld_run nc-balanced "$ncr" --moe-preset balanced "${kv[@]}"
+                klr+=(nc-quality nc-balanced)
+                for i in "${!om_files[@]}"; do
+                    model=${om_files[$i]}; t=${om_tags[$i]}
+                    kld_run "$t-exact"       "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact "${kv[@]}"
+                    kld_run "$t-quality"     "$ncr" --moe-preset quality "${kv[@]}"
+                    kld_run "$t-quality-b05" "$ncr" --moe-preset quality "${b05[@]}" "${kv[@]}"
+                    kld_run "$t-balanced"    "$ncr" --moe-preset balanced "${kv[@]}"
+                    klr+=("$t-exact" "$t-quality" "$t-quality-b05" "$t-balanced")
+                done
+                model=$q4_model
+                echo "    (rev 39/40 board: quality 0.073, balanced 0.193-0.201; estimates: om3 quality ~0.09, om3 quality-b05 ~0.07)"
+                kld_table "${klr[@]}" || true
+                kld_speed nc-ref "${klr[@]}"
+            fi
+            rm -f "$kl_base"
+        fi
+        if [ ${#rows[@]} -gt 0 ]; then
+            for l in "${rows[@]}"; do mode_line "$l"; done
+            lm_lines "${rows[@]}"
+            echo "# summary (before: rev 41 balanced 46.3 ms, quality 62.1; rev 41.1 64k 91.5 ms, cache 6000; 128k 62.0, 5930; 256k 65.7, 4622)"
+            rev32_summary "${rows[@]}" || true
+            room_summary "${rows[@]}" || true
+        fi
+        # one line per file and preset: how close, how fast
+        python3 - "$out" <<'PY' || true
+import re, sys, os, glob
+out = sys.argv[1]
+sp = {}
+for line in open(out, errors="replace"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) >= 6 and f[1] in ("1", "2", "3"):
+        try: sp.setdefault(f[0], []).append(float(f[4]))
+        except ValueError: pass
+kl = {}
+for p in glob.glob(out + ".kld-*.log"):
+    t = open(p, errors="replace").read()
+    a = re.findall(r"Mean\s+KLD:\s+([-\d.]+)", t); b = re.findall(r"Same top p:\s+([\d.]+)", t)
+    if a: kl[p.rsplit(".kld-", 1)[1][:-4]] = (float(a[-1]), float(b[-1]) if b else 0.0)
+names = [n for n in dict.fromkeys(list(sp) + list(kl)) if re.search(r"-(balanced|quality|exact)", n)]
+if kl and names:
+    print("# quality against speed (nc = UD-Q4_K_XL, om3 = Omko IQ3_XXS, om1 = Omko IQ1_M)")
+    print("    %-22s %8s %7s %8s" % ("row", "KLD", "top-1", "tok/s"))
+    for n in names:
+        k = kl.get(n) or kl.get(n.replace("-nousb", ""))
+        v = sp.get(n)
+        print("    %-22s %8s %7s %8s" % (n, "%.3f" % k[0] if k else "-", "%.1f%%" % k[1] if k else "-", "%.1f" % (sum(v)/len(v)) if v else "-"))
+PY
+    elif [ $r411 = 1 ]; then
         s128=${FN_128K_SENTENCES:-1300}
         lr=${FN_LONG_RUNS:-2}
         q4=(-ctk q4_0 -ctv q4_0)
@@ -835,7 +964,7 @@ PY
         room_summary nc-chat-lm || true
     fi
     fi # rev 41
-    if part kl && [ -x "$here/llama-perplexity" ]; then
+    if [ "$mode" != rev412 ] && part kl && [ -x "$here/llama-perplexity" ]; then
         echo "# KL divergence of q4_0 K/V against q8_0 (the router's own experts in both), 2 x 512 tokens, one at a time"
         kl_base="$out.kld-nc-ref.bin"
         ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}

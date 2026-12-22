@@ -78,8 +78,7 @@ model Studio launches.
 | `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK. Board: balanced −11% ms per token, quality −4.5% |
 | `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST`. Board: the first reply 8.5 → 14.0 tok/s, load +15.5 s (6.6 GiB at 430 MiB/s) |
 | `--moe-prompt-room auto\|on\|off` | auto (rev 41) | free the prompt-only compute buffers after each prompt and let the elastic cache use them while decoding. Auto = on for NemoChonk with the elastic cache on shared memory. Board: 16–31% less time a token |
-| `FLASHNEXT_LM_READAHEAD_MIB=N` | 0 (rev 41.1; rev 41: up to 1024) | layer-major read-ahead ring in MiB, 0 = off, at least 64. Experiment. `FLASHNEXT_LM_THREADS` (4) sets its reader threads |
-| `--moe-layer-major N` | 0 (off) | rev 34 experiment: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe, nemochonk since rev 41). `FLASHNEXT_LAYER_MAJOR`. Board (Flash-Next): N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
+| `--moe-layer-major N` | auto (rev 41.2): 1 for NemoChonk with the prompt room, else 0 | rev 34: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe, nemochonk since rev 41). `FLASHNEXT_LAYER_MAJOR`. Board (Flash-Next): N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
 | `--moe-mtp auto\|FILE` | off | rev 34 experiment: MTP drafting with an MTP-only GGUF as the draft model, resident on the GPU, sized out of the expert cache; `auto` searches the Hugging Face cache, the model's folder, `~/models` and `<USB drive>/models`. Board (rev 35): slower, 103 vs 66 ms/token balanced and 360 vs 210 quality-exact at 60% / 90% acceptance; leave it off |
 | `FLASHNEXT_AUX=0` | (1) | rev 33/34: the per-layer readbacks one by one, as before (for comparison) |
 | `--moe-io-threads N` | 0 (auto) | threads that read missed experts into pinned memory. `-1` = upstream's direct uploads (for A/B tests) |
@@ -90,7 +89,7 @@ model Studio launches.
 | `--moe-vision on\|off` | on (rev 36) | `off` drops the vision projector (`--mmproj`) at argument time, so its ~1.1 GiB (Flash-Next) goes to the expert cache. `LLAMA_ARG_MOE_VISION`. With it on, the projector's file size + 288 MiB is counted in the memory sizing |
 | `FLASHNEXT_CTX_CHECKPOINTS=N` | 2 (rev 36) | context checkpoints on shared memory. Rev 36 lowers a given `--ctx-checkpoints` (Studio passes 9) to 2 in both modes |
 | `FLASHNEXT_LM_SKIP=0` | (1) | layer-major: copy every used expert in each window graph instead of skipping those the copy already holds (a check) |
-| `--nvme-ubatch N` | 2048; NemoChonk with the prompt room 4096 up to 64k (rev 41: 2048 if the cache would start under 2 GiB), with layer-major 1024 above 32k (rev 32: also quality and quality-exact; 1024 there with an F16 KV above 32k) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Until rev 31 quality kept 1024 for its 64k F16 KV cache; the q8_0 KV (rev 30) frees ~800 MiB there. Above 2048 × 32k tokens the memory reserve grows by the F16 attention mask (rev 32) |
+| `--nvme-ubatch N` | 2048; NemoChonk 1024 above 32k (layer-major); without layer-major 4096 up to 64k (rev 41: 2048 if the cache would start under 2 GiB) (rev 32: also quality and quality-exact; 1024 there with an F16 KV above 32k) | prompt batch in NVMe mode (Studio's `-ub` is ignored there). ≤ 32 goes through the expert cache; larger batches read each used expert once per batch. Measured on ~1400-token prompts with O_DIRECT: 67–69 tok/s at 2048, 47–48 at 1024 (mapping: 36–37 at 1024, 25–26 at 512, 7–13 at 128). Until rev 31 quality kept 1024 for its 64k F16 KV cache; the q8_0 KV (rev 30) frees ~800 MiB there. Above 2048 × 32k tokens the memory reserve grows by the F16 attention mask (rev 32) |
 | `--moe-io-mode mmap\|pread\|direct` | direct in NVMe mode | how missed experts are read: `O_DIRECT` through a bounce buffer (default since rev 6: measured 730 MiB/s vs 537 for the mapping, +12% decode and +30–45% prompt; bypasses the page cache, which on the BC-250 shares the same 16 GB with the GPU), copied from the mapped file, or `pread` (466 MiB/s). If a direct read fails, that read falls back to the mapping. `FLASHNEXT_IO_CHUNK_KIB` (default 256) sets the read size per thread |
 
 Thinking cap: the preset's cap applies only when Studio did not set a reasoning
@@ -695,6 +694,27 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 41.2: the cache's limit while decoding, layer-major by default
+
+**The limit.** Since rev 40.1 the elastic cache could grow to its size at the start plus the measured prompt room (compute
+buffers for prompts minus those for decoding). The start size leaves room for more than that: the launcher also keeps
+back the carried streams, the expert copies of a layer and a margin. With layer-major prompts the room is 1.5–2 GiB
+instead of 3.7, and MemAvailable while decoding was 2491 MiB at 64k, 2160 at 128k and 3345 at 256k. `set_prompt_room` now sets the
+limit to the capacity (start size + up to 4 GiB, at most 8 GiB on the board, the largest bank RADV can bind). Growth is
+still the monitor's: one second of decoding with more than low + gap + step (1280 MiB) available, down to 1152.
+`make_room` gives back what the next prompt allocates, as before.
+
+**The start size.** When the 8 GiB bank limit cut the capacity by less than 10%, the planner scaled the start size down by
+the same share (4496 instead of 5002 MiB at 64k). It now takes the planned size.
+
+**Layer-major by default.** `layer_major` is −1 (auto): 1 for NemoChonk when the prompt room is on and the prompt batch is
+above 32 tokens, so tools that decode one token at a time keep the cache path. Prompt batches are 2048 up to 32k of
+context and 1024 above.
+
+**The read-ahead is gone.** With rev 41.1's ring a 9,500-token prompt read 40.7 GiB ahead and used 24.9, and took 61.8 s
+instead of 54.8. It reads every expert of a layer that is not cached, a quarter of which no token uses, and the disk is
+the limit either way: only skipping reads helps, not starting them earlier.
 
 ### Rev 41.1: the memory of a layer-major prompt
 

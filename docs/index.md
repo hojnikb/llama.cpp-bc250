@@ -26,16 +26,16 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 41.1).** Rev 41's defaults ran on the board on 2026-12-22: NemoChonk balanced at **21.6 tok/s**
-> and quality at **16.1**, with 970 MiB of memory left at the lowest point. Layer-major prompts (`--moe-layer-major 1`,
-> opt-in) took a 9,500-token prompt at **169 tok/s** instead of 93.
+> **Test status (rev 41.2).** On the board (2026-12-22): NemoChonk balanced at **21.6 tok/s**, quality at **16.1**
+> (rev 41), and long prompts at **164–213 tok/s** with layer-major prompts instead of 80–93, with at least 1 GiB of
+> memory left (rev 41.1). They are now the default for NemoChonk. New and only checked in the sandbox: the expert cache
+> uses the memory that layer-major prompts left idle while decoding. `scripts/fn-rev41.2-test.sh` (~1 hour) measures it
+> and compares Omko's smaller NemoChonk quants with UD-Q4_K_XL.
 >
-> **Don't use rev 41 with `--moe-layer-major 1`:** its read-ahead runs the board out of memory (or set
-> `FLASHNEXT_LM_READAHEAD_MIB=0`). Rev 41.1 fixes that; the fix is checked in the sandbox only.
-> `scripts/fn-rev41.1-test.sh` (NemoChonk only, ~50 minutes) measures it.
+> **Don't use rev 41 with `--moe-layer-major 1`:** it runs the board out of memory. Rev 41.1 fixed that.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
-> Studio's custom llama.cpp folder to get rev 38–41.1.
+> Studio's custom llama.cpp folder to get rev 38–41.2.
 
 ## Which models
 
@@ -44,7 +44,7 @@ model fits in the board's memory:
 
 | model | mode | status |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 41, with the USB copy): **21.6 tok/s** balanced, **16.1** quality, 20.9 balanced at 128k of context; long prompts 93 tok/s, 169 with layer-major prompts. [Details](#nemochonk-nano-mistral-5-nano) |
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. AtomicChat's MXFP4_MOE and unsloth's UD-Q4_K_XL GGUFs (2 shards each). Board (rev 41, with the USB copy): **21.6 tok/s** balanced, **16.1** quality, 20.9 balanced at 128k of context; long prompts 164–213 tok/s (rev 41.1). [Details](#nemochonk-nano-mistral-5-nano) |
 | **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
 | Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
 | **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
@@ -75,18 +75,28 @@ drive from rev 39 on. Decode speed is the mean of three 128-token replies:
 | 38.1 | read-ahead of predicted experts, command buffer reuse | 11.9 | 6.9 | |
 | 39 | read-ahead in every preset, the USB copy | 14.1 | 8.8 | 67 |
 | 40.3 | prompt room: the cache uses the prompt's buffers while decoding; 4096-token prompt batches | 20.9 | 12.3 | 96 |
-| **41** | prompt room by default; layer-major prompts (opt-in) | **21.6** | **16.1** | 93, **169** layer-major |
+| **41** | prompt room by default | **21.6** | **16.1** | 93 |
+| **41.1** | layer-major prompts (the default since 41.2) | | | **167** |
 
 Runs differ by up to ~25% with the state of the disk: 40.3 and 41 ran quality with the same settings, so that gain is
-mostly the disk's. Within the rev 41 run:
+mostly the disk's. Within one run each:
 
 | | before | after | |
 |---|---|---|---|
-| balanced, prompt room off → on (now the default) | 14.9 tok/s | **21.6** | +45% |
-| 9,500-token prompt at 32k, default order → `--moe-layer-major 1` without read-ahead | 93 tok/s (103 s) | **169** (56 s) | +82% |
+| balanced, prompt room off → on | 14.9 tok/s | **21.6** | +45% |
+| 9,500-token prompt at 64k, default order → layer-major | 92.5 tok/s (103 s) | **164** (58 s) | +77% |
 
-At 128k of context balanced decodes at 20.9 tok/s (9.2 in rev 40), and prompts go in at 80 tok/s. More in
-[NemoChonk-Nano](#nemochonk-nano-mistral-5-nano).
+Long contexts with layer-major prompts (balanced, ~16,300-token prompt, rev 41.1):
+
+| context | K/V | prompt | decode | free memory at the lowest |
+|---|---|---|---|---|
+| 128k | q8_0 | **213 tok/s** (80 without) | 16.1 tok/s | 1158 MiB |
+| 128k | q4_0 | 214 | 15.6 | 1027 |
+| 256k | q4_0 | 213 | 15.2 | 1146 |
+
+The model found five codes in a ~7,800-token list with either K/V type. Decoding at 128k ran at 20.9 tok/s without
+layer-major prompts (rev 41), most likely because the cache was a gigabyte larger; rev 41.2 gives it that memory back (not measured
+yet). More in [NemoChonk-Nano](#nemochonk-nano-mistral-5-nano).
 
 ### Qwen3.8 Flash-Next
 
@@ -426,21 +436,16 @@ cd dist/llama.cpp-bc250
   Without it, the first reply on the board ran at about half speed. With it, the first
   reply went from 8.5 to 14.0 tok/s, at the cost of 15 s more load time. The idea comes
   from tandem.cpp.
-- **Layer-major prompts (rev 34, experiment).** `--moe-layer-major 1` runs every 2048-token
-  batch of a long prompt through one layer before moving to the next, so each layer's
-  experts are read once per prompt instead of once per batch. Long prompts are
-  disk-bound: a 4800-token prompt read 58 GB, with 40 GiB of experts in the model. Ported
-  from tandem.cpp (MIT). In the sandbox the output matched the normal path; the largest
-  per-token KL divergence was 9·10⁻⁶. With it on, the server takes the prompt in batches of
-  8192 tokens instead of 2048. It still sends the last 2052 tokens of a prompt on their own
-  (for its context checkpoints), so only the part before them runs layer-major. On the
-  board a 9,500-token prompt went in 35–49% faster (61 → 82–91 tok/s). Use 1-layer
-  windows: 2 ran out of memory.
-  - For NemoChonk (rev 41): up to 16384 tokens at a time. On the board a 9,500-token prompt went from 93 to 169 tok/s.
-    Free memory went down to 750 MiB there, so it is not the default yet; rev 41.1 counts the prompt's memory right and
-    should keep about 1 GiB (not measured yet).
-  - `FLASHNEXT_LM_READAHEAD_MIB=1024` also reads the next layer's experts while the GPU computes the current one. That is
-    an experiment: in rev 41 it was on, read twice what it used and ran out of memory. Off since rev 41.1.
+- **Layer-major prompts (rev 34, default for NemoChonk since rev 41.2).** `--moe-layer-major 1` runs every batch of a long
+  prompt through one layer before moving to the next, so each layer's experts are read once per prompt instead of once
+  per batch. Long prompts are disk-bound: a 9,500-token prompt read all of NemoChonk's 44.6 GiB of experts three times.
+  Ported from tandem.cpp (MIT). In the sandbox the output matched the normal path; the largest per-token KL divergence
+  was 9·10⁻⁶.
+  - NemoChonk: up to 16384 tokens at a time; 1.8–2.7 times as fast on the board. The server reports progress, and stops a
+    cancelled request, only after such a pass (up to ~80 s). `--moe-layer-major 0` turns it off.
+  - Flash-Next (`--moe-layer-major 1`): up to 8192 tokens at a time; the last 2052 tokens of a prompt go in on their own.
+    A 9,500-token prompt went in 35–49% faster on the board (61 → 82–91 tok/s, rev 34). Use 1-layer windows: 2 ran out of
+    memory.
 - **MTP drafting with a separate MTP head (rev 34, experiment).** `--moe-mtp auto` finds
   an MTP-only GGUF and drafts with it. For Qwen3.8 that is `ewhacc/qwen38-mtp-outq4_K-expsq4_K`
   (2.5 GiB; `hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K`). The head stays on the GPU,
@@ -466,7 +471,7 @@ git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The fourteen patches:
+The fifteen patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -485,6 +490,8 @@ The fourteen patches:
     out again by the next patch).
 13. **rev 41:** the prompt room by default for NemoChonk, layer-major prompts with read-ahead.
 14. **rev 41.1:** the memory of layer-major prompts counted once, their read-ahead reworked and off by default.
+15. **rev 41.2:** layer-major prompts by default for NemoChonk, the cache uses all free memory while decoding, the
+    read-ahead removed.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -500,6 +507,9 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev41.2-test.sh` (fn-bench.sh rev412) tests NemoChonk-Nano, about 1 hour: the new defaults at 32k to 256k, and
+  Omko's IQ3_XXS and IQ1_M against UD-Q4_K_XL when they are downloaded (speed, KLD and top-1;
+  `FN_PARTS="speed long omko kl"`).
 - `fn-rev41.1-test.sh` (fn-bench.sh rev411) tests NemoChonk-Nano only, about 50 minutes: layer-major prompts at 32k, 64k
   and 128k, q4_0 K/V at 128k and 256k, the recall check, a second turn, and the read-ahead experiment last
   (`FN_PARTS="long kv chat ahead"`, `kl` adds the fixed text).
@@ -593,8 +603,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev41.1-test.sh` attached: board results are how defaults get changed around here.
-Rev 41.1 has not been run on the board yet.
+archive of `./fn-rev41.2-test.sh` attached: board results are how defaults get changed around here.
+Rev 41.2 has not been run on the board yet.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

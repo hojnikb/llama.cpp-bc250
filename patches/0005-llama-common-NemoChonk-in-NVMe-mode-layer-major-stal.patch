@@ -1,7 +1,7 @@
 From 3b6145f30112af02c20af3195e913c6982b0d659 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 02:04:59 +0100
-Subject: [PATCH 05/14] llama, common: NemoChonk in NVMe mode; layer-major
+Subject: [PATCH 05/15] llama, common: NemoChonk in NVMe mode; layer-major
  stale-copy fix
 
 - flashnext launcher: NemoChonk support (recurrent layers out of the KV estimate, indexer-key reserve for the attention

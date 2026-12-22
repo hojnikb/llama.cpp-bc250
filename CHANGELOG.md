@@ -5,7 +5,44 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 41.1 — rev 41's board results: layer-major prompts without running out of memory (2026-12-22, not yet tested on the board)
+## rev 41.2 — rev 41.1's board results: layer-major prompts by default for NemoChonk; Omko's quants in the test (2026-12-22, not yet tested on the board)
+Rev 41.1 board run (fn-rev411-test-20261222-121649, 40 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop session
+running). Smoke 3/3, no watchdog kills.
+
+| row | prompts, default order → layer-major | decode | lowest MemAvailable |
+|---|---|---|---|
+| 32k, ~9,500 tokens (quality) | 93 (rev 41) → **167** tok/s | 99.4 ms | 1104 MiB |
+| 64k, ~9,500 tokens (quality) | 92.5 → **164** | 93.5 → 91.5 ms | 1133 |
+| 128k, ~16,300 tokens (balanced) | 80 (rev 41) → **213** | 47.8 (rev 41) → 62.0 ms | 1158 |
+| 128k with q4_0 K/V | **214** | 64.2 ms | 1027 |
+| 256k with q4_0 K/V, ~16,300 tokens | **213** | 65.7 ms | 1146 |
+| 64k, second turn of a chat (balanced) | 84 tokens processed again, first token after 5.4–5.5 s | 64.8 ms | 1140 |
+| 32k / 64k with the read-ahead | 150 / 138 | 95.0 / 93.0 ms | 1131 / 1148 |
+
+Recall (five codes out of a ~7,800-token list): 5/5 with q8_0 and with q4_0 K/V.
+
+Findings:
+- **Rev 41.1's memory fix works**: no layer-major row went under 1 GiB.
+- **The cache left memory unused.** With the prompt room it could grow only by the size of the prompt's compute buffers.
+  Layer-major prompts need small ones, so it stopped at 5.9–6.6 GiB while 2.1–3.3 GiB stayed free during decoding
+  (default order: 7.3 GiB of cache, 1.1 GiB free).
+- **The read-ahead lost again**: slower than without it at 32k and at 64k.
+
+Changes:
+- **Layer-major prompts are on by default for NemoChonk** (with the prompt room). `--moe-layer-major 0` turns them off.
+- **The cache may grow to its full capacity while decoding**, and leaves ~1.15 GiB free as before. Expected from the board's
+  figures: about 7.3 GiB at 64k (was 6.0) and 6.9 at 128k (was 5.9).
+- The read-ahead is removed, with `FLASHNEXT_LM_READAHEAD_MIB` and `FLASHNEXT_LM_THREADS`.
+- A context above 64k keeps 2 GiB of cache at the start instead of 3 with layer-major prompts, so more of a very long
+  context is granted. `-c 262144` needs `-ctk q4_0 -ctv q4_0`; with q8_0 it becomes ~249k.
+- fn-bench.sh rev412 and `scripts/fn-rev41.2-test.sh` (~1 h): the new defaults, and
+  [Omko's](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF) IQ3_XXS and IQ1_M against UD-Q4_K_XL:
+  speed on the same prompts, KLD and top-1 on the same text, with the quality preset, quality with half the substitution
+  bias, and balanced.
+- Sandbox: a test model with IQ3_XXS and IQ1_M experts and a built-in MTP block, as Omko ships them, runs in NVMe mode; the
+  IQ3_XXS one gives identical replies in the default order and layer-major (exact routing).
+
+## rev 41.1 — rev 41's board results: layer-major prompts without running out of memory (2026-12-22, board results in rev 41.2)
 Rev 41 board run (fn-rev41-test-20261222-100417, 36 min, unsloth UD-Q4_K_XL, USB copy ~20% of the reads, desktop session
 running). Smoke 3/3. The watchdog killed nine servers, every one with layer-major prompts and read-ahead.
 
