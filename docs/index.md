@@ -29,8 +29,9 @@ model that actually fits, it is plain upstream llama.cpp and minds its own busin
 > **Test status (rev 41.5).** With **Omko's IQ3_XXS quant** NemoChonk runs at **28–29 tok/s** balanced and **18–21 tok/s**
 > quality, and about 25 with quality's faster setting. The board run of rev 41.4 (2026-12-23) showed that the warm start
 > while idle works: 13.4 s instead of 18.9 s for the first prompt and reply after a start. It is the default from
-> rev 41.5 on. Drafting with NemoChonk's MTP head works too, but it is slower than not drafting, so it stays off. Rev 41.5's
-> memory fix for drafting has only run in the sandbox. See [the results](#nemochonk-nano-95b-a7b).
+> rev 41.5 on. Drafting with NemoChonk's MTP head works too, but it is slower than not drafting, so it stays off. A
+> board run of rev 41.5 the same day confirmed both: the default warm start (13.4 instead of 18.5 s) and drafting without running
+> out of memory. See [the results](#nemochonk-nano-95b-a7b).
 >
 > **Don't use rev 41 with `--moe-layer-major 1`:** it runs the board out of memory. Rev 41.1 fixed that.
 >
@@ -59,7 +60,7 @@ Since b13539 for NemoChonk:
 - **Recurrent rollback** (#35206), which speculative decoding needs for its linear-attention layers.
 - **Built-in MTP drafting** (#35052). Omko's files come with the MTP head; the launcher leaves it out (one line in the log)
   unless you ask for drafts: `--nvme-spec --spec-type draft-mtp --spec-draft-n-max 1`. **Leave it off:** on the board one
-  draft makes balanced slower (22 instead of 28 tok/s), two drafts halve quality's speed
+  draft makes balanced slower (21–22 instead of 28–29 tok/s), and with drafts quality runs at about half its speed
   ([numbers](#drafting-with-the-mtp-head)).
 
 ## Results on the board
@@ -101,16 +102,18 @@ It needs a list from an earlier session, so the very first start is always cold.
 
 #### Drafting with the MTP head
 
-| | tok/s | drafts accepted | tokens a step |
-|---|---|---|---|
-| balanced | 28.4 / 28.0 | | 1 |
-| balanced, 1 draft | 22.4 | 68% | 1.67 |
-| quality | 20.7 | | 1 |
-| quality, 2 drafts | 10.0 | 53% | 2.03 |
+| | tok/s, rev 41.4 | rev 41.5 | drafts accepted | tokens a step |
+|---|---|---|---|---|
+| balanced | 28.4 / 28.0 | 28.7 | | 1 |
+| balanced, 1 draft | 22.4 | 20.5 | 65–68% | 1.6–1.7 |
+| balanced, 2 drafts | out of memory | 18.0 | 58% | 2.1 |
+| quality | 20.7 | | | 1 |
+| quality, 1 draft | out of memory | 11.0 | 71% | 1.7 |
+| quality, 2 drafts | 10.0 | 9.4 | 53–58% | 2.0–2.1 |
 
 A step that checks drafts takes about as much more time as the accepted tokens save, and it needs more different experts from
-the disk: 25 instead of 12 ms of reading for each token kept (balanced, 1 draft). The other drafting rows ran out of memory; rev
-41.5 counts what drafting needs.
+the disk: 25 instead of 12 ms of reading for each token kept (balanced, 1 draft). Rev 41.5 counts
+the memory drafting needs, so it no longer runs out (at least 1142 MiB stayed available); that leaves less for the expert cache.
 
 Prompts (layer-major, the default):
 
@@ -674,8 +677,7 @@ This project has been built and tested on exactly one board: a BC-250, CachyOS, 
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
 archive of `./fn-rev41.5-test.sh` attached: board results are how defaults get changed around here.
-Rev 41.5 is rev 41.4 with one default changed, measured with rev 41.4, and a memory fix for drafting that has only run in
-the sandbox.
+Rev 41.5 is rev 41.4 with one default changed and a memory fix for drafting; both were confirmed on the board on 2026-12-23.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

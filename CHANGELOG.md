@@ -40,12 +40,23 @@ Findings:
 
 Changes:
 - **`--moe-warm idle` is the default** (was `save`). `--moe-warm save` is the old behaviour. Measured with NemoChonk only.
-- **Drafting's memory is counted** (**sandbox-tested, not run on the board yet**). The launcher now keeps room for the draft context: the
+- **Drafting's memory is counted** (confirmed on the board, see below). The launcher now keeps room for the draft context: the
   hidden states of a logical batch, its K/V and the bigger compute buffers (400 MiB with NemoChonk at 64k).
-- **With drafts the cache does not grow beyond its start size** (sandbox-tested as well). The compute buffers of a prompt stay
+- **With drafts the cache does not grow beyond its start size** (confirmed as well). The compute buffers of a prompt stay
   allocated then, but until the first prompt writes to them they count as available, and the cache grew into them.
 - `scripts/fn-rev41.5-test.sh` (fn-bench.sh rev415, ~15 min): the default warm start, the drafting rows that ran out of memory.
 - README: the new KLDs, the warm start and the drafting results.
+
+Board run of rev 41.5 (fn-rev415-test-20261223-153006, 12 min, nothing killed):
+
+| | tok/s | drafts accepted | lowest MemAvailable |
+|---|---|---|---|
+| balanced | 28.7 | | 879 MiB |
+| balanced, 1 / 2 drafts | 20.5 / 18.0 | 65% / 58% | 1293 / 1381 MiB |
+| quality, 1 / 2 drafts | 11.0 / 9.4 | 71% / 58% | 1142 / 1300 MiB |
+
+- The default warm start: prompt + first reply 13.4 s against 18.5 s without it (17.7 against 12.8 tok/s in the first reply).
+- The cache stayed at its start size (5.5–5.7 GiB) with drafts. All four drafting set-ups are slower than plain decoding.
 
 ## rev 41.4 — rev 41.3's board results: the defaults stay; warm start while idle, groundwork for MTP drafting (2026-12-23, board results in rev 41.5)
 Rev 41.3 board run (fn-rev413-test-20261223-003634, 44 min, kernel 7.4.0, Omko's IQ3_XXS with a USB copy, ~20% of the reads). No
