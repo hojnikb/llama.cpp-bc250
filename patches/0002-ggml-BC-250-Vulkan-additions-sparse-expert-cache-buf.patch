@@ -1,7 +1,7 @@
 From e6a3aabf0762383c6fdcafea86e6bdc472d1a3d0 Mon Sep 17 00:00:00 2001
 From: "llama.cpp-bc250" <llama.cpp-bc250@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:52:47 +0100
-Subject: [PATCH 02/17] ggml: BC-250 Vulkan additions (sparse expert-cache
+Subject: [PATCH 02/18] ggml: BC-250 Vulkan additions (sparse expert-cache
  buffers, pre-submit hook, fused ops)
 
 Vulkan sparse-residency buffers with commit/release for the elastic expert cache, a one-shot pre-submit hook and a barrier helper for overlapped expert reads, scheduler timing (GGML_SCHED_TIMING), fused Inkling-2 ops (depth mix, SITU GLU, short conv, l2-norm clip) and mat-vec tuning knobs.

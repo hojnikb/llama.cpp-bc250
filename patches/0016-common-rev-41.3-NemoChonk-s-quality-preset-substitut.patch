@@ -1,7 +1,7 @@
 From 880caff7db740b73608e14aacb74aa515fcce85b Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:34:50 +0100
-Subject: [PATCH 16/17] common: rev 41.3 NemoChonk's quality preset substitutes
+Subject: [PATCH 16/18] common: rev 41.3 NemoChonk's quality preset substitutes
  half as eagerly with ~3-bit experts
 
 Rev 41.2 board, KLD to the exact 4-bit model / tok/s in the server: UD-Q4_K_XL

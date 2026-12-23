@@ -1,7 +1,7 @@
 From f0cffb1e0e779a3d33cfb1611c89d0867e84850d Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 12:38:18 +0100
-Subject: [PATCH 09/17] ggml, llama, common: rev 40 prompt room for the elastic
+Subject: [PATCH 09/18] ggml, llama, common: rev 40 prompt room for the elastic
  expert cache (opt-in)
 
 A prompt ubatch needs larger compute buffers than decoding. With

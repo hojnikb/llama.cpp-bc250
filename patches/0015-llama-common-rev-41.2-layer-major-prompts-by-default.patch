@@ -1,7 +1,7 @@
 From 438d5135388c8d42f7c75b06ca2a891a78cabfa9 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 13:43:40 +0100
-Subject: [PATCH 15/17] llama, common: rev 41.2 layer-major prompts by default
+Subject: [PATCH 15/18] llama, common: rev 41.2 layer-major prompts by default
  for NemoChonk, the elastic cache may use all free memory, no layer read-ahead
 
 Rev 41.1 board: layer-major prompts 167 against 93 tok/s at 32k, 164 / 93 at 64k,

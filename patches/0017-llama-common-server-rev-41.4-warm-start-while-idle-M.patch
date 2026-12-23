@@ -1,7 +1,7 @@
 From 8871c6b749107805ac34e6f811ff84d1601c7eb6 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:33:55 +0100
-Subject: [PATCH 17/17] llama, common, server: rev 41.4 warm start while idle,
+Subject: [PATCH 17/18] llama, common, server: rev 41.4 warm start while idle,
  MTP drafts get substitution routing and read-ahead
 
 - --moe-warm idle: llama-server reads the hot list into free cache slots in small steps while it has no request

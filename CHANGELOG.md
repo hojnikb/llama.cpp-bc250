@@ -5,7 +5,49 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 41.4 — rev 41.3's board results: the defaults stay; warm start while idle, groundwork for MTP drafting (2026-12-23)
+## rev 41.5 — rev 41.4's board results: warm start while idle by default, drafting does not pay (2026-12-23)
+Rev 41.4 board run (fn-rev414-test-20261223-130236, 27 min, kernel 7.4.0, Omko's IQ3_XXS with a USB copy, ~21% of the reads). Four
+drafting rows were stopped by the watchdog at 630–647 MiB available, nothing else.
+
+| balanced, everyday requests | first prompt | first reply | prompt + reply | later replies |
+|---|---|---|---|---|
+| cold (2 runs) | 8.6 s | 12.4 tok/s | 18.9 s | 22.0 / 22.5 tok/s |
+| `--moe-warm idle`, 10 s pause (2 runs) | 6.1–6.2 s | 17.4–17.6 | 13.4 s | 23.2 / 22.9 |
+| the same, request almost at once (1 run) | 8.0 s | 13.3 | 17.6 s | 22.5 |
+
+| MTP drafting | tok/s | drafts accepted | tokens a step | disk + other, ms per token kept |
+|---|---|---|---|---|
+| balanced (2 runs) | 28.4 / 28.0 | | 1 | 12.1 + 26.7 |
+| balanced, 1 draft | 22.4 | 68% | 1.67 | 24.7 + 26.2 |
+| balanced, 2 drafts (3 variants) | out of memory | | | |
+| quality | 20.7 | | 1 | 26.3 + 28.1 |
+| quality, 1 draft | out of memory | | | |
+| quality, 2 drafts | 10.0 | 53% | 2.03 | 74.2 + 29.9 |
+
+| KLD with the whole cache | single tokens | batches of 3 |
+|---|---|---|
+| balanced | 0.183 ± 0.011, 81.2% same top token | 0.193 ± 0.012 |
+| quality | 0.064 ± 0.004, 87.8% | 0.067 ± 0.004 |
+
+Findings:
+- **The warm start while idle works:** 7.7 GiB in 8 s after the server is ready, 5.5 s less for the first prompt and reply. The lowest
+  MemAvailable was 922–971 MiB, against 950–1026 cold.
+- **Drafting does not pay.** The time that is not disk stays the same for each token kept, and the disk time doubles or worse.
+  The drafting rows had a smaller cache (6.1 instead of 8.8 GiB), which adds to their disk time; drafting would need less of it
+  than plain decoding to win.
+- **Routing for small batches keeps the quality:** batches of 3 tokens are within the error of single tokens.
+- Balanced's KLD was 0.207 in rev 41.3, with a 6.1 GiB cache; with the cache a server has it is 0.183.
+
+Changes:
+- **`--moe-warm idle` is the default** (was `save`). `--moe-warm save` is the old behaviour. Measured with NemoChonk only.
+- **Drafting's memory is counted** (**sandbox-tested, not run on the board yet**). The launcher now keeps room for the draft context: the
+  hidden states of a logical batch, its K/V and the bigger compute buffers (400 MiB with NemoChonk at 64k).
+- **With drafts the cache does not grow beyond its start size** (sandbox-tested as well). The compute buffers of a prompt stay
+  allocated then, but until the first prompt writes to them they count as available, and the cache grew into them.
+- `scripts/fn-rev41.5-test.sh` (fn-bench.sh rev415, ~15 min): the default warm start, the drafting rows that ran out of memory.
+- README: the new KLDs, the warm start and the drafting results.
+
+## rev 41.4 — rev 41.3's board results: the defaults stay; warm start while idle, groundwork for MTP drafting (2026-12-23, board results in rev 41.5)
 Rev 41.3 board run (fn-rev413-test-20261223-003634, 44 min, kernel 7.4.0, Omko's IQ3_XXS with a USB copy, ~20% of the reads). No
 watchdog kills, lowest MemAvailable ~990 MiB.
 

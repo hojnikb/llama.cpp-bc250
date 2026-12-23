@@ -76,7 +76,7 @@ model Studio launches.
 | `--moe-route-protect N` | 0 | rev 32, experimental: the router's top N experts are never displaced. `FLASHNEXT_ROUTE_PROTECT`. The exit log counts the pairs stopped by the cap or the protection |
 | `--moe-gpu-replay on` | off | rev 32 experiment: Vulkan command buffer replay, see "Rev 32" below. `GGML_VK_REPLAY=1` does the same; `GGML_VK_REPLAY_MAX` (160) captured graphs at most, `GGML_VK_REPLAY_DEBUG=1` logs why a capture was dropped. Board: −3% (rev 32.1), −4.5% with the CPU boost (rev 34) |
 | `--moe-cpu-boost on\|off` | on (rev 34) | a utilization clamp (uclamp.min 1024) on the launcher's thread, inherited by every thread created after it: schedutil clocks the CPU up while they run. `FLASHNEXT_CPU_BOOST=0` turns it off. Needs CONFIG_UCLAMP_TASK. Board: balanced −11% ms per token, quality −4.5% |
-| `--moe-warm on\|save\|off` | save (rev 34) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `on` reads it back into the cache when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST`. Board: the first reply 8.5 → 14.0 tok/s, load +15.5 s (6.6 GiB at 430 MiB/s) |
+| `--moe-warm idle\|on\|save\|off` | idle (rev 41.5; before: save) | the hot list `~/.cache/llama.cpp-bc250/<model>.hot` (layer, expert, CRF of the cached experts), written every minute or so of decoding and at exit; `idle` reads it back while llama-server has no request, `on` when the context is created. `FLASHNEXT_WARM`, `FLASHNEXT_HOT_LIST`. Board: the first reply 8.5 → 14.0 tok/s, load +15.5 s (6.6 GiB at 430 MiB/s) |
 | `--moe-prompt-room auto\|on\|off` | auto (rev 41) | free the prompt-only compute buffers after each prompt and let the elastic cache use them while decoding. Auto = on for NemoChonk with the elastic cache on shared memory. Board: 16–31% less time a token |
 | `--moe-layer-major N` | auto (rev 41.2): 1 for NemoChonk with the prompt room, else 0 | rev 34: layer-major prompts with windows of N layers (qwen4exp, qwen35/qwen35moe, nemochonk since rev 41). `FLASHNEXT_LAYER_MAJOR`. Board (Flash-Next): N = 1 made a 9,500-token prompt 35–49% faster; N = 2 ran out of memory (two layers of expert copies kept) |
 | `--moe-mtp auto\|FILE` | off | rev 34 experiment: MTP drafting with an MTP-only GGUF as the draft model, resident on the GPU, sized out of the expert cache; `auto` searches the Hugging Face cache, the model's folder, `~/models` and `<USB drive>/models`. Board (rev 35): slower, 103 vs 66 ms/token balanced and 360 vs 210 quality-exact at 60% / 90% acceptance; leave it off |
@@ -694,6 +694,26 @@ measured precision@10 going from 0.698 to 0.756.
 - **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
+
+### Rev 41.5: what drafting costs, and its memory
+
+**Why drafting loses.** The estimate in the next section was that a batch of 2–3 tokens pays the time that is not disk (about 27 ms)
+once. On the board that time was 26.2 ms per token kept with one draft against 26.7 without: the longer checking batch and the
+draft pass use up what the accepted drafts save. The disk time went from 12.1 to 24.7 ms, because two tokens need more
+different experts than one, and the experts of rejected drafts are read too. At 2 drafts and quality it was 74.2 against 26.3.
+
+**The memory.** A draft context adds three things the launcher did not count: the hidden states of a logical batch on the GPU
+(`n_batch` × `n_embd` × 4 bytes, 192 MiB at 16384 tokens, a size layer-major prompts brought), its own F16 K/V and indexer cache
+(80 MiB at 64k) and larger compute buffers (82 MiB, 128 are kept). They are now part of the reserve.
+
+**The cache's limit.** Normally the compute buffers of a prompt are freed at the first decode batch, and the elastic cache grows into
+them. With a draft context two contexts share those buffers, so they stay (2.0 GiB). Memory that is allocated but not yet written
+still counts as MemAvailable, so the monitor let the cache grow by ~600 MiB while the server started, and the first prompt then
+wrote to the buffers. `set_drafting()` pins the limit to the start size when an MTP context attaches to the cache. In the
+sandbox, with a 96 MiB cache, the old build grew to 215 MiB with drafts, the new one stays at 95, and without drafts it still grows.
+
+**A correction to rev 41.4.** The cache does grow during a warm start while idle: on the board from 6.1 to 9.2 GiB, and the first
+prompt took ~1.5 GiB of it back (in 22 ms). About 1.5 s of the 8 s of reading is lost that way.
 
 ### Rev 41.4: warm start while idle, routing for batches that check drafts
 
