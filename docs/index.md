@@ -26,8 +26,10 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 42).** Rev 42 moves the patches to llama.cpp b13666 and tidies them up; it adds no features. It has been
-> tested in the sandbox only. All speeds below are from revisions 41.2 to 41.5 on the board.
+> **Test status (rev 42).** Rev 42 moves the patches to llama.cpp b13666 and tidies them up; it adds no features. A
+> board run on 2026-12-23 gave the same speeds as rev 41.5 or slightly better (balanced 30.3 against 28.7 tok/s, which is within
+> the usual spread), with nothing killed. The KLDs were not measured again on the board; in the sandbox they are unchanged. The
+> tables below are from revisions 41.2 to 41.5.
 >
 > **Board results.** With **Omko's IQ3_XXS quant** NemoChonk runs at **28–29 tok/s** balanced and **18–21 tok/s**
 > quality, and about 25 with quality's faster setting. The board run of rev 41.4 (2026-12-23) showed that the warm start
@@ -662,7 +664,7 @@ This project has been built and tested on exactly one board: a BC-250, CachyOS, 
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
 archive of `./fn-rev41.5-test.sh` attached: board results are how defaults get changed around here.
-Rev 42 keeps the defaults of rev 41.5. A board run of the new base is still open: `FN_PARTS="start kl" ./fn-rev41.5-test.sh`.
+Rev 42 keeps the defaults of rev 41.5. Its speeds are confirmed on the board; the KLDs are still open there: `FN_PARTS="kl" ./fn-rev41.5-test.sh`.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.

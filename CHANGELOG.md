@@ -6,17 +6,29 @@ Each revision was measured on the BC-250 before its changes became defaults. The
 measurements are in [docs/technical.md](docs/technical.md).
 
 ## rev 42 — llama.cpp b13666, the patches tidied up (2026-12-23)
-No new features and the same defaults as rev 41.5. **Tested in the sandbox only, not on the board yet.**
+No new features and the same defaults as rev 41.5. **Speed, memory and stability confirmed on the board; the KLDs
+were measured in the sandbox only.**
 
 - **Base:** llama.cpp b13586 → **b13666** (80 commits). Of use here: a faster and more exact path for the small matrix product in
   NemoChonk's delta-net layers (#35102), the mat-vec path for the experts of short prompts (#27332), faster short-row lookups (#34419).
-  Their effect on the BC-250 is not measured.
 - **Six patches by subject** instead of eighteen by revision, about 15% fewer changed lines in total.
 - **Removed**, because the board showed no gain:
   - the fitted read-ahead predictor (`--moe-predictor`, `fn-pred-calibrate.sh`, `fn-pred-fit.py`): better guesses, same speed in
     both board runs. **A command line with `--moe-predictor` now fails to start:** delete the option.
   - two opt-in fusions for Inkling-2 (`LLAMA_ARG_MIX_NORM_FUSED`: neutral, `LLAMA_ARG_REL_BIAS_MV`: 6% slower);
   - `LLAMA_ARG_MIX_DIRECT`: upstream has the same layout now.
+- **Board run** (fn-rev415-test-20261223-220635, 11 min, nothing killed), NemoChonk with Omko's IQ3_XXS and the USB copy:
+
+  | | rev 41.5 | rev 42 |
+  |---|---|---|
+  | balanced | 28.7 tok/s | 30.3 (within the usual spread) |
+  | between the layers, ms a token (3 rows) | 18.8 / 19.1 / 18.7 | 17.8 / 18.2 / 17.8 |
+  | first prompt + reply, cold / default | 18.5 / 13.4 s | 18.3 / 13.4 s |
+  | balanced, 1 / 2 drafts | 20.5 / 18.0 tok/s | 20.9 / 20.1 |
+  | quality, 1 / 2 drafts | 11.0 / 9.4 | 10.6 / 9.9 |
+  | lowest MemAvailable | 879 MiB | 890 MiB |
+
+  About 1 ms a token less between the layers, in every row; which upstream change it comes from was not looked into.
 - **Checks:** on the old base the cleaned-up code gives the same results as rev 41.5 in 14 of 14 runs. On b13666 only NemoChonk
   changes noticeably, because upstream's small product no longer rounds through f16 (docs/technical.md); its KLDs stay the same.
 

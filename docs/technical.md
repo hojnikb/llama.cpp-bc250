@@ -685,8 +685,8 @@ gated delta net (result 3 × 256 there) went through the general matmul shader, 
 exact run: quality 0.0920 (before 0.0933), balanced 0.1020 (0.1021).
 
 **Upstream changes that matter here:** #35102 (above, once per delta-net layer and token), #27332 (batches of up to 64 tokens use the
-mat-vec path for the expert matrices, so short prompts), #34419 (faster get_rows for short rows). None of them is measured on the
-board yet. Upstream's own settings file moves from `~/.config/llama.cpp` to `~/.config/llama` (#35229); this project's files stay in
+mat-vec path for the expert matrices, so short prompts), #34419 (faster get_rows for short rows). On the board the
+time between the layers went from about 18.9 to 17.9 ms a token; they were not measured one by one. Upstream's own settings file moves from `~/.config/llama.cpp` to `~/.config/llama` (#35229); this project's files stay in
 `~/.cache/llama.cpp-bc250`.
 
 ### Rev 41.5: what drafting costs, and its memory
