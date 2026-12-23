@@ -1,0 +1,390 @@
+From dc45f964aa0b0f55c988821d2f3772f0b2d748a9 Mon Sep 17 00:00:00 2001
+From: hojnikb <hojnikb@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:37:00 +0100
+Subject: [PATCH 5/6] models: flashnext graphs for NemoChonk, Qwen 3.5 MoE,
+ Qwen 3.8 Flash-Next and Inkling 2
+
+Layer windows for layer-major prompts, the read-ahead inputs, fused decode ops, NemoChonk's indexer in chunks.
+
+Assisted-by: Claude
+---
+ src/models/inkling2.cpp  | 91 +++++++++++++++++++++++++++++++++++-----
+ src/models/models.h      |  2 +-
+ src/models/nemochonk.cpp | 35 +++++++++++++---
+ src/models/qwen35moe.cpp | 11 +++--
+ src/models/qwen4exp.cpp  | 50 +++++++++++++++-------
+ 5 files changed, 153 insertions(+), 36 deletions(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index fca9273a1..67d804cd6 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -171,13 +171,19 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const
+ }
+ 
+ // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
+-ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
++ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * post) {
++    // flashnext: mul, l2_norm, scale and the optional post scale (tau) in one op
++    if (cparams.clip_fused && cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) && cur->ne[3] == 1 &&
++            (!scale || (scale->type == GGML_TYPE_F32 && scale->ne[0] == cur->ne[0])) && (!post || post->ne[0] == 1)) {
++        return ggml_l2_norm_clip(ctx0, cur, scale, threshold, post);
++    }
+     if (scale) {
+         cur = ggml_mul(ctx0, cur, scale);
+     }
+ 
+     // x*min(1, t/|x|) = t*x/max(|x|, t), and l2_norm(x, eps) = x/max(|x|, eps)
+-    return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
++    cur = ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
++    return post ? ggml_mul(ctx0, cur, post) : cur;
+ }
+ 
+ // the normalized states of list, last first: [norm(l_n-1), ..., norm(l_0)]
+@@ -198,6 +204,16 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
+ 
+ // attention over the depth: mix the earlier block outputs and cur with learned queries, [n_embd, n_queries, n_tokens]
+ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il) {
++    // flashnext: one token, two ops (scores with the rms_norm of cur; softmax and the weighted sum), the same
++    // layout as below. Rev 15 on the BC-250: 61.2 vs 56.6 tok/s (rev 14's one-op version, one workgroup per query: -7%)
++    if (n_tokens == 1 && cparams.mix_fused && query->type == GGML_TYPE_F32 && ggml_is_contiguous(query) &&
++            cur->type == GGML_TYPE_F32 && ggml_nrows(cur) == 1 && cur->nb[0] == sizeof(float)) {
++        ggml_tensor * stack = blocks.empty() ? nullptr : mix_stack(blocks);
++        if (stack == nullptr || ggml_is_contiguous(stack)) {
++            return ggml_depth_mix(ctx0, cur, query, stack, 1e-6f, 1.0f/sqrtf(n_embd));
++        }
++    }
++
+     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
+     ggml_tensor * states = mix_stack({cur});
+     if (!blocks.empty()) {
+@@ -250,11 +266,44 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ 
+     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+ 
+-    ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
++    ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
++
++    // flashnext: decoding (one token per sequence) without the concat and the state copy: the op reads the past
++    // state and the new input directly and stores the shifted window itself, 3 dispatches down to 1
++    if (cparams.conv_fused && cparams.conv_split && n_conv <= 8 && n_seq_tokens == 1) {
++        ggml_tensor * cells = build_conv_state_cells(inp, state, n_conv - 1, n_channels, n_seqs, offset*(n_conv - 1)*ggml_element_size(state));
++        if (cells) {
++            ggml_tensor * taps = nullptr;
++            if (dynamic) {
++                taps = ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens);
++            }
++            ggml_tensor * out = ggml_ssm_conv_res_split(ctx0, past, cur3, weight, taps, cells,
++                    1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++            out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
++            ggml_set_name(out, "conv_out");
++            ggml_build_forward_expand(gf, out);
++            return out;
++        }
++    }
++
++    ggml_tensor * x = ggml_transpose(ctx0, cur3);
+     x = ggml_concat(ctx0, past, x, 0);
+ 
+     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+ 
++    // flashnext: conv, taps, residual and scale in one op, 4..17 dispatches down to 1
++    if (cparams.conv_fused && n_conv <= 8) {
++        ggml_tensor * taps = nullptr;
++        if (dynamic) {
++            taps = ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens);
++        }
++        ggml_tensor * out = ggml_ssm_conv_res(ctx0, x, weight, cur3, taps, 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++        out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
++        ggml_set_name(out, "conv_out");
++        ggml_build_forward_expand(gf, out);
++        return out;
++    }
++
+     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+ 
+@@ -277,6 +326,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     }
+ 
+     out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++    ggml_set_name(out, "conv_out");
+     ggml_build_forward_expand(gf, out);
+ 
+     return out;
+@@ -284,6 +334,23 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ 
+ // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
+ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
++    // flashnext: decoding, plain f32 weights: norms + down-projection in one op, up-projections + gate in another
++    // (concat, rms_norm, 3 mat-vecs and the gate: 6 dispatches and 4 barriers down to 2 and 1)
++    if (cparams.gate_fused && cparams.ctrl_fused && n_tokens == 1 && loras->empty()) {
++        ggml_tensor * wd = loop.ctrl_down[ctrl];
++        ggml_tensor * wf = loop.ctrl_forget[ctrl];
++        ggml_tensor * wg = loop.ctrl_gain[ctrl];
++        auto plain = [&](ggml_tensor * w) {
++            return w->type == GGML_TYPE_F32 && w->ne[2] == 1 && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr &&
++                   (!hdmd || hdmd->rot.find(w) == hdmd->rot.end());
++        };
++        if (plain(wd) && plain(wf) && plain(wg) && wf->ne[0] == wd->ne[1] && wg->ne[0] == wd->ne[1] && wd->ne[0] == 2*n_embd &&
++            cur->nb[0] == sizeof(float) && message->nb[0] == sizeof(float)) {
++            ggml_tensor * gate = ggml_loop_ctrl_prep(ctx0, cur, message, wd, 1e-6f);
++            return ggml_loop_gate_mv(ctx0, gate, wf, wg, cur, message);
++        }
++    }
++
+     // cur and message may be views with a row stride, so they are viewed as [n_embd, 1, n_tokens] rather than reshaped
+     auto rows = [&](ggml_tensor * x) {
+         return ggml_view_3d(ctx0, x, n_embd, 1, n_tokens, x->nb[1], x->nb[1], 0);
+@@ -294,6 +361,11 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
+     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+ 
++    if (cparams.gate_fused) {
++        // flashnext: tanh, tanh, mul, sub, mul and add as one op
++        return ggml_loop_gate(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate), build_lora_mm(loop.ctrl_gain[ctrl], gate), cur, message);
++    }
++
+     ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+     ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+ 
+@@ -384,15 +456,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+ 
+-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
++        // the full-attention layers scale Q and R by tau (log-length scaling), as part of the clip
++        ggml_tensor * post = is_swa ? nullptr : tau;
++        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip, post);
++        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip, nullptr);
+         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+-
+-        if (!is_swa) {
+-            Qcur = ggml_mul(ctx0, Qcur, tau);
+-            Rcur = ggml_mul(ctx0, Rcur, tau);
+-        }
++        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip, post);
+ 
+         cb(Qcur, "Qcur", il);
+         cb(Kcur, "Kcur", il);
+diff --git a/src/models/models.h b/src/models/models.h
+index 60b573e78..0970f0f1b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2760,7 +2760,7 @@ struct llama_model_inkling2 : public llama_model_base {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il);
+         ggml_tensor * mix_query(ggml_tensor * mixed, int q);
+-        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
++        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * post = nullptr);
+         ggml_tensor * convolve(
+                 ggml_tensor * cur,
+                 ggml_tensor * weight,
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 9734d2543..1880c8b2e 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -219,6 +219,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+         throw std::runtime_error("missing NemoChonk weights for the requested context");
+     }
+     auto * inp = build_inp_mem_hybrid();
++    // layer-major windows (flashnext): a window before the last one only carries the streams to the next
++    if (!draft && !lm_last()) {
++        build_trunk(inp);
++        return;
++    }
+     auto * ids = build_inp_out_ids();
+     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+     if (crop_before_nextn(ids)) {
+@@ -235,10 +240,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+ }
+ 
+ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
+-    auto * x = build_inp_embd(model.tok_embd);
+-
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
++    ggml_tensor * streams = nullptr;
++    if (lm_first()) {
++        auto * x = build_inp_embd(model.tok_embd);
++        streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
++    } else {
++        streams = carry_in("streams");
++        GGML_ASSERT(streams != nullptr);
++    }
+     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+         auto * sum = build_lora_mm(weights, streams);
+         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+@@ -249,7 +259,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+     };
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    // flashnext read-ahead while decoding: the next layer's router reads the streams as they are at this layer's experts
++    const bool want_pred = moe_cache != nullptr && cparams.moe_prefetch_k > 0 && n_tokens <= cparams.moe_spec_tokens;
++
++    for (int il = lm_il0; il < lm_il1; ++il) {
+         const auto & l = model.layers[il];
+         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+@@ -264,7 +277,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         if (l.ffn_norm) {
+             cur = read(l.hc_ffn_read, l.ffn_norm, il);
+             if (shortcut) {
++                if (want_pred && il + 1 < n_layer && model.layers[il + 1].hc_moe_read) {
++                    const auto & next = model.layers[il + 1];
++                    moe_pred_inp = read(next.hc_moe_read, next.ffn_pre_exp_norm, il + 1);
++                }
+                 cur = build_moe(cur, shortcut, il);
++                moe_pred_inp = nullptr;
+             } else {
+                 cur = build_ffn(cur,
+                         l.ffn_up,   nullptr,
+@@ -277,6 +295,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         }
+         cb(streams, "l_out", il);
+     }
++    if (!lm_last()) {
++        carry_out("streams", streams);
++        return nullptr;
++    }
+     return read(model.hc_head_read, model.output_norm, -1);
+ }
+ 
+@@ -366,8 +388,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+ 
+     auto * mask = attn->self_attn_mask.raw;
+-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
+-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
++    auto * mask16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
++
++    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask16);
+     cb(scores, "indexer_score", il);
+     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+     cb(indices, "indexer_top_k", il);
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 2a20b5646..6259f3dc6 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -190,17 +190,18 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * cur;
+     ggml_tensor * inpL;
+ 
+-    inpL = build_inp_embd(model.tok_embd);
++    // flashnext: layer-major windows [lm_il0, lm_il1), the residual carried between windows
++    inpL = lm_first() ? build_inp_embd(model.tok_embd) : carry_in("inpL");
+ 
+     cb(inpL, "model.input_embed", -1);
+ 
+     auto * inp = build_inp_mem_hybrid();
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = lm_last() ? build_inp_out_ids() : nullptr;
+ 
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+-    for (int il = 0; il < n_layer; ++il) {
++    for (int il = lm_il0; il < lm_il1; ++il) {
+         res->t_layer_inp[il] = inpL;
+ 
+         ggml_tensor * inpSA = inpL;
+@@ -253,6 +254,10 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+         // Input for next layer
+         inpL = cur;
+     }
++    if (!lm_last()) {
++        carry_out("inpL", inpL);
++        return;
++    }
+     cur = inpL;
+ 
+     // post-norm hidden state feeds both the LM head and the MTP seed below
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3a653fe38..991fc2201 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -519,36 +519,51 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 "the indexer cache must track the attention cache cell for cell");
+     }
+ 
++    // flashnext, layer-major windows [lm_il0, lm_il1) (after tandem.cpp): the inputs a window's layers use, the hc
++    // residual carried between windows
++    bool win_ple = false, win_attn = false;
++    for (int il = lm_il0; il < lm_il1; ++il) {
++        win_ple  = win_ple  || hparams.is_ple(il);
++        win_attn = win_attn || !hparams.is_recr(il);
++    }
++
+     ggml_tensor * ple_emb = nullptr;
+-    if (hparams.ple_n_heads > 0) {
++    if (hparams.ple_n_heads > 0 && win_ple) {
+         ple_emb = build_inp_ple(mctx_hyb);
+         // make sure ple_emb and build_inp_embd are in the same graph split
+         ggml_build_forward_expand(gf, ple_emb);
+     }
+ 
+-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+-    cb(inpL, "model.input_embed", -1);
+-    ggml_build_forward_expand(gf, inpL);
++    ggml_tensor * inpL = lm_first() ? build_inp_embd(model.tok_embd) : nullptr;
++    if (inpL) {
++        cb(inpL, "model.input_embed", -1);
++        ggml_build_forward_expand(gf, inpL);
++    }
+ 
+     // the QSA layers share one set of k-pool inputs
+     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
+     llm_graph_input_kpool * inp_kpool = nullptr;
+-    if (mctx_idx && hparams.indexer_kpool > 0) {
++    if (mctx_idx && hparams.indexer_kpool > 0 && win_attn) {
+         inp_kpool = build_inp_kpool(mctx_hyb);
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+-
+-    // the wide residual starts as hc identical copies of the embedding
+-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+-            n_embd, hc, n_tokens, 1);
+-    cb(res_hc, "hc_init", -1);
+-    // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+-    ggml_build_forward_expand(gf, res_hc);
++    ggml_tensor * inp_out_ids = lm_last() ? build_inp_out_ids() : nullptr;
++
++    ggml_tensor * res_hc = nullptr;
++    if (lm_first()) {
++        // the wide residual starts as hc identical copies of the embedding
++        res_hc = ggml_repeat_4d(ctx0,
++                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
++                n_embd, hc, n_tokens, 1);
++        cb(res_hc, "hc_init", -1);
++        // make sure hc_init is in the same graph split as the first layer (-sm tensor)
++        ggml_build_forward_expand(gf, res_hc);
++    } else {
++        res_hc = carry_in("res_hc");
++    }
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    for (int il = lm_il0; il < lm_il1; ++il) {
+         const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+ 
+         if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+@@ -613,6 +628,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         cb(res_hc, "l_last", il);
+     }
+ 
++    if (!lm_last()) {
++        carry_out("res_hc", res_hc);
++        return;
++    }
++
+     // the MTP head reads the hc-wide residual, before the final mixer
+     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+     cb(res->t_h_nextn, "h_nextn", -1);
+-- 
+2.43.0
+

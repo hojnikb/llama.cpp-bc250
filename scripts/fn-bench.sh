@@ -15,7 +15,7 @@
 #   ./fn-bench.sh rev39 MODEL.gguf         # rev 39: NemoChonk-Nano only: speed rows with the USB copy, fixed-text speed and KL (~2 h; FN_PARTS)
 #   ./fn-bench.sh rev381 MODEL.gguf        # rev 38.1: NemoChonk speed (read-ahead, fused kernels, reuse, sampling), Flash-Next, Inkling, KL (~2.5 h; FN_PARTS)
 #   ./fn-bench.sh rev38 MODEL.gguf         # rev 38 (= rev37 mode): everything so far: Inkling-2, Flash-Next, NemoChonk, KL (~2 h; FN_PARTS)
-#   ./fn-bench.sh rev30 MODEL.gguf         # rev 30: the new presets (B = 1, q8_0 KV), quality-exact, the fitted predictor, mirror + routing, ub 4096, KL (~90 min)
+#   ./fn-bench.sh rev30 MODEL.gguf         # rev 30: the new presets (B = 1, q8_0 KV), quality-exact, mirror + routing, ub 4096, KL (~90 min)
 #   ./fn-bench.sh rev29 MODEL.gguf         # rev 29: substitution cache-aware routing (--moe-route-bias), q8_0 KV, ubatch 4096, KL (~75 min)
 #   FN_MIRROR=DIR ./fn-bench.sh rev28 MODEL.gguf  # rev 28: a second drive (--moe-mirror): disk test, copy check, decode rows (~50 min)
 #   ./fn-bench.sh rev27 MODEL.gguf         # rev 27 on the new llama.cpp base: the presets with the new defaults, KL divergence (~45 min)
@@ -2672,31 +2672,19 @@ rev32-replay)
     ;;
 rev30)
     # rev 30: balanced and quality with substitution routing (B = 1) and a q8_0 KV cache by default, quality-exact (no
-    # routing), B = 0.5, the KV cache in F16 for comparison; the fitted read-ahead predictor (--moe-predictor, if
-    # fn-pred-calibrate.sh made one) against the next layer's router, also for quality with 2 experts read ahead; the
+    # routing), B = 0.5, the KV cache in F16 for comparison; quality with 2 experts read ahead; the
     # mirror on a USB drive together with routing (if a copy is found); a prompt longer than 4096 tokens with
     # --nvme-ubatch 4096; then the KL divergence (one sequence, one token at a time).
     printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
     export GGML_SCHED_TIMING=128
     echo "# governor: $(fn_gov_status)"
-    pred=${FN_PRED:-$(python3 - "$model" <<'PY'
-import os, re, sys
-b = re.sub(r"(-[0-9]{5}-of-[0-9]{5})?\.gguf$", "", os.path.basename(sys.argv[1]))
-print(os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "llama.cpp-bc250", b + ".fnpred"))
-PY
-)}
-    [ -f "$pred" ] && echo "# fitted predictor: $pred ($(du -h "$pred" | cut -f1))" || { echo "# no fitted predictor ($pred): fn-pred-calibrate.sh makes one; no predictor rows"; pred=; }
     server_run "balanced" --nvme-mode on --moe-preset balanced
     server_run "balanced-route05" --nvme-mode on --moe-preset balanced --moe-route-bias 0.5
     server_run "balanced-noroute" --nvme-mode on --moe-preset balanced --moe-route-bias 0
     server_run "balanced-f16kv" --nvme-mode on --moe-preset balanced -ctk f16 -ctv f16
     server_run "quality" --nvme-mode on --moe-preset quality
     server_run "quality-exact" --nvme-mode on --moe-preset quality-exact
-    if [ -n "$pred" ]; then
-        server_run "balanced-pred" --nvme-mode on --moe-preset balanced --moe-predictor "$pred"
-        server_run "quality-ra2" --nvme-mode on --moe-preset quality --moe-read-ahead 2
-        server_run "quality-ra2-pred" --nvme-mode on --moe-preset quality --moe-read-ahead 2 --moe-predictor "$pred"
-    fi
+    server_run "quality-ra2" --nvme-mode on --moe-preset quality --moe-read-ahead 2
     server_run "balanced-mirror" --nvme-mode on --moe-preset balanced --moe-mirror auto
     f=$(latest balanced-mirror.log)
     if [ -n "$f" ] && grep -q "found by --moe-mirror auto" "$f"; then
@@ -2707,7 +2695,7 @@ PY
     fi
     FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-380} server_run "balanced-long" --nvme-mode on --moe-preset balanced
     FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-380} server_run "balanced-long-ub4096" --nvme-mode on --moe-preset balanced --nvme-ubatch 4096
-    for l in balanced balanced-route05 quality balanced-pred quality-ra2 quality-ra2-pred balanced-mirror; do
+    for l in balanced balanced-route05 quality quality-ra2 balanced-mirror; do
         f=$(latest "$l.log"); [ -n "$f" ] || continue
         r=$(grep -h "flashnext route: [0-9]" "$f" 2>/dev/null | tail -n 1 | sed 's/.*flashnext route: //' || true)
         p=$(grep -h "flashnext prefetch: [0-9]* predicted" "$f" 2>/dev/null | tail -n 1 | sed 's/.*flashnext prefetch: //' | cut -c1-170 || true)
@@ -2727,10 +2715,9 @@ PY
             kld_run balanced-route05   --moe-preset balanced --moe-route-bias 0.5 "${cm[@]}" "${kb[@]}"
             kld_run balanced-noroute   --moe-preset balanced --moe-route-bias 0 "${cm[@]}" "${kb[@]}"
             kld_run balanced-f16kv     --moe-preset balanced -ctk f16 -ctv f16 "${cm[@]}" "${kb[@]}"
-            [ -n "$pred" ] && kld_run balanced-pred --moe-preset balanced --moe-predictor "$pred" "${cm[@]}" "${kb[@]}"
             kld_run quality            --moe-preset quality "${kb[@]}"
             kld_run quality-exact      --moe-preset quality-exact "${kb[@]}"
-            kld_table balanced balanced-route05 balanced-noroute balanced-f16kv ${pred:+balanced-pred} quality quality-exact || true
+            kld_table balanced balanced-route05 balanced-noroute balanced-f16kv quality quality-exact || true
         else
             echo "    reference run failed, see $out.kld-ref.log"; tail -n 5 "$out.kld-ref.log" | sed 's/^/    /'
         fi

@@ -7,7 +7,6 @@
 #   LLAMA_ARG_SITU_FUSED=0  SITU activation as separate ops (rev 4)
 #   LLAMA_ARG_CONV_FUSED=0  short convolutions with taps, residual and scale as separate ops (rev 6)
 #   LLAMA_ARG_GATE_FUSED=0  loop-controller tail as separate ops (rev 7)
-#   LLAMA_ARG_MIX_DIRECT=0  depth mixes through the f16-staged matmul (rev 6; decode only since rev 7)
 #   LLAMA_ARG_CONV_SPLIT=0  decode convolutions with the concat and the state copy as separate ops (rev 9)
 #   LLAMA_ARG_CTRL_FUSED=0  decode loop controllers as 6 ops instead of 2 (rev 9)
 #   LLAMA_ARG_CLIP_FUSED=0  Q/K/R clip as separate mul, l2_norm, scale, mul ops (rev 12)
@@ -47,22 +46,17 @@ bench_row() {
     fi
 }
 
-ALL_OFF=(LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0 LLAMA_ARG_CLIP_FUSED=0 LLAMA_ARG_REL_BIAS_MV=0)
-# rev 19 default = the rev 17 graph; the norm-after-mix fusion (rev 19 shader) is opt-in
-MIXNORM=(LLAMA_ARG_MIX_NORM_FUSED=1)
-REV5=(LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0 GGML_VK_MAX_NODES_PER_SUBMIT=100)
+ALL_OFF=(LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0 LLAMA_ARG_CLIP_FUSED=0)
+REV5=(LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0 GGML_VK_MAX_NODES_PER_SUBMIT=100)
 
-log "== 1) rev 19 default (= rev 17 graph) vs the norm-after-mix fusion with rev 19's shader, twice"
-log "   (rev 18: both of its changes on 58.9, rev 17 graph 61.2, rel-bias mat-vec alone 57.6, norm fusion alone 61.0)"
+log "== 1) the defaults, twice"
 fn_gpu_sample "$out.gpu" > /dev/null 2>&1 &
 gpu_pid=$!
 for pass in 1 2; do
-    bench_row "rev19         " X=1                      -p 512 -n 128
-    bench_row "mix-norm      " "${MIXNORM[@]}"          -p 512 -n 128
+    bench_row "defaults      " X=1                      -p 512 -n 128
 done
 log "-- at depth 4096"
-bench_row "rev19         " X=1                      -p 0 -n 128 -d 4096
-bench_row "mix-norm      " "${MIXNORM[@]}"          -p 0 -n 128 -d 4096
+bench_row "defaults      " X=1                      -p 0 -n 128 -d 4096
 kill $gpu_pid 2>/dev/null || true; wait $gpu_pid 2>/dev/null || true
 log "   $(fn_gpu_summary "$out.gpu") (section 1, prompt and decode)"
 
@@ -82,8 +76,7 @@ kld() {
     env "$@" "${ppl[@]}" --kl-divergence-base "$base" --kl-divergence 2>&1 |
         grep -E "^Mean PPL\(Q\)/|^Mean    KLD|^Maximum KLD|^Same top p" | sed "s/^/  $label: /" | tee -a "$out"
 }
-kld "rev19 (defaults)         " X=1
-kld "rev19, mix-norm          " "${MIXNORM[@]}"
+kld "defaults                 " X=1
 kld "unfused again            " "${ALL_OFF[@]}"
 rm -f "$base"
 
@@ -103,12 +96,12 @@ dump() { # name, ngl, env...
 cmp_dump() { python3 "$here/fn-dump-compare.py" "$dumpdir/$1.bin" "$dumpdir/$2.bin" "$3" -v > "$dumpdir/$3.txt" 2>&1; grep "^summary" "$dumpdir/$3.txt" | tee -a "$out"; }
 dump gpu-unfused   999 "${ALL_OFF[@]}"
 dump gpu-unfused2  999 "${ALL_OFF[@]}"
-dump gpu-situ      999 LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0
-dump gpu-conv      999 LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0
+dump gpu-situ      999 LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0
+dump gpu-conv      999 LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0
 dump gpu-nofusion  999 "${ALL_OFF[@]}" GGML_VK_DISABLE_FUSION=1
 dump cpu-unfused   0   "${ALL_OFF[@]}"
-dump cpu-situ      0   LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0
-dump cpu-conv      0   LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_DIRECT=0
+dump cpu-situ      0   LLAMA_ARG_CONV_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0
+dump cpu-conv      0   LLAMA_ARG_SITU_FUSED=0 LLAMA_ARG_GATE_FUSED=0 LLAMA_ARG_MIX_FUSED=0
 cmp_dump gpu-unfused gpu-unfused2 gpu-determinism
 cmp_dump gpu-unfused gpu-situ     gpu-situ
 cmp_dump gpu-unfused gpu-conv     gpu-conv

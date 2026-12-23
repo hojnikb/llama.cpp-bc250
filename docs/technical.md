@@ -3,7 +3,7 @@
 The full reference for the options, how each part works, and the board measurements of
 every revision. The project page is [https://hojnikb.github.io/llama.cpp-bc250/](https://hojnikb.github.io/llama.cpp-bc250/); the sources are at [https://github.com/hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250).
 
-Since rev 35 the patches apply to llama.cpp **b13358** (08c00f2); revisions 31–34 were built on
+Rev 42 applies to llama.cpp **b13666** (24dd489); `patches/BASE` names the release. Rev 35 was built on b13358 (08c00f2), revisions 31–34 were built on
 b13235 (6790357), revisions 27–30 on b13190 (e43fe3b), revisions 1–26 on b13019 (7f6ead1). The build is called *flashnext* in the logs.
 
 A llama.cpp build with three main additions, made to sit in Unsloth Studio's custom
@@ -45,7 +45,6 @@ separate entries (Studio refuses `--flag=value`):
 | `--moe-preset balanced` | 3..6 experts/token until 60% of the router mass, the 4th to 6th only if already in the GPU cache (rev 22), substitution routing B = 1 (rev 30), 32k context, thinking cap 1024 |
 | `--moe-preset quality` | 4..8 experts/token until 80% of the router mass, substitution routing B = 1 (rev 30), 64k context, no thinking cap |
 | `--moe-preset quality-exact` | rev 30: quality without substitution routing (the router's own experts), alias `exact` |
-| `--moe-predictor off\|auto\|FILE` | off | rev 30, experimental: read-ahead guesses from a predictor fitted to the model (`fn-pred-calibrate.sh` → `~/.cache/llama.cpp-bc250/<model>.fnpred`) instead of the next layer's router. Env `LLAMA_ARG_MOE_PREDICTOR`, `FLASHNEXT_PREDICTOR` |
 | `--moe-read-ahead N` | preset: balanced 2, others 0 | rev 30: experts of the next layer read ahead per layer while decoding. Env `LLAMA_ARG_MOE_READ_AHEAD`, `FLASHNEXT_PREFETCH_K` |
 | `-ctk`/`-ctv` | q8_0 in NVMe mode (rev 30) | the KV cache type; NVMe mode uses q8_0 with flash attention unless one is given (`FLASHNEXT_KV_Q8=0` keeps F16) |
 | `--moe-preset quality --moe-cache-aware 4` | quality, but the 5th to 8th expert only if already in the GPU cache: rev 22 measured ~166 vs 227 ms per token and a KL divergence of 0.17 (quality 0.10, balanced 0.30) |
@@ -662,38 +661,33 @@ quality with B = 1, q8_0 KV (more room for the expert cache), a long prompt with
 each. Its KL runs decode one sequence at a time (`-b` = context), because substitution
 routes single-token ubatches only, so their numbers do not compare with earlier revisions'.
 
-### Rev 30: the fitted read-ahead predictor (experimental)
+### Rev 30: the fitted read-ahead predictor (removed in rev 42)
 
-The read-ahead guesses layer l+1's experts from layer l's MoE input x_l, using the router
-of layer l+1: top-k of W_{l+1} x_l. The input changes between layers, so the guess misses
-a share of the time. AIEngineOnSmallUniMem (S15/S17) fits, per layer,
-P_l = W_{l+1}^T + M, with a ridge correction M = (XᵀX + λ·tr/H·I)⁻¹ Xᵀ(Z − X W_{l+1}ᵀ).
-Here X holds layer l's MoE inputs and Z the logits layer l+1 actually computed. They
-measured precision@10 going from 0.698 to 0.756.
+Rev 30 could guess the next layer's experts with a matrix fitted to the model (a ridge correction of that layer's router, after
+AIEngineOnSmallUniMem) instead of with the router itself. It guessed much better and ran no faster: balanced took 93.4 ms a token
+with it against 89.3 in the first board run, 93.0 against 93.2 in the second. The disk is busy all the time, so better guesses only
+change the order of the reads. Rev 42 removed it, with `--moe-predictor`, `FLASHNEXT_PRED_DUMP` and its two scripts.
 
-- **Dump** (`FLASHNEXT_PRED_DUMP=DIR`):
-  - The copy callback of every layer writes the layer's MoE input as F16, tagged by
-    ubatch: `moe-inputs.bin`.
-  - Each router is written once, as F32: `router.bin`.
-  - Capped by `FLASHNEXT_PRED_DUMP_MAX_MIB` (6144).
-- **Fit** (`fn-pred-fit.py`, numpy):
-  - Pairs layers l and l+1 by ubatch and holds out the last 20% of the tokens.
-  - Scores the router and λ ∈ {0.01 … 3} on three hit rates:
-    - top2-in-top6: what balanced reads ahead against its Dynamic K 3..6;
-    - top4-in-top8;
-    - prec@10.
-  - Refits the best λ on all tokens and writes FNPR: a header, then per layer
-    `u32 l` + F16 [n_expert][n_embd].
-- **Use** (`--moe-predictor`):
-  - The matrices go to the GPU (Flash-Next: 47 × 2560 × 512 × 2 B ≈ 120 MiB, taken off
-    the expert cache).
-  - The prediction graph multiplies by P_l instead of W_{l+1}. Nothing else changes.
-  - Without substitution routing the output is identical; only the reads change. With
-    routing, the read-ahead entries count as ready, so better guesses also mean more
-    substitutes.
-- **Note:** Flash-Next's hidden size is 2560, so the fit needs well over 2560 tokens.
-  The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
-  and are not recorded).
+### Rev 42: b13666, six patches
+
+**The series.** The eighteen patches of rev 41.5 followed the revisions, so later ones kept rewriting earlier ones: 13,924 changed lines
+for a result of 11,897. They are now six, by subject. The cleanup was checked on the old base first: 14 runs on small random models
+(NemoChonk, Flash-Next, Qwen 3.5 MoE, Inkling-2; regular and NVMe mode, single tokens and prompts) gave the same perplexities and
+cache hit rates as rev 41.5, digit for digit.
+
+**What went.** The fitted predictor (above), the two Inkling fusions that measured slower or neutral in rev 18, and the switch for the
+mix layout that upstream now has. About 250 comments lost their "rev NN:" prefix; those that cite a measurement kept it.
+
+**The new base.** Flash-Next, Qwen 3.5 MoE and Inkling-2's decoding give identical results on b13666; Inkling-2's prompts differ in the
+sixth digit (upstream's OUT_PROD mix). NemoChonk differs, also in regular mode, and `llama-fn-dump` shows where: a small matrix product in the
+gated delta net (result 3 × 256 there) went through the general matmul shader, which rounds f32 inputs through f16 (3e-4 off the CPU's result), and since
+#35102 a shader for very small K computes it in f32, equal to the CPU to the last bit. KLD on the small model against rev 41.5's
+exact run: quality 0.0920 (before 0.0933), balanced 0.1020 (0.1021).
+
+**Upstream changes that matter here:** #35102 (above, once per delta-net layer and token), #27332 (batches of up to 64 tokens use the
+mat-vec path for the expert matrices, so short prompts), #34419 (faster get_rows for short rows). None of them is measured on the
+board yet. Upstream's own settings file moves from `~/.config/llama.cpp` to `~/.config/llama` (#35229); this project's files stay in
+`~/.cache/llama.cpp-bc250`.
 
 ### Rev 41.5: what drafting costs, and its memory
 
@@ -1378,8 +1372,9 @@ so rev 6 cuts about 1,050 of them:
   `LLAMA_ARG_CONV_FUSED=0` turns it off.
 - the depth-attention mixes write their result as rows, so the Q/K/V inputs and
   the loop messages are views instead of copies (~240 copies per token).
-  `LLAMA_ARG_MIX_DIRECT=0` turns it off. Since rev 7 only for decoding: for
-  prompt batches the swapped matmul was 5% slower, so prompts use the old path.
+  Since rev 7 only for decoding: for prompt batches the swapped matmul was 5%
+  slower. Upstream uses this layout for both since b13666 (#35255), so rev 42
+  dropped the switch for it.
 
 Measured in rev 6: decode 46.0 → 49.2 tok/s (+7%; the convolutions +6%, the
 mixes +1%), dispatches per token 4,799 → 4,040, about 1.9 µs saved per removed
@@ -1473,11 +1468,8 @@ together **lost 4%**: 58.9 tok/s against 61.2 for the rev 17 graph. The batched
 mat-vec for the relative bias alone: 57.6, because the mat-vec shader took 26 µs for
 its 24 tiny mat-vecs where the general matmul took 12.4. The norm fusion alone:
 61.0, neutral; its shader had every thread recompute all the softmax weights and
-the mean square. So since rev 19 both are **off by default**
-(`LLAMA_ARG_REL_BIAS_MV=1`, `LLAMA_ARG_MIX_NORM_FUSED=1` turn them on), and the
-norm fusion's shader takes those once per workgroup; `fn-profile.sh` measures it
-against the default. Its output difference was slightly lower than without (KL
-divergence 0.00233 vs 0.00260), so it stays a candidate.
+the mean square. So since rev 19 both were off by default,
+and rev 42 removed them.
 
 Rev 18's two changes:
 
@@ -1487,12 +1479,12 @@ Rev 18's two changes:
   each. `ggml_depth_mix_norm` folds it into the mix: the scores op also takes the
   dot products between the states (a few extra workgroups), so the mix op knows
   each mixed row's mean square from the softmax weights before it writes the row,
-  and writes it normalized and scaled. `LLAMA_ARG_MIX_NORM_FUSED=0` turns it off.
+  and writes it normalized and scaled.
 - **The relative-position bias as a batched mat-vec.** Each full-attention layer
   multiplied its 24 heads' R vectors by the shared bias weight as one 24-column
   matmul, which went through the general matmul shader (48 × 12.4 µs per token)
   and its f16 staging; as 24 batched f32 mat-vecs it is exact to f32 (6e-8 against
-  a double reference, the old path 3e-4). `LLAMA_ARG_REL_BIAS_MV=0` turns it off.
+  a double reference, the old path 3e-4).
 - The depth-mix scores op uses subgroup reductions where the device runs full
   subgroups, as llama.cpp's own rms_norm does.
 

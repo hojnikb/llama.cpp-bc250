@@ -26,7 +26,10 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 41.5).** With **Omko's IQ3_XXS quant** NemoChonk runs at **28–29 tok/s** balanced and **18–21 tok/s**
+> **Test status (rev 42).** Rev 42 moves the patches to llama.cpp b13666 and tidies them up; it adds no features. It has been
+> tested in the sandbox only. All speeds below are from revisions 41.2 to 41.5 on the board.
+>
+> **Board results.** With **Omko's IQ3_XXS quant** NemoChonk runs at **28–29 tok/s** balanced and **18–21 tok/s**
 > quality, and about 25 with quality's faster setting. The board run of rev 41.4 (2026-12-23) showed that the warm start
 > while idle works: 13.4 s instead of 18.9 s for the first prompt and reply after a start. It is the default from
 > rev 41.5 on. Drafting with NemoChonk's MTP head works too, but it is slower than not drafting, so it stays off. A
@@ -36,11 +39,11 @@ model that actually fits, it is plain upstream llama.cpp and minds its own busin
 > **Don't use rev 41 with `--moe-layer-major 1`:** it runs the board out of memory. Rev 41.1 fixed that.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
-> Studio's custom llama.cpp folder to get rev 38–41.5.
+> Studio's custom llama.cpp folder to get rev 38–42.
 
 ## Which models
 
-The build is llama.cpp **b13586**, so it loads everything mainline loads. What the patches do depends on whether the
+The build is llama.cpp **b13666**, so it loads everything mainline loads. What the patches do depends on whether the
 model fits in the board's memory:
 
 | model | mode | status |
@@ -284,7 +287,7 @@ don't care about the GPU governor: they keep the GPU busy enough on their own.
 ### NemoChonk-Nano (Mistral 5 Nano)
 
 **NemoChonk-Nano-95B-A7B-Preview** (95B total, 7B active, 512 experts, top-10, MXFP4 experts) is supported by mainline
-llama.cpp since b13445 (this build: b13586). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
+llama.cpp since b13445 (this build: b13666). Rev 37 adds NVMe mode for it: 44.6 GiB of experts stream from the disk, 4.3 GiB go on the GPU.
 Recommended for the board: [Omko's IQ3_XXS](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF)
 (one file, 41.4 GB; 33.1 GiB of experts), the fastest one measured:
 
@@ -331,7 +334,7 @@ hf download omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF \
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
-./build.sh                      # clones llama.cpp b13586, applies the patches, builds
+./build.sh                      # clones llama.cpp b13666, applies the patches, builds
 ```
 
 Now make a coffee: since b13358 llama.cpp builds its own Shaderc (with glslang and SPIRV-Tools,
@@ -412,9 +415,7 @@ cd dist/llama.cpp-bc250
     32k they drop back to 1024.
 - **I/O engine:**
   - staged uploads through pinned memory;
-  - read-ahead of the next layer's predicted experts. Since rev 30 the guesses can come
-    from a predictor fitted to your model (`fn-pred-calibrate.sh`, then
-    `--moe-predictor auto`), experimental. Since rev 38.1 four threads share each read in 256 KiB chunks and the
+  - read-ahead of the next layer's predicted experts, guessed with the next layer's router. Since rev 38.1 four threads share each read in 256 KiB chunks and the
     USB copy is read too (`FLASHNEXT_PREFETCH_THREADS=2 FLASHNEXT_PREFETCH_MIRROR=0` is the rev 38 way);
   - the next GPU submission is recorded while the expert reads are still running.
 - **Elastic expert cache.** When the rest of the system needs memory, the cache gives
@@ -529,35 +530,20 @@ Every option, its default and the measurements behind it are in
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout b13586                         # the release in patches/BASE
+git checkout b13666                         # the release in patches/BASE
 git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The eighteen patches:
-1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
-   cache replaces.
-2. **ggml:** the Vulkan backend and the scheduler.
-3. **llama:** the expert cache, the graph and the models.
-4. **common/tools:** the launcher and the options.
-5. **NemoChonk** in NVMe mode, and the layer-major fix (rev 37).
-6. **rev 38:** the memory fixes (NemoChonk's KV estimate, one server slot, the reserve, the staging buffer).
-7. **rev 38.1:** the read-ahead in chunks and from the USB copy, the fused down projection with substitution routing,
-   the top-p sort, command buffer reuse.
-8. **rev 39:** read-ahead in every NemoChonk preset, top-p in three passes.
-9. **rev 40:** the prompt room (opt-in): compute buffers freed after prompts, the elastic cache grows into them.
-10. **rev 40.1:** cache banks capped at the GPU's op limit, the prompt room fixed, NemoChonk's fast with routing.
-11. **rev 40.2:** the prompt room gives back exactly what the compute buffers need, compacts before shrinking and
-    allocates growth ahead.
-12. **rev 40.3:** a margin for prompts in the room, 64k and 4096-token prompts with it (its indexer chunks are taken
-    out again by the next patch).
-13. **rev 41:** the prompt room by default for NemoChonk, layer-major prompts with read-ahead.
-14. **rev 41.1:** the memory of layer-major prompts counted once, their read-ahead reworked and off by default.
-15. **rev 41.2:** layer-major prompts by default for NemoChonk, the cache uses all free memory while decoding, the
-    read-ahead removed.
-16. **rev 41.3:** NemoChonk's quality preset substitutes half as eagerly with experts under 3.5 bits.
-17. **rev 41.4:** the warm start while idle, routing and read-ahead for the batches that check drafts.
-18. **rev 41.5:** the warm start while idle is the default; the memory that MTP drafting needs is counted.
+The six patches (rev 42 sorted the eighteen of rev 41.5 by subject; what each revision did is in the
+[changelog](https://github.com/hojnikb/llama.cpp-bc250/blob/main/CHANGELOG.md)):
+1. **llama: revert** upstream's prefill-scratch MoE cache (#33473), which this project's expert cache replaces.
+2. **ggml:** the Vulkan backend and the scheduler: buffers that can grow and shrink, compute buffers that can be freed,
+   fused ops for Flash-Next and Inkling-2.
+3. **llama: top-p** without sorting the whole vocabulary. Works without the other patches.
+4. **llama: the expert cache**, reading from the disk, routing, layer-major prompts, the warm start.
+5. **models:** the graphs of NemoChonk, Qwen 3.5 MoE, Flash-Next and Inkling-2.
+6. **common, server, tools:** the launcher, the presets and the options.
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -663,8 +649,7 @@ built folder.
 - `fn-log-summary.sh` reads a llama-server log (by default the newest one Unsloth Studio
   wrote) and prints the settings, each request's speed, the decode breakdown, and anything
   that differs from the board runs (KV type, slots, a small expert cache, memory running low).
-- `fn-rev30-test.sh` measures the rev 30 presets, quality-exact, the fitted predictor
-  (it runs `fn-pred-calibrate.sh` first if there is none; needs numpy), the mirror
+- `fn-rev30-test.sh` measures the rev 30 presets, quality-exact, the mirror
   together with routing, and a 5000-token prompt with `--nvme-ubatch 4096`.
 - `fn-rev29-test.sh` measures substitution routing: speed with B = 1 and 2, q8_0 KV, a long
   prompt with `--nvme-ubatch 4096`, and the KL divergence of each.
@@ -677,7 +662,7 @@ This project has been built and tested on exactly one board: a BC-250, CachyOS, 
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
 archive of `./fn-rev41.5-test.sh` attached: board results are how defaults get changed around here.
-Rev 41.5 is rev 41.4 with one default changed and a memory fix for drafting; both were confirmed on the board on 2026-12-23.
+Rev 42 keeps the defaults of rev 41.5. A board run of the new base is still open: `FN_PARTS="start kl" ./fn-rev41.5-test.sh`.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
@@ -706,7 +691,7 @@ from tandem.cpp (MIT).
   (LaRazaDelSol): a Flash-Next engine for the PS5's sibling hardware. Ideas taken from it:
   - substitution cache-aware routing, and its measure of displaced router weight (rev 29);
   - routing only in the MTP draft (rev 29);
-  - the ridge-corrected read-ahead predictor (rev 30);
+  - the ridge-corrected read-ahead predictor (rev 30; it brought no speed here and was removed in rev 42);
   - the idea to try a q8_0 KV cache and bigger prompt batches.
 
   Written anew here for llama.cpp; no code copied.

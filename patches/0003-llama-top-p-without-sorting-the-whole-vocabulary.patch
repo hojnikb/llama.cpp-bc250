@@ -1,44 +1,18 @@
-From 171ca2acd18dbe9a43ebe6a2ff22a6dc387248cf Mon Sep 17 00:00:00 2001
+From 3d059cd632113bf9d2eba8cdfd9a083274a66a39 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 23:48:26 +0100
-Subject: [PATCH 08/18] common, llama: rev 39 read-ahead in every NemoChonk
- preset, top-p in three passes
+Date: Wed, 23 Dec 2026 20:37:00 +0100
+Subject: [PATCH 3/6] llama: top-p without sorting the whole vocabulary
 
-- launcher: NemoChonk gets read-ahead 2 in the presets that have none (quality,
-  quality-exact, fast) unless --moe-read-ahead is given. Rev 38.1 board, fixed text
-  2 x 512 tokens: quality 172.4 -> 161.0 ms a token, KL 0.080 -> 0.073; quality-exact
-  317.4 -> 310.5 ms with the same output. Flash-Next is unchanged.
-- sampler: top-p over more than 1024 unsorted candidates fuses the softmax with a
-  histogram of the mass over 256 logit buckets, gathers the tokens the cut can reach
-  and sorts only those (rev 38: softmax, then bucket sorts of the top 256 and of
-  everything). The same kept tokens; LLAMA_TOP_P_FULL_SORT=1 restores the old code.
+NemoChonk has 262144 tokens. Three passes over the candidates find the ones top-p can keep, and only those are sorted.
+LLAMA_TOP_P_FULL_SORT=1 restores the full sort.
 
 Assisted-by: Claude
 ---
- common/flashnext.cpp  |  7 ++++
- src/llama-sampler.cpp | 81 +++++++++++++++++++++++++++++++++++++++++--
- 2 files changed, 85 insertions(+), 3 deletions(-)
+ src/llama-sampler.cpp | 87 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 83 insertions(+), 4 deletions(-)
 
-diff --git a/common/flashnext.cpp b/common/flashnext.cpp
-index ef1a29560..b2e99ae52 100644
---- a/common/flashnext.cpp
-+++ b/common/flashnext.cpp
-@@ -968,6 +968,13 @@ void common_flashnext_apply(common_params & params) {
-     }
-     if (fn.prefetch_k < 0) {
-         fn.prefetch_k = pr.prefetch_k;
-+        // rev 39: NemoChonk's read-ahead guesses are good enough for every preset (rev 38.1 board, fixed 2 x 512 tokens:
-+        // quality 172.4 -> 161.0 ms a token and KL 0.080 -> 0.073; quality-exact 317.4 -> 310.5 ms, the same output; 98%
-+        // of what it read was used). fast had none and was slower than balanced (122 vs 84 ms); it does not change the
-+        // output there either. On Flash-Next it stays off outside balanced (rev 38.1: quality 120.4 -> 130.5 ms, 77% used)
-+        if (s.arch == "nemochonk" && fn.prefetch_k == 0) {
-+            fn.prefetch_k = 2;
-+        }
-     }
-     if (fn.cache_aware_rank < 0) {
-         fn.cache_aware_rank = pr.cache_aware_rank;
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index 1a020977d..58049cfc9 100644
+index d8cd441a5..782123445 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -1560,13 +1560,89 @@ static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_d
@@ -49,7 +23,7 @@ index 1a020977d..58049cfc9 100644
 +
 +    static const bool full_sort = getenv("LLAMA_TOP_P_FULL_SORT") != nullptr; // the old way, for comparisons
 +
-+    // flashnext rev 39: with a large vocabulary (262144 tokens of NemoChonk, Studio's top_k 0) the softmax, a histogram
++    // flashnext: with a large vocabulary (262144 tokens of NemoChonk, Studio's top_k 0) the softmax, a histogram
 +    // of the probability mass over logit buckets and the gather of the tokens the cut can reach are three passes, and
 +    // only those tokens are sorted. Every token in a bucket above the cut bucket is kept, so the sorted prefix is the
 +    // same as with a full sort (ties aside). Rev 38: softmax (3 passes), then a bucket sort of the top 256 and, when
@@ -133,14 +107,20 @@ index 1a020977d..58049cfc9 100644
      // if not sorted, try adaptive top-k sorting
      if (!cur_p->sorted && cur_p->size > 1024) {
          k = std::min<size_t>(256, cur_p->size);
-@@ -1596,7 +1672,6 @@ static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_d
-         // ~11 ms per token with top_k 0, top_p 0.95 vs ~1 ms when the mass is within the first few thousand tokens);
-         // when the sorted part holds less than half of p, the rest is spread thin and the whole vocabulary is sorted
-         if (!cur_p->sorted && i == k - 1 && k < cur_p->size) {
--            static const bool full_sort = getenv("LLAMA_TOP_P_FULL_SORT") != nullptr; // the old way, for comparisons
-             k = full_sort || cum_sum < 0.5f*ctx->p ? cur_p->size : std::min<size_t>(cur_p->size, k*8);
+@@ -1592,8 +1668,11 @@ static void llama_sampler_top_p_apply(struct llama_sampler * smpl, llama_token_d
+         }
+ 
+         // we exceeded the current top-k heuristic -> increase k and continue
+-        if (!cur_p->sorted && i == k - 1) {
+-            k = cur_p->size;
++        // flashnext: in steps of 8x instead of sorting the whole vocabulary at once (262144 tokens of NemoChonk:
++        // ~11 ms per token with top_k 0, top_p 0.95 vs ~1 ms when the mass is within the first few thousand tokens);
++        // when the sorted part holds less than half of p, the rest is spread thin and the whole vocabulary is sorted
++        if (!cur_p->sorted && i == k - 1 && k < cur_p->size) {
++            k = full_sort || cum_sum < 0.5f*ctx->p ? cur_p->size : std::min<size_t>(cur_p->size, k*8);
              llama_token_data_array_partial_sort(*cur_p, k, buf_sort);
              pdata = buf_sort.data();
+         }
 -- 
 2.43.0
 

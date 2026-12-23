@@ -28,8 +28,6 @@ echo
 echo "== settings"
 g -m1 "flashnext: NVMe mode for" | strip | cut -c1-200
 g -m1 "flashnext: preset" | strip | fold -s -w 118 | sed 's/^/  /'
-g -m1 "flashnext: read-ahead predictor\|moe-predictor auto: no" | strip
-g "flashnext predictor:" | strip | head -n 2
 g -m1 "llama_context: n_ctx  " | strip
 slots=$(g -m1 "llama_context: n_seq_max" | grep -oE '[0-9]+$')
 echo "parallel slots: ${slots:-?}"
