@@ -695,6 +695,35 @@ measured precision@10 going from 0.698 to 0.756.
   The calibration collects ~12k (decode tokens; prompt batches over 32 tokens bypass the cache
   and are not recorded).
 
+### Rev 41.4: warm start while idle, routing for batches that check drafts
+
+**Warm start while idle.** `--moe-warm on` reads the hot list before the server listens. With `idle`, the server's task loop calls
+`llama_flashnext_warm_step()` whenever its queue is empty. A step takes the next 32 experts of the list (sorted by CRF) that are
+not cached, plans them into free slots and reads them in one batch; then the queue is checked again. It runs on the thread
+that decodes, so it cannot overlap with a request. Nothing is evicted for it: when no slot is free it stops, and tries again in
+the next pause (the cache grows while decoding). The memory monitor does not count these steps as computing, so they don't make
+the cache grow by themselves.
+
+**Drafts.** Checking N drafts is one batch of N + 1 tokens. Until now the routing candidates and the predicted experts were only
+computed for one token, so a checking batch loaded every expert that was not cached. `--moe-spec-tokens` (1–8) sets the largest
+batch that gets both.
+- A slot map maps an expert to its slot, which is enough for one token. Two tokens may want different substitutes for the same
+  expert, or one may keep it, so the slot map has one section of 2 × n_expert entries per token, and the lookup adds
+  t × 2 × n_expert to the ids of token t.
+- Each token is routed on its own. Then a substitution is taken back if another token of the batch loads the displaced expert
+  anyway.
+- The predicted experts of all tokens go to the read-ahead, which skips duplicates.
+- With drafts, the log's "decode per token" times are per step: the checking batch plus the MTP block's calls.
+
+With one token per batch nothing changes: the KLD run of the previous build is reproduced digit for digit.
+
+What drafting can gain is an estimate until the board has run it. With Omko's IQ3_XXS about 27 of balanced's 34 ms a token are
+not disk time, and a batch of 3 tokens should pay most of that once. Against it stand the reads for three tokens, the draft
+passes and the drafts that are thrown away.
+
+**The KLD runs' cache.** `set_prompt_room` also lifts the cache's limit to its capacity. It was only called when the prompt's
+compute buffers were larger than decoding's, which is never true at ubatch 1.
+
 ### Rev 41.3: the quality preset and the quant
 
 The quality preset's KLD has three parts: the quant, dynamic K (4–8 experts at 80% of the router's weight) and the

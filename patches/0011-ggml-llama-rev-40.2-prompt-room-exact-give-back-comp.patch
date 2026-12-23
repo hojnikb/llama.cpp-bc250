@@ -1,7 +1,7 @@
 From a38c0426627e872e37842e72aaf8509d95c526e0 Mon Sep 17 00:00:00 2001
 From: hojnikb <hojnikb@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 19:09:55 +0100
-Subject: [PATCH 11/16] ggml, llama: rev 40.2 prompt room: exact give-back,
+Subject: [PATCH 11/17] ggml, llama: rev 40.2 prompt room: exact give-back,
  compaction, growth allocated ahead
 
 - ggml-alloc: a grow callback runs before the compute buffers are

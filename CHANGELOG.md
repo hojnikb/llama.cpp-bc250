@@ -5,7 +5,54 @@
 Each revision was measured on the BC-250 before its changes became defaults. The full
 measurements are in [docs/technical.md](docs/technical.md).
 
-## rev 41.3 — rev 41.2's board results: Omko's IQ3_XXS recommended, quality adjusted for 3-bit quants (2026-12-22)
+## rev 41.4 — rev 41.3's board results: the defaults stay; warm start while idle, groundwork for MTP drafting (2026-12-23)
+Rev 41.3 board run (fn-rev413-test-20261223-003634, 44 min, kernel 7.4.0, Omko's IQ3_XXS with a USB copy, ~20% of the reads). No
+watchdog kills, lowest MemAvailable ~990 MiB.
+
+| row | KLD | same top token | tok/s | fixed text, ms a token (at a steady disk) |
+|---|---|---|---|---|
+| quality: 4–8 experts at 80%, bias 0.5, read-ahead 2 | 0.067 ± 0.004 | 89.2% | 20.6 | 107.7 (97) |
+| the same once more | 0.065 | 88.2% | 18.1 | 98.3 (99) |
+| read-ahead 3 | 0.065 | 89.0% | 18.4 | 97.9 (99) |
+| read-ahead 4 | 0.065 | 88.0% | 18.7 | 102.6 (105) |
+| 4–8 experts at 90% | 0.051 ± 0.003 | 89.0% | 16.0 | 126.9 (115) |
+| 5–10 experts at 90% | 0.046* | 88.6% | 14.5 | 93.5* |
+| 5–10 at 90%, read-ahead 3 | 0.044* | 89.0% | 14.4 | 117.1* |
+| balanced (bias 1) | 0.207 ± 0.013 | 80.4% | 28.7 | 65.2 (54) |
+| balanced, bias 0.5 | 0.184 ± 0.011 | 81.6% | 27.4 | 66.5 (64) |
+
+\* with an 8.7 GiB cache; the other KLD rows had 6.1 GiB (see Changes).
+
+| warm start (balanced, everyday requests, two pairs) | first reply | ready after | launch to the end of the first reply |
+|---|---|---|---|
+| off | 12.8 tok/s | 9.9 s | 28.3 s |
+| `--moe-warm on` | 16.7 | 16.1 s | 30.1 s |
+
+Findings:
+- **None of the four options became a default.** Read-ahead 3 and 4 gain neither speed nor KLD. More experts lower the KLD for
+  17–25% less speed (`--moe-dynamic-k 4:8:0.9` is the better of the two). Balanced with bias 0.5 gives 11% less KLD for ~5%
+  less speed; quality with bias 1 (24.9 tok/s, 0.097) is the better middle.
+- **The warm start works, but loading before the server answers costs what it saves.**
+- Two equal rows were 20.6 and 18.1 tok/s: differences under ~10% between rows of three replies mean nothing.
+- The disk had six slow spells of 10–60 s (2–4 times the usual time per missed expert), mostly under constant reading.
+  The USB drive's share rose in them, so it is mainly the M.2 drive; the cause is not known.
+
+Changes (**sandbox-tested, not run on the board yet**; the defaults are those of rev 41.3):
+- **`--moe-warm idle`**: llama-server answers at once and reads the hot list into free cache slots while it has no request, 32
+  experts at a time (~0.1 s). A request goes first; the rest follows in the next pause, into slots that are still free.
+- **Groundwork for MTP drafting** (`--nvme-spec --spec-type draft-mtp`; Omko's files have the head built in): substitution
+  routing and read-ahead used to work on single tokens only, so every batch that checked drafts lost both.
+  `--moe-spec-tokens N` extends them to batches of up to N tokens; the default is the draft length + 1 with `--nvme-spec`,
+  else 1. In the sandbox, batches of 2–4 tokens have the KLD of single tokens (quality 0.089–0.090 against 0.093, balanced
+  0.101 against 0.102, small random model), and with every substitution blocked the output is identical.
+- **The KLD runs use the whole cache.** The elastic cache only grew when prompts needed more compute memory than decoding. With
+  one token per batch they need the same, so those runs stayed at 6.1 GiB with 3.6 GiB free and substituted a little more
+  than a server does. Servers were not affected.
+- One log line for an MTP block that is not loaded, instead of 27 "unused tensor" warnings.
+- `scripts/fn-rev41.4-test.sh` (fn-bench.sh rev414, ~45 min): MTP drafting, the idle warm start, KLD.
+- README: the new results; Omko's files do contain an MTP head.
+
+## rev 41.3 — rev 41.2's board results: Omko's IQ3_XXS recommended, quality adjusted for 3-bit quants (2026-12-22, board results in rev 41.4)
 Rev 41.2 board run (fn-rev412-test-20261222-173907, 44 min, kernel 7.4.0, USB copies of both models, ~20% of the reads).
 Smoke 3/3 with both files, no watchdog kills. om3 = Omko's IQ3_XXS (41.4 GB, its MTP head is not loaded), nc = UD-Q4_K_XL:
 

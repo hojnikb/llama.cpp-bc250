@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   ./fn-bench.sh rev414 MODEL.gguf        # rev 41.4: NemoChonk-Nano with Omko's IQ3_XXS: MTP drafting, warm start while idle (~45 min)
 #   ./fn-bench.sh rev413 MODEL.gguf        # rev 41.3: NemoChonk-Nano with Omko's IQ3_XXS: read-ahead 3/4, more experts, balanced with bias 0.5, warm start (~45 min)
 #   ./fn-bench.sh rev412 MODEL.gguf        # rev 41.2: NemoChonk-Nano: the new defaults, Omko's IQ3_XXS / IQ1_M against Q4 (~1 h)
 #   ./fn-bench.sh rev411 MODEL.gguf        # rev 41.1: NemoChonk-Nano only: the layer-major rows rev 41 ran out of memory in (~50 min)
@@ -31,7 +32,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev413 | rev412 | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | rev414 | rev413 | rev412 | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -144,6 +145,8 @@ server_run() { # label, server args... -> one TSV row
             return; }
         sleep 1
     done
+    # rev 41.4: FN_IDLE_S=N: a pause before the first request (--moe-warm idle works in it)
+    [ "${FN_IDLE_S:-0}" -gt 0 ] && sleep "$FN_IDLE_S"
     local prompt seed=0 gpu_pid
     rm -f "$out.$label.gpu"
     fn_gpu_sample "$out.$label.gpu" > /dev/null 2>&1 &
@@ -595,7 +598,7 @@ rev32)
     echo "# GPU governor at the end: $(fn_gov_status)"
     echo "# CPU governor at the end: $(fn_cpu_gov_info)"
     ;;
-rev41 | rev411 | rev412 | rev413)
+rev41 | rev411 | rev412 | rev413 | rev414)
     # rev 41: NemoChonk-Nano only (FN_NEMOCHONK=FILE, first shard; ~2.5 h), with the USB copy when there is one.
     # The prompt room is the default now. Layer-major prompts (--moe-layer-major 1) take a prompt of up to 16384 tokens in
     # one pass over the experts and read the next layer while the current one computes.
@@ -636,6 +639,12 @@ rev41 | rev411 | rev412 | rev413)
     #   kl:       KLD, top-1 and fixed-text speed of all of them against Q4 with the router's own experts
     if [ "$mode" = rev412 ]; then parts=" ${FN_PARTS:-speed long omko kl} "
     elif [ "$mode" = rev413 ]; then parts=" ${FN_PARTS:-quality balanced warm kl} "
+    # rev 41.4 (~45 min), Omko's IQ3_XXS again. Parts (FN_PARTS, default "mtp warm kl"):
+    #   mtp:  MTP drafting with the head in Omko's file, in balanced and quality: off, 1 and 2 drafts, 2 drafts with routing and
+    #         read-ahead for single tokens only (as before 41.4), 2 drafts with routing in the draft pass as well
+    #   warm: the first reply after a cold start, after a 10 s pause with --moe-warm idle, and with a request at once
+    #   kl:   KLD of single tokens and of batches of 3 (what checking 2 drafts computes), with the bigger cache of rev 41.4
+    elif [ "$mode" = rev414 ]; then parts=" ${FN_PARTS:-mtp warm kl} "
     elif [ $r411 = 1 ]; then parts=" ${FN_PARTS:-long kv chat ahead} "; else parts=" ${FN_PARTS:-speed long kv chat} "; fi
     part() { [[ $parts == *" $1 "* ]]; }
     nc=${FN_NEMOCHONK:-$(fn_find_model '*NemoChonk*Nano*-00001-of-*.gguf')}
@@ -750,7 +759,133 @@ PY
         gov_unpin
     }
     lm=(--nvme-mode on --moe-layer-major 1)
-    if [ "$mode" = rev413 ]; then
+    if [ "$mode" = rev414 ]; then
+        q4_model=$nc
+        export FLASHNEXT_HOT_LIST="$out.hot" # the list your server uses stays as it is
+        om=${FN_OMKO:-$(fn_find_model '*NemoChonk*Nano*OM-IQ3_XXS*.gguf')}
+        [ -n "$om" ] && [ -f "$om" ] || { echo "# Omko's IQ3_XXS not found${om:+: $om} (FN_OMKO=/path/to/the/file.gguf)"; exit 1; }
+        model=$om
+        u=$(find_usb_copy)
+        echo "# Omko: $om ($(( $(stat -L -c %s "$om") / 1000000 )) MB)${u:+, copy on the USB drive}"
+        [ -n "$u" ] && export LLAMA_ARG_MOE_MIRROR=auto
+        b=(--nvme-mode on --moe-preset balanced)
+        q=(--nvme-mode on --moe-preset quality --moe-route-bias 0.5)
+        d1=(--nvme-spec --spec-type draft-mtp --spec-draft-n-max 1)
+        d2=(--nvme-spec --spec-type draft-mtp --spec-draft-n-max 2)
+        rows=(); klr=()
+        if part mtp; then
+            server_run "bal"           "${b[@]}"
+            server_run "bal-mtp1"      "${b[@]}" "${d1[@]}"
+            server_run "bal-mtp2"      "${b[@]}" "${d2[@]}"
+            server_run "bal-mtp2-old"  "${b[@]}" "${d2[@]}" --moe-spec-tokens 1
+            server_run "bal-mtp2-db1"  "${b[@]}" "${d2[@]}" --moe-route-bias-mtp 1
+            server_run "qual"          "${q[@]}"
+            server_run "qual-mtp1"     "${q[@]}" "${d1[@]}"
+            server_run "qual-mtp2"     "${q[@]}" "${d2[@]}"
+            server_run "bal-again"     "${b[@]}"
+            rows+=(bal bal-again bal-mtp1 bal-mtp2 bal-mtp2-old bal-mtp2-db1 qual qual-mtp1 qual-mtp2)
+        fi
+        if part warm; then
+            rm -f "$out.hot"
+            server_run "om3-list" "${b[@]}" # writes the hot list, from the technical statements
+            if [ -s "$out.hot" ]; then
+                cp "$out.hot" "$out.warm.hot"
+                # not counted: these short prompts need shaders the rows before did not
+                FN_BENCH_RUNS=1 FN_PROMPT_SET=mixed FLASHNEXT_HOT_LIST="$out.cold.hot" server_run "om3-prime" "${b[@]}" --moe-warm save
+                for i in 1 2; do
+                    FN_IDLE_S=10 FN_PROMPT_SET=mixed FLASHNEXT_HOT_LIST="$out.cold.hot" server_run "om3-cold$i" "${b[@]}" --moe-warm save
+                    cp "$out.warm.hot" "$out.use.hot"
+                    FN_IDLE_S=10 FN_PROMPT_SET=mixed FLASHNEXT_HOT_LIST="$out.use.hot" server_run "om3-idle$i" "${b[@]}" --moe-warm idle
+                done
+                cp "$out.warm.hot" "$out.use.hot"
+                FN_PROMPT_SET=mixed FLASHNEXT_HOT_LIST="$out.use.hot" server_run "om3-idle-now" "${b[@]}" --moe-warm idle
+                rm -f "$out.cold.hot" "$out.use.hot" "$out.warm.hot"
+                rows+=(om3-cold1 om3-idle1 om3-cold2 om3-idle2 om3-idle-now)
+            else
+                echo "# warm start: om3-list wrote no hot list, rows skipped"
+            fi
+        fi
+        if part kl && [ -x "$here/llama-perplexity" ]; then
+            echo "# KLD against Q4 with the router's own experts, ${FN_KLD_CHUNKS:-2} x 512 tokens, the same text for every row"
+            kl_base="$out.kld-nc-ref.bin"
+            ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+            model=$q4_model
+            kld_run nc-ref "$ncr" FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --kl-divergence-base "$kl_base"
+            model=$om
+            if [ -s "$kl_base" ]; then
+                kv=(-b 512 --kl-divergence-base "$kl_base" --kl-divergence)
+                t3=(--nvme-ubatch 3 --moe-spec-tokens 3)
+                kld_run bal        "$ncr" --moe-preset balanced "${kv[@]}"
+                kld_run bal-mtp2   "$ncr" --moe-preset balanced "${t3[@]}" "${kv[@]}"
+                kld_run qual       "$ncr" --moe-preset quality --moe-route-bias 0.5 "${kv[@]}"
+                kld_run qual-mtp2  "$ncr" --moe-preset quality --moe-route-bias 0.5 "${t3[@]}" "${kv[@]}"
+                klr=(bal bal-mtp2 qual qual-mtp2)
+                kld_table "${klr[@]}" || true
+            else
+                echo "#   the reference run failed, no KLD:"; tail -n 4 "$out.kld-nc-ref.log" | cut -c1-240 | sed 's/^/#     /' || true
+            fi
+            rm -f "$kl_base"
+        fi
+        if [ ${#rows[@]} -gt 0 ]; then
+            for l in "${rows[@]}"; do mode_line "$l"; done
+            echo "# summary (rev 41.3 board: balanced 28.7 tok/s, quality 18.1-20.6)"
+            rev32_summary "${rows[@]}" || true
+            room_summary "${rows[@]}" || true
+        fi
+        python3 - "$out" <<'PY' || true
+import os, re, sys
+out = sys.argv[1]
+sp, dr = {}, {}
+for line in open(out, errors="replace"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) >= 6 and f[1] in ("1", "2", "3"):
+        try:
+            sp.setdefault(f[0], []).append(float(f[4]))
+            m = re.match(r"draft (\d+)/(\d+)", f[6]) if len(f) > 6 else None
+            if m: dr.setdefault(f[0], []).append((int(m[1]), int(m[2]), int(f[5])))
+        except ValueError: pass
+def read(p):
+    return open(p, errors="replace").read() if os.path.exists(p) else ""
+def last(rx, t):
+    m = re.findall(rx, t)
+    return m[-1] if m else None
+what = {"bal": "balanced, no drafts", "bal-again": "the same once more", "bal-mtp1": "1 draft", "bal-mtp2": "2 drafts",
+        "bal-mtp2-old": "2, routing for single tokens only", "bal-mtp2-db1": "2, routing in the draft pass too",
+        "qual": "quality, no drafts", "qual-mtp1": "1 draft", "qual-mtp2": "2 drafts"}
+got = [n for n in what if n in sp or os.path.exists(f"{out}.kld-{n}.log")]
+if got:
+    print("# MTP drafting (tok/s: mean of the replies after the first; a step = drafting and checking, whole run with the first reply;")
+    print("#   KLD of the -mtp2 rows: batches of 3 tokens, as when 2 drafts are checked)")
+    print("    %-14s %-34s %7s %9s %11s %9s %22s %7s %7s" % ("row", "what", "tok/s", "accepted", "tokens/step", "ms/step", "disk + GPU + layers + rest", "KLD", "top-1"))
+    for n in got:
+        t, k = read(f"{out}.{n}.log"), read(f"{out}.kld-{n}.log")
+        d = last(r"decode per token: ([\d.]+) ms = expert I/O ([\d.]+) \+ waiting for the GPU ([\d.]+) \+ between layers ([\d.]+) \+ between tokens ([\d.]+)", t)
+        a = dr.get(n); v = sp.get(n)
+        acc = "%.0f%%" % (100*sum(x[0] for x in a)/max(1, sum(x[1] for x in a))) if a else "-"
+        tps = "%.2f" % (sum(x[2] for x in a)/max(1, sum(x[2] - x[0] for x in a))) if a else "1.00"
+        kl, top = last(r"Mean\s+KLD:\s+([-\d.]+)", k), last(r"Same top p:\s+([\d.]+)", k)
+        print("    %-14s %-34s %7s %9s %11s %9s %22s %7s %7s" % (n, what[n], "%.1f" % (sum(v)/len(v)) if v else "-", acc, tps if v else "-",
+              d[0] if d else "-", " + ".join(d[1:]) if d else "-", "%.3f" % float(kl) if kl else "-", "%.1f%%" % float(top) if top else "-"))
+wr = [n for n in ("om3-cold1", "om3-idle1", "om3-cold2", "om3-idle2", "om3-idle-now") if os.path.exists(f"{out}.{n}.log")]
+if wr:
+    print("# the first reply after a start (balanced; requests on other subjects than the hot list's; 10 s pause but for idle-now)")
+    print("    %-14s %-28s %9s %15s %14s %12s" % ("row", "read while idle", "prompt", "first reply", "both together", "later tok/s"))
+    tot = {}
+    for n in wr:
+        t = read(f"{out}.{n}.log")
+        pe = re.search(r"prompt eval time =\s+([\d.]+) ms", t)
+        ev = re.search(r"(?<!prompt )eval time =\s+([\d.]+) ms /\s+\d+ tokens \(\s*[\d.]+ ms per token,\s*([\d.]+) tokens per second", t)
+        w = re.findall(r"warm start: \d+ experts \((\d+) MiB\) read while idle in ([\d.]+) s", t)
+        v = sp.get(n)
+        if not (pe and ev):
+            print("    %-14s failed" % n); continue
+        both = (float(pe[1]) + float(ev[1]))/1e3
+        tot.setdefault(n[4:8], []).append((both, float(ev[2])))
+        print("    %-14s %-28s %7.1f s %9.1f tok/s %12.1f s %12s" % (n, ", ".join("%s MiB in %s s" % x for x in w[:2]) or "-",
+              float(pe[1])/1e3, float(ev[2]), both, "%.1f" % (sum(v)/len(v)) if v else "-"))
+PY
+        rm -f "$out.hot"
+    elif [ "$mode" = rev413 ]; then
         q4_model=$nc
         # the test keeps its own hot list, so the one your server uses stays as it is
         export FLASHNEXT_HOT_LIST="$out.hot"
@@ -1136,7 +1271,7 @@ PY
         room_summary nc-chat-lm || true
     fi
     fi # rev 41
-    if [ "$mode" != rev412 ] && [ "$mode" != rev413 ] && part kl && [ -x "$here/llama-perplexity" ]; then
+    if [ "$mode" != rev412 ] && [ "$mode" != rev413 ] && [ "$mode" != rev414 ] && part kl && [ -x "$here/llama-perplexity" ]; then
         echo "# KL divergence of q4_0 K/V against q8_0 (the router's own experts in both), 2 x 512 tokens, one at a time"
         kl_base="$out.kld-nc-ref.bin"
         ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}

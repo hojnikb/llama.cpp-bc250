@@ -23,16 +23,16 @@ way, and so does **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano), now the main targe
 The build drops straight into **Unsloth Studio** as its custom llama.cpp folder. For any
 model that actually fits, it is plain upstream llama.cpp and minds its own business.
 
-> **Test status (rev 41.3).** Board run of 2026-12-22 (rev 41.2): with **Omko's IQ3_XXS quant** NemoChonk runs at
-> **29.3 tok/s** balanced and **20–25 tok/s** quality, against 18.5 and 13.8 with UD-Q4_K_XL in the same run, at about
-> the same distance from the full model. ~9,500-token prompts go in at **196 tok/s** (Q4: 163). Nothing was killed and
-> at least 844 MiB of memory stayed free. Rev 41.3 makes one setting from that run a default: the quality preset with
-> 3-bit quants. See [the results](#nemochonk-nano-95b-a7b).
+> **Test status (rev 41.4).** Board run of 2026-12-23 (rev 41.3): with **Omko's IQ3_XXS quant** NemoChonk runs at
+> **29 tok/s** balanced and **18–21 tok/s** quality, and about 25 with quality's faster setting. The four options tested in
+> that run did not become defaults. Rev 41.4 adds two things you have to switch on, both **tested in the sandbox only, not
+> on the board yet**: a warm start that loads while the server is idle (`--moe-warm idle`) and the groundwork for MTP
+> drafting. Without them it behaves like rev 41.3. See [the results](#nemochonk-nano-95b-a7b).
 >
 > **Don't use rev 41 with `--moe-layer-major 1`:** it runs the board out of memory. Rev 41.1 fixed that.
 >
 > **Unsloth Studio users:** a Studio log from 2026-12-21 still showed build 13451 (rev 37). Copy the new folder over
-> Studio's custom llama.cpp folder to get rev 38–41.3.
+> Studio's custom llama.cpp folder to get rev 38–41.4.
 
 ## Which models
 
@@ -41,7 +41,7 @@ model fits in the board's memory:
 
 | model | mode | status |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. **Recommended: [Omko's IQ3_XXS](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF)** (41.4 GB): 29.3 tok/s balanced, 20–25 quality, long prompts 196 tok/s. unsloth's UD-Q4_K_XL (53.4 GB): 18.5–21.6 balanced, 13.8–16.1 quality, long prompts 163–213. AtomicChat's MXFP4_MOE works too. All with a copy on a USB drive. [Details](#nemochonk-nano-mistral-5-nano) |
+| **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, 512 experts, MXFP4) | NVMe | Supported since rev 37 and the main focus since rev 38.1. **Recommended: [Omko's IQ3_XXS](https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF)** (41.4 GB): 29 tok/s balanced, 18–25 quality, long prompts 196 tok/s. unsloth's UD-Q4_K_XL (53.4 GB): 18.5–21.6 balanced, 13.8–16.1 quality, long prompts 163–213. AtomicChat's MXFP4_MOE works too. All with a copy on a USB drive. [Details](#nemochonk-nano-mistral-5-nano) |
 | **Qwen3.8 Flash-Next** (`qwen4exp`, 125B, 512 experts) | NVMe | The headline model; the presets were tuned on it. Board: ~16 tok/s balanced with the USB copy, 10.3 quality (rev 37) |
 | Other Qwen 3.5 / 3.6 / 4 MoE models (`qwen35moe`, `qwen4exp`) | NVMe when the experts don't fit | Work the same way; layer-major prompts too. Tested in the sandbox, not on the board |
 | **Inkling-2-Mini** (`inkling2`) | regular | Fused Vulkan ops: 57.8 tok/s at 32k through the server (rev 37) |
@@ -54,31 +54,36 @@ implemented for `qwen4exp`, `qwen35`, `qwen35moe` and `nemochonk`.
 
 Since b13539 for NemoChonk:
 - **Recurrent rollback** (#35206), which speculative decoding needs for its linear-attention layers.
-- **Built-in MTP drafting** (#35052). It needs a separate MTP GGUF exported by upstream's converter (`--mtp`; the
-  published GGUFs don't include one). It is not used by the presets and has not been tested in NVMe mode. On
-  Flash-Next, MTP drafts made NVMe decoding slower (3.3 vs 4.7 tok/s), because each step reads the experts of two
-  tokens.
+- **Built-in MTP drafting** (#35052). Omko's files come with the MTP head; the launcher leaves it out (one line in the log)
+  unless you ask for drafts: `--nvme-spec --spec-type draft-mtp --spec-draft-n-max 2`. **Experimental:** it runs in the
+  sandbox, its speed on the board has not been measured. On Flash-Next, MTP drafts made NVMe decoding slower (3.3 vs
+  4.7 tok/s). One likely reason is gone since rev 41.4: substitution routing and read-ahead now work while drafts are
+  checked.
 
 ## Results on the board
 
 ### NemoChonk-Nano-95B-A7B
 
-**What you get now** (rev 41.2 board run, 2026-12-22; one BC-250 with 16 GB, a second copy of each model on a USB drive).
-KLD and top-1 are against UD-Q4_K_XL with the router's own experts, on the same 2 × 512 tokens; lower KLD is closer:
+**What you get now** (board runs of 2026-12-22 and 23, rev 41.2 and 41.3; one BC-250 with 16 GB, a second copy of each model
+on a USB drive). KLD and top-1 are against UD-Q4_K_XL with the router's own experts, on the same 2 × 512 tokens; lower KLD is
+closer:
 
-| quant | preset | KLD | same top token | short chats | after a ~9,500-token prompt |
+| quant | options | KLD | same top token | short chats | after a ~9,500-token prompt |
 |---|---|---|---|---|---|
-| **Omko IQ3_XXS** (41.4 GB) | `balanced` | 0.204 | 79.8% | **29.3 tok/s** | |
-| **Omko IQ3_XXS** | `quality --moe-route-bias 1` | 0.097 | 85.9% | **24.9** | 22.8 |
-| **Omko IQ3_XXS** | `quality` (rev 41.3's default) | **0.067** | **87.8%** | **20.0** | |
-| UD-Q4_K_XL (53.4 GB) | `balanced` | 0.182 | 81.4% | 18.5 | |
-| UD-Q4_K_XL | `quality` | 0.077 | 86.3% | 13.8 | 11.7 |
+| **Omko IQ3_XXS** (41.4 GB) | `--moe-preset balanced` (default) | 0.204–0.207 | 80% | **29 tok/s** | |
+| **Omko IQ3_XXS** | `--moe-preset quality --moe-route-bias 1` | 0.097 | 86% | **25** | 23 |
+| **Omko IQ3_XXS** | `--moe-preset quality` | **0.065–0.067** | **88–89%** | **18–21** | |
+| **Omko IQ3_XXS** | `--moe-preset quality --moe-dynamic-k 4:8:0.9` | **0.051** | 89% | **16** | |
+| UD-Q4_K_XL (53.4 GB) | `--moe-preset balanced` | 0.182 | 81% | 18.5 | |
+| UD-Q4_K_XL | `--moe-preset quality` | 0.077 | 86% | 13.8 | 11.7 |
 
-- The KLDs carry an error of ±0.004 to ±0.012, top-1 of about ±1.6 points. IQ3_XXS alone (exact routing) is at 0.032.
+- The KLDs carry an error of ±0.003 to ±0.013, top-1 of about ±1.6 points. IQ3_XXS alone (exact routing) is at 0.032.
 - Omko's IQ3_XXS with `quality` is faster than Q4 with `quality` and no further from the full model. Its `balanced` is
   within the error of Q4's.
-- Speeds are the mean of three 128-token replies (64 tokens after the long prompt). A server's first reply is slower
-  (8–13 tok/s) while the cache fills.
+- Speeds are the mean of three 128-token replies (64 tokens after the long prompt), and two equal rows of one run were 12%
+  apart. A server's first reply is slower (8–13 tok/s) while the cache fills.
+- In a coding agent (opencode, `quality`, 128k context) replies of 8,000 tokens ran at 17 tok/s, and a 9,200-token prompt
+  went in at 153–171 tok/s.
 
 Prompts (layer-major, the default):
 
@@ -457,6 +462,10 @@ cd dist/llama.cpp-bc250
   Without it, the first reply on the board ran at about half speed. With it, the first
   reply went from 8.5 to 14.0 tok/s, at the cost of 15 s more load time. The idea comes
   from tandem.cpp.
+  - NemoChonk with Omko's IQ3_XXS (rev 41.3 board run): first reply 12.8 → 16.7 tok/s, but the server is ready 6 s later, so
+    counted from the launch it saves nothing.
+  - **`--moe-warm idle` (rev 41.4, sandbox-tested)** starts right away and loads the list while there is no request, in
+    steps of about 0.1 s. A request that comes in goes first; free slots are filled in the next pause.
 - **Layer-major prompts (rev 34, default for NemoChonk since rev 41.2).** `--moe-layer-major 1` runs every batch of a long
   prompt through one layer before moving to the next, so each layer's experts are read once per prompt instead of once
   per batch. Long prompts are disk-bound: a 9,500-token prompt read all of NemoChonk's 44.6 GiB of experts three times.
@@ -476,7 +485,9 @@ cd dist/llama.cpp-bc250
 
   The 2.1 GiB it takes from the expert cache costs more than the drafts save. Leave it off.
 - **MTP drafting in NVMe mode** (`--nvme-spec --spec-type draft-mtp`), for GGUFs that come
-  with an MTP head, such as Qwen4-35B-A3B.
+  with an MTP head, such as Qwen4-35B-A3B or Omko's NemoChonk files. Since rev 41.4, substitution routing and
+  read-ahead also cover the small batches that check the drafts (`--moe-spec-tokens`, by default the draft length + 1).
+  Not measured on the board yet.
 - **Inkling-2 fused ops:** depth-mix scores and apply, the SITU GLU, the short
   convolution and the l2-norm clip, each as a single Vulkan op.
 
@@ -492,7 +503,7 @@ git am /path/to/llama.cpp-bc250/patches/*.patch
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
-The sixteen patches:
+The seventeen patches:
 1. **revert:** upstream's prefill-scratch MoE cache (#33473), which this project's expert
    cache replaces.
 2. **ggml:** the Vulkan backend and the scheduler.
@@ -514,6 +525,7 @@ The sixteen patches:
 15. **rev 41.2:** layer-major prompts by default for NemoChonk, the cache uses all free memory while decoding, the
     read-ahead removed.
 16. **rev 41.3:** NemoChonk's quality preset substitutes half as eagerly with experts under 3.5 bits.
+17. **rev 41.4:** the warm start while idle, routing and read-ahead for the batches that check drafts (both opt-in).
 
 Upstream's `--moe-cache-fit` (b13435) is left in for regular mode; in NVMe mode the launcher sizes the cache and
 the option is ignored (on the BC-250 it would not change anything: on an integrated GPU it counts all host experts
@@ -529,6 +541,8 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-rev41.4-test.sh` (fn-bench.sh rev414) tests NemoChonk-Nano with Omko's IQ3_XXS, about 45 minutes: MTP drafting with 1
+  and 2 drafts, the warm start while idle, and the KLD of batches of 3 (`FN_PARTS="mtp warm kl"`).
 - `fn-rev41.3-test.sh` (fn-bench.sh rev413) tests NemoChonk-Nano with Omko's IQ3_XXS, about 45 minutes: wider read-ahead
   and more experts in quality, bias 0.5 in balanced, and the warm start, with the KLD of each
   (`FN_PARTS="quality balanced warm kl"`).
@@ -628,8 +642,8 @@ built folder.
 This project has been built and tested on exactly one board: a BC-250, CachyOS, RADV Mesa
 26.3 and cyan-skillfish-governor. Your board is probably very similar, but it is your
 board. If yours disagrees, [open an issue](https://github.com/hojnikb/llama.cpp-bc250/issues) with the results
-archive of `./fn-rev41.3-test.sh` attached: board results are how defaults get changed around here.
-Rev 41.3 is rev 41.2 with one default changed; the setting was measured with rev 41.2.
+archive of `./fn-rev41.4-test.sh` attached: board results are how defaults get changed around here.
+Rev 41.4 keeps the defaults of rev 41.3; its new options have only run in the sandbox.
 
 These are not official llama.cpp or AMD releases. Nobody at AMD or Sony was consulted,
 and the board has not been asked how it feels about any of this.
