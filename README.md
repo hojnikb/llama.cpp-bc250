@@ -2,7 +2,7 @@
 
 *Running a 70 GiB model on a 16 GB crypto-mining board, because nobody said we couldn't.*
 
-[Project page](https://hojnikb.github.io/llama.cpp-bc250/) · [Technical notes](docs/technical.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/hojnikb/llama.cpp-bc250/issues)
+[Project page](https://hojnikb.github.io/llama.cpp-bc250/) · [Technical notes](docs/technical.md) · [Changelog](CHANGELOG.md) · [Download](https://github.com/hojnikb/llama.cpp-bc250/releases/latest) · [Issues](https://github.com/hojnikb/llama.cpp-bc250/issues)
 
 The **AMD BC-250** is a mining board built around a cut-down PlayStation 5 APU: an RDNA1
 GPU (gfx1013), a 6-core Zen 2, and 16 GB of memory that CPU and GPU share, often not very
@@ -330,6 +330,23 @@ hf download omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF \
 
 ## Quick start
 
+### Download
+
+The [latest release](https://github.com/hojnikb/llama.cpp-bc250/releases/latest) has a ready-made build. Download its
+`.tar.gz`, then:
+
+```sh
+tar xzf llama.cpp-bc250-rev42.tar.gz
+cd llama.cpp-bc250
+./llama-server --version        # rev 42: build 13672
+```
+
+It needs 64-bit Linux with glibc 2.38 or newer and libstdc++ from GCC 13.2 or newer (Arch / CachyOS, Ubuntu 24.04, Fedora 39,
+Debian 13, or later), a Vulkan driver (Mesa's RADV on the BC-250) and the Vulkan loader. Unpack a new release into a folder of
+its own, so you can go back to the old one.
+
+### Build it yourself
+
 ```sh
 git clone https://github.com/hojnikb/llama.cpp-bc250
 cd llama.cpp-bc250
@@ -358,7 +375,8 @@ Plus network access during the build (for Shaderc). Without it, pass a Shaderc c
 
 ### Unsloth Studio
 
-Point Studio → Settings → llama.cpp → custom folder at `dist/llama.cpp-bc250`, or set
+Point Studio → Settings → llama.cpp → custom folder at the unpacked `llama.cpp-bc250`
+folder (`dist/llama.cpp-bc250` if you built it), or set
 `UNSLOTH_LLAMA_CPP_PATH`. Load the model as usual. A MoE model that does not fit notices
 by itself, switches to NVMe mode and picks the `balanced` preset. No paperwork. A model
 that fits, such as Inkling-2-Mini, stays in regular mode at full speed. If its weights fit
@@ -382,7 +400,7 @@ Two things Studio does by itself cost Flash-Next speed, and rev 36 handles both:
 ### Without Studio
 
 ```sh
-cd dist/llama.cpp-bc250
+cd llama.cpp-bc250               # the unpacked folder, or dist/llama.cpp-bc250 if you built it
 ./llama-server -m ~/models/Qwen3.8-Flash-Next-IQ3_XXS-00001-of-00002.gguf --moe-preset balanced
 ```
 
