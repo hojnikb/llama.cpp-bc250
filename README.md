@@ -576,6 +576,10 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-sacb-test.sh` compares two GGUFs as coding agents, about 5 hours a file: the 60 tasks of
+  [SACB](https://huggingface.co/datasets/ilintar/SACB) through llama.cpp's own evaluator (`scripts/llama-eval`), where the
+  model fixes small repositories with tool calls and hidden tests grade the result. It goes on after an interruption and
+  needs bubblewrap, node and npm. Omko's IQ3_XXS solved 38 of 60 tasks, ISTA-DASLab's IQ3_S 37: no real difference.
 - `fn-quant-test.sh` (fn-bench.sh quants) compares two quants of the same model, about 1 hour: speed in quality and
   balanced, a long prompt, 12 checked everyday requests, and KLD on documentation and on code. Omko's IQ3_XXS against
   ISTA-DASLab's IQ3_S: KLD 0.068 and 0.074 in quality, the same in balanced, so Omko's file stays the recommended one.
