@@ -576,6 +576,9 @@ cache, so CUDA users are better off staying on upstream.
 after the board has measured it as a win: no vibes. The scripts are copied into the
 built folder.
 
+- `fn-quant-test.sh` (fn-bench.sh quants) compares two quants of the same model, about 1 hour: speed in quality and
+  balanced, a long prompt, 12 checked everyday requests, and KLD on documentation and on code. Omko's IQ3_XXS against
+  ISTA-DASLab's IQ3_S: KLD 0.068 and 0.074 in quality, the same in balanced, so Omko's file stays the recommended one.
 - `fn-rev41.5-test.sh` (fn-bench.sh rev415) tests NemoChonk-Nano with Omko's IQ3_XXS, about 15 minutes: the default warm start
   against a cold one, and whether drafting stays within the memory (`FN_PARTS="start mtp"`).
 - `fn-rev41.4-test.sh` (fn-bench.sh rev414) tests NemoChonk-Nano with Omko's IQ3_XXS, about 45 minutes: MTP drafting with 1

@@ -1,0 +1,331 @@
+User: The nightly import stopped working after yesterday's update. The log says "ValueError: time data '2026-12-23T04:10' does not match format". Please find the cause and fix it. Don't change the file format.
+
+Assistant: I'll look at how the importer parses its timestamps first.
+
+{"name": "grep", "arguments": {"pattern": "strptime", "path": "importer"}}
+
+Result:
+importer/reader.py:41:        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+importer/reader.py:88:    day = datetime.strptime(name[:10], "%Y-%m-%d").date()
+importer/tests/test_reader.py:17:    assert parse_time("2026-11-02 04:10:00") == datetime(2026, 11, 2, 4, 10)
+
+Assistant: Line 41 accepts only a space between date and time, and it needs the seconds. The new files use a "T" and leave the seconds out. I'll read the function and its callers before I change it.
+
+{"name": "read_file", "arguments": {"path": "importer/reader.py", "start_line": 1, "end_line": 80}}
+
+Result:
+import csv
+import gzip
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+STEP = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class Reading:
+    meter: str
+    start: datetime
+    kwh: float
+
+
+class FormatError(Exception):
+    def __init__(self, path, line, why):
+        super().__init__(f"{path}:{line}: {why}")
+        self.path, self.line = path, line
+
+
+def open_text(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", newline="")
+    return path.open(encoding="utf-8", newline="")
+
+
+def parse_time(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+
+
+def read_file(path: Path, meters: set[str]):
+    last = {}
+    with open_text(path) as f:
+        for n, row in enumerate(csv.DictReader(f, delimiter=";"), start=2):
+            meter = row["meter"].strip()
+            if meter not in meters:
+                log.warning("%s:%d: unknown meter %s, skipped", path, n, meter)
+                continue
+            try:
+                start = parse_time(row["start"])
+                kwh = float(row["kwh"].replace(",", "."))
+            except ValueError as e:
+                raise FormatError(path, n, str(e)) from e
+            if meter in last and start - last[meter] != STEP:
+                log.warning("%s:%d: gap in %s: %s after %s", path, n, meter, start, last[meter])
+            last[meter] = start
+            yield Reading(meter, start, kwh)
+
+Assistant: datetime.fromisoformat reads both forms: with a space or a "T", with or without seconds. It would also accept a time zone, and then the gap check would compare aware and naive times and raise a TypeError. So I convert those to local time and drop the zone.
+
+--- a/importer/reader.py
++++ b/importer/reader.py
+@@ -38,7 +38,11 @@
+ def parse_time(text: str) -> datetime:
+-    return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
++    """'2026-12-23 04:10:00' (old files) or '2026-12-23T04:10' (since the update), local time"""
++    t = datetime.fromisoformat(text.strip())
++    if t.tzinfo is not None:
++        t = t.astimezone().replace(tzinfo=None)
++    return t
+
+I'm adding a test for the new form and one for a broken value.
+
+{"name": "run_command", "arguments": {"command": "python -m pytest -q importer/tests/test_reader.py"}}
+
+Result:
+....F                                                                    [100%]
+=================================== FAILURES ===================================
+____________________________ test_gap_is_reported ______________________________
+    def test_gap_is_reported(tmp_path, caplog):
+        p = write(tmp_path, ["A;2026-11-02T04:00;0,25", "A;2026-11-02T04:45;0,31"])
+        list(read_file(p, {"A"}))
+>       assert "gap in A" in caplog.text
+E       AssertionError: assert 'gap in A' in ''
+1 failed, 4 passed in 0.19s
+
+Assistant: The importer is fine here: my new test writes the rows without the header line, so DictReader takes the first row as the header and only one reading is left. I'll fix the helper in the test, not the code.
+
+{"name": "run_command", "arguments": {"command": "python -m pytest -q importer/tests && git diff --stat"}}
+
+Result:
+.................                                                        [100%]
+17 passed in 0.84s
+ importer/reader.py            |  6 +++++-
+ importer/tests/test_reader.py | 21 +++++++++++++++++++--
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+Assistant: Fixed. The update changed the timestamps from "2026-12-23 04:10:00" to "2026-12-23T04:10", and the importer accepted only the old form. It now reads both. All 17 tests pass, three of them new. The files from last night were not imported: run `python -m importer --since 2026-12-22` once to catch up.
+
+User: Kannst du das kurz für meinen Kollegen auf Deutsch zusammenfassen? Er kennt den Code nicht.
+
+Assistant: Seit dem Update gestern schreibt das Messsystem die Uhrzeiten etwas anders in die Dateien, und unser Import kam damit nicht zurecht. Deshalb fehlen die Daten der letzten Nacht. Der Import versteht jetzt beide Schreibweisen, und wir haben das mit Tests abgesichert. Die fehlenden Daten holen wir heute mit einem einzigen Befehl nach; verloren gegangen ist nichts.
+
+User: Thanks. Now write me a small C++ ring buffer for the sensor thread, one producer and one consumer, no locks.
+
+Assistant: Here is a version with a power-of-two size. Each side writes only its own index, so two atomics are enough:
+
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <optional>
+
+template <typename T, size_t N>
+class spsc_ring {
+    static_assert(N >= 2 && (N & (N - 1)) == 0, "N must be a power of two");
+
+public:
+    // producer thread only; false if the buffer is full
+    bool push(const T & v) {
+        const size_t h = head.load(std::memory_order_relaxed);
+        if (h - tail_seen == N) {
+            tail_seen = tail.load(std::memory_order_acquire);
+            if (h - tail_seen == N) {
+                return false;
+            }
+        }
+        data[h & (N - 1)] = v;
+        head.store(h + 1, std::memory_order_release);
+        return true;
+    }
+
+    // consumer thread only; empty if there is nothing to read
+    std::optional<T> pop() {
+        const size_t t = tail.load(std::memory_order_relaxed);
+        if (t == head_seen) {
+            head_seen = head.load(std::memory_order_acquire);
+            if (t == head_seen) {
+                return std::nullopt;
+            }
+        }
+        T v = data[t & (N - 1)];
+        tail.store(t + 1, std::memory_order_release);
+        return v;
+    }
+
+private:
+    std::array<T, N> data{};
+    alignas(64) std::atomic<size_t> head{0};
+    size_t tail_seen = 0;
+    alignas(64) std::atomic<size_t> tail{0};
+    size_t head_seen = 0;
+};
+
+The indices are never wrapped, only masked when they are used, so a full buffer (difference N) and an empty one (difference 0) stay apart without wasting a slot. The cached copies tail_seen and head_seen save most of the traffic between the two cores: the producer looks at the real tail only when the buffer seems full.
+
+User: And how do I see on the board how often push fails?
+
+Assistant: Count it in the producer and print it once a minute:
+
+#!/usr/bin/env bash
+set -euo pipefail
+unit=${1:-sensord}
+prev=0
+while sleep 60; do
+    now=$(curl -fs localhost:9100/metrics | awk '$1 == "ring_push_failed_total" {print $2}')
+    [ -n "$now" ] || { echo "$(date +%T) no metric, is $unit running?" >&2; continue; }
+    if [ "$now" -gt "$prev" ]; then
+        echo "$(date +%T) $((now - prev)) samples dropped in the last minute"
+    fi
+    prev=$now
+done
+
+If the number grows steadily, the consumer is too slow on average and a bigger buffer only delays the problem. If it jumps now and then, the consumer is blocked for a moment, for example by the SD card. Then the buffer has to hold the samples of the longest pause: at 2,000 samples a second and pauses of up to 300 ms that is 600, so N = 1024 is enough.
+
+SELECT m.site, date_trunc('hour', r.start) AS hour, sum(r.kwh) AS kwh,
+       sum(r.kwh * p.eur_per_mwh) / 1000.0 AS eur
+FROM readings r
+JOIN meters m ON m.id = r.meter_id
+LEFT JOIN prices p ON p.start = date_trunc('hour', r.start)
+WHERE r.start >= DATE '2026-12-01' AND r.start < DATE '2027-01-01'
+GROUP BY m.site, hour
+HAVING sum(r.kwh) > 0
+ORDER BY m.site, hour;
+
+def chunks(t):
+    """per chunk: KLD and top-1 (the log has running means)"""
+    rows = re.findall(r"^\s*(\d+)\s+[-\d.]+ ±\s+[-\d.]+\s+[-\d.]+ ±\s+[-\d.]+\s+([-\d.]+) ±\s+[-\d.]+\s+[-\d.]+ ±\s+[-\d.]+ %\s+([\d.]+) ±", t, re.M)
+    if [int(r[0]) for r in rows] != list(range(1, len(rows) + 1)):
+        return []
+    cum = [(0.0, 0.0)] + [((i + 1)*float(k), (i + 1)*float(p)) for i, (_, k, p) in enumerate(rows)]
+    return [(b[0] - a[0], b[1] - a[1]) for a, b in zip(cum, cum[1:])]
+
+
+def mean(x):
+import re
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("moe_cache_tune", os.path.join(here, "moe-cache-tune.py"))
+mct = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mct)
+
+DECODE_MAX = 8  # ubatches of up to 8 tokens count as decoding (llama_moe_cache: "ubatch <= 8")
+
+
+def class_lru(half_life):
+    n_class = int(math.log2(1.0 / (1.0 - 2.0 ** (-1.0 / half_life)))) + 1
+
+    class C(mct.ClassLRU):
+        N_CLASS = n_class
+        CRF_HALF_LIFE = float(half_life)
+    return C
+
+
+class AwareLRU(mct.ClassLRU):
+    """ClassLRU with cache-aware routing: an uncached expert that no token selects below keep_rank is not loaded"""
+    keep_rank = 0
+    skipped = 0
+
+    def plan(self, il, ids, n_used, n_zero, n_cpu):
+        n_tokens = len(ids) // n_used
+        if self.keep_rank <= 0 or n_tokens > DECODE_MAX:
+            return super().plan(il, ids, n_used, n_zero, n_cpu)
+        must = {ids[t * n_used + k] for t in range(n_tokens) for k in range(min(self.keep_rank, n_used))}
+        slots = self.slot_map[il]
+        keep = []
+        for t in range(n_tokens):
+            for k in range(n_used):
+                e = ids[t * n_used + k]
+                if slots[e] < self.n_slots or e in must:
+                    keep.append(e)
+                else:
+                    self.skipped += 1
+                    self.use(il, il * self.n_expert + e)  # the engine still counts its use
+                    keep.append(ids[t * n_used])          # stands in for it: the token's top-1, selected anyway
+        return super().plan(il, keep, n_used, n_zero, n_cpu)
+
+
+class LRU:
+    def __init__(self, layers, n_expert, n_slots):
+        self.n_expert, self.n_slots = n_expert, n_slots
+        self.cached = {}  # key -> last use (insertion order is irrelevant)
+        self.t = 0
+
+    def plan(self, il, ids, n_used, n_zero, n_cpu):
+        self.t += 1
+        uniq = list(dict.fromkeys(ids))
+        keys = [il * self.n_expert + e for e in uniq]
+        sel = set(keys)
+        miss = 0
+        for k in keys:
+            if k in self.cached:
+                self.cached[k] = self.t
+            else:
+                miss += 1
+                if len(self.cached) >= self.n_slots:
+                    victim = min((k2 for k2 in self.cached if k2 not in sel), key=self.cached.get)
+                    del self.cached[victim]
+                self.cached[k] = self.t
+        return miss, 0
+
+
+def belady(records, groups, group_of, n_slots_of_group):
+    """decode misses per group with the optimal replacement (farthest next use), same planning order as the engine"""
+    # next use of every (record, key)
+    seq = []
+    for idx, (il, n_used, ids) in enumerate(records):
+        seq.append((il, [il * groups[group_of[il]].n_expert + e for e in dict.fromkeys(ids)]))
+    nxt_of = [None] * len(seq)
+    last = {}
+    for idx in range(len(seq) - 1, -1, -1):
+        il, keys = seq[idx]
+        nxt_of[idx] = [last.get(k, math.inf) for k in keys]
+        for k in keys:
+            last[k] = idx
+    state = {}
+    misses = [0] * len(seq)
+    for idx, (il, keys) in enumerate(seq):
+        g = group_of[il]
+        n_slots = n_slots_of_group[g]
+        if n_slots == 0:
+            continue
+        cached, heap, nu = state.setdefault(g, (set(), [], {}))
+        sel = set(keys)
+        for k, n in zip(keys, nxt_of[idx]):
+            if k not in cached:
+                misses[idx] += 1
+                if len(cached) >= n_slots:
+                    held = []
+                    while True:
+                        negn, k2 = heapq.heappop(heap)
+                        if k2 in cached and nu[k2] == -negn:
+                            if k2 in sel:
+                                held.append((negn, k2))
+                                continue
+                            cached.discard(k2)
+                            break
+                    for h in held:
+                        heapq.heappush(heap, h)
+                cached.add(k)
+            nu[k] = n
+            heapq.heappush(heap, (-n, k))
+    return misses
+
+
+def run(trace, size_mib, factory, skip_tokens, setup=None):
+    n_layer, n_expert_used, groups, records = trace
+    caches, group_of = [], {}
+    for ig, g in enumerate(groups):
+        n = mct.n_slots_of(g, size_mib, 0, n_expert_used)
+        c = factory(g.layers, g.n_expert, n) if n > 0 else None
+        if c is not None and setup:
+            setup(c)
+        caches.append(c)
+        group_of.update((il, ig) for il in g.layers)
+    first = min(il for il, _, _ in records)
+    seen = tokens = miss = sel = 0
+    for il, n_used, ids in records:
+        n_tokens = len(ids) // n_used
+        if il == first:

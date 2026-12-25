@@ -2,6 +2,7 @@
 # fn-bench.sh - measure the flashnext build on the board, so only measured wins become defaults.
 #
 #   ./fn-bench.sh flashnext MODEL.gguf     # Flash-Next in NVMe mode: presets x I/O paths, decode/prefill tok/s
+#   FN_OMKO=A.gguf FN_ISTA=B.gguf ./fn-bench.sh quants A.gguf  # two quants of NemoChonk-Nano: speed, tasks, KLD (~1 h 15 min; fn-quant-test.sh)
 #   ./fn-bench.sh rev415 MODEL.gguf        # rev 41.5: the warm start as the default, the memory with MTP drafts (~15 min)
 #   ./fn-bench.sh rev414 MODEL.gguf        # rev 41.4: NemoChonk-Nano with Omko's IQ3_XXS: MTP drafting, warm start while idle (~45 min)
 #   ./fn-bench.sh rev413 MODEL.gguf        # rev 41.3: NemoChonk-Nano with Omko's IQ3_XXS: read-ahead 3/4, more experts, balanced with bias 0.5, warm start (~45 min)
@@ -33,7 +34,7 @@
 # Results go to fn-bench-<mode>-<date>.tsv next to this script.  The run is read-only on the model.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-mode=${1:?mode: flashnext | cache | elastic | rev415 | rev414 | rev413 | rev412 | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
+mode=${1:?mode: flashnext | cache | elastic | quants | rev415 | rev414 | rev413 | rev412 | rev411 | rev41 | rev403 | rev402 | rev401 | rev40 | rev39 | rev381 | rev25 | rev26 | rev27 | rev28 | rev29 | rev30 | rev32 | rev32-replay | rev33 | rev34 | rev35 | rev36 | rev37 | rev38 | clock | clock-dense | dense | dense-quick | dmmv | quality}
 model=${2:?model path}
 out="$here/fn-bench-$mode-$(date +%Y%m%d-%H%M%S).tsv"
 port=${FN_BENCH_PORT:-8399}
@@ -297,7 +298,7 @@ kld_run() { # label, env and llama-perplexity args... (env as VAR=value before t
     while [ $# -gt 0 ] && [[ $1 == *=* ]] && [[ $1 != -* ]]; do envs+=("$1"); shift; done
     fn_wait_mem > /dev/null
     local t0=$SECONDS
-    env "${envs[@]}" timeout -k 30 "${FN_KLD_TIMEOUT_S:-2400}" "$here/llama-perplexity" -m "$model" --nvme-mode on --nvme-ubatch 1 -f "$here/fn-kld-text.txt" \
+    env "${envs[@]}" timeout -k 30 "${FN_KLD_TIMEOUT_S:-2400}" "$here/llama-perplexity" -m "$model" --nvme-mode on --nvme-ubatch 1 -f "$here/${FN_KLD_TEXT:-fn-kld-text.txt}" \
         -c "${FN_KLD_CTX:-512}" --chunks "${FN_KLD_CHUNKS:-2}" -lv 4 "$@" > "$out.kld-$label.log" 2>&1 || true
     gov_unpin > /dev/null
     echo "    $label: $(( SECONDS - t0 )) s, ${envs[*]:-} $*" | sed "s|$out|OUT|g"
@@ -472,6 +473,100 @@ except Exception as ex:
 }
 
 case "$mode" in
+quants)
+    # two quants of the same model against each other (fn-quant-test.sh explains the parts). Everything runs in the order
+    # A B B A or A B, both files under the same conditions; fn-quant-tasks.py asks the tasks and writes the comparison
+    parts=" ${FN_PARTS:-speed long tasks kl} "
+    part() { [[ $parts == *" $1 "* ]]; }
+    printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
+    export GGML_SCHED_TIMING=128
+    export FN_BENCH_RUNS=${FN_BENCH_RUNS:-3}
+    # the KLD reference is ~0.5 GB, an interrupted run must not leave it here
+    trap 'restore_gov; on_exit; rm -f "$out".*.hot "$out".kld-ref-*.bin' EXIT
+    echo "# GPU governor: $(fn_gov_status)"
+    q_files=("${FN_OMKO:?}" "${FN_ISTA:?}"); q_tags=(omko ista); q_names=("${FN_NAME_A:-Omko IQ3_XXS}" "${FN_NAME_B:-ISTA IQ3_S}")
+    export LLAMA_ARG_MOE_MIRROR=auto
+    for i in 0 1; do
+        model=${q_files[$i]}; u=$(find_usb_copy)
+        echo "# ${q_tags[$i]} = ${q_names[$i]}: $model ($(( $(stat -L -c %s "$model") / 1000000 )) MB)${u:+, copy on the USB drive}"
+        [ -n "$u" ] || LLAMA_ARG_MOE_MIRROR=off
+    done
+    if [ $LLAMA_ARG_MOE_MIRROR = auto ]; then echo "# both files are read from the USB copy too"
+    else echo "# not both files have a copy in <USB drive>/models: every row reads the M.2 drive only (slower than with the copy, but fair)"; fi
+    use() { model=${q_files[$1]}; t=${q_tags[$1]}; export FLASHNEXT_HOT_LIST="$out.$t.hot"; } # the lists your server uses stay as they are
+    task_run() { # label, server args...
+        local label=$1 ok=0; shift
+        echo "# $label: $(fn_wait_mem) MiB available before start"
+        while curl -s "localhost:$port/health" > /dev/null 2>&1; do port=$((port + 1)); done
+        "$here/llama-server" -m "$model" --port "$port" --no-webui -np 1 -lv 4 "$@" > "$out.$label.log" 2>&1 &
+        local pid=$!
+        server_pid=$pid
+        for _ in $(seq 1 600); do
+            curl -s "localhost:$port/health" 2>/dev/null | grep -q ok && { ok=1; break; }
+            kill -0 $pid 2>/dev/null || break
+            sleep 1
+        done
+        if [ $ok = 1 ]; then
+            python3 "$here/fn-quant-tasks.py" ask "$port" "$label" "$out.$label.json" --effort "${FN_TASK_EFFORT:-low}" \
+                --max-tokens "${FN_TASK_TOKENS:-3000}" --timeout "${FN_REQ_TIMEOUT_S:-600}" || true
+        else
+            echo "#   $label: the server did not start: $(tail -n 2 "$out.$label.log" | tr '\n' ' ' | cut -c1-200)"
+        fi
+        stop_pid $pid || { server_pid=; echo "# $label: the server cannot be stopped, a reboot frees it"; exit 3; }
+        server_pid=
+        gov_unpin
+    }
+    if part speed; then
+        for x in 0:1 1:1 1:2 0:2; do
+            use ${x%:*}
+            server_run "$t-quality${x#*:}"  --nvme-mode on --moe-preset quality
+            server_run "$t-balanced${x#*:}" --nvme-mode on --moe-preset balanced
+        done
+    fi
+    if part long; then
+        for i in 1 0; do
+            use $i
+            FN_BENCH_RUNS=${FN_LONG_RUNS:-2} FN_PROMPT_SENTENCES=${FN_LONG_SENTENCES:-760} n_gen=64 \
+                server_run "$t-64k1" --nvme-mode on --moe-preset quality -c 65536
+        done
+    fi
+    if part tasks; then
+        for i in 0 1; do use $i; task_run "$t-tasks" --nvme-mode on --moe-preset quality -c 32768; done
+    fi
+    if part kl && [ -x "$here/llama-perplexity" ]; then
+        export FN_KLD_CHUNKS=${FN_KLD_CHUNKS:-4}
+        ncr=FLASHNEXT_HOST_RESERVE_MIB=${FN_NC_KLD_RESERVE_MIB:-768}
+        # with the router's own experts a batch gives nearly the same KLD as one token at a time (0.1997 against 0.1999 on a
+        # small model) and is much faster. The presets run one token at a time: their routing only applies while decoding
+        ex=(FLASHNEXT_NC_EXACT=1 --moe-preset quality-exact -b 512 --nvme-ubatch 512)
+        klr=()
+        echo "# KLD against Q4 with the router's own experts, $FN_KLD_CHUNKS x 512 tokens of each text"
+        for x in text code; do
+            export FN_KLD_TEXT=fn-kld-$x.txt
+            kl_base="$out.kld-ref-$x.bin"
+            model=${FN_NEMOCHONK:?}; export FLASHNEXT_HOT_LIST="$out.ref.hot"
+            kld_run "ref-$x" "$ncr" "${ex[@]}" --kl-divergence-base "$kl_base"
+            [ -s "$kl_base" ] || { echo "# no reference for $x: $(tail -n 2 "$out.kld-ref-$x.log" | tr '\n' ' ' | cut -c1-200)"; continue; }
+            kv=(--kl-divergence-base "$kl_base" --kl-divergence)
+            for i in 0 1; do use $i; kld_run "$t-exact-$x"    "$ncr" "${ex[@]}" "${kv[@]}"; done
+            for i in 1 0; do use $i; kld_run "$t-quality-$x"  "$ncr" --moe-preset quality -b 512 "${kv[@]}"; done
+            for i in 0 1; do use $i; kld_run "$t-balanced-$x" "$ncr" --moe-preset balanced -b 512 "${kv[@]}"; done
+            for k in exact quality balanced; do klr+=("omko-$k-$x" "ista-$k-$x"); done
+            rm -f "$kl_base"
+        done
+        if [ ${#klr[@]} -gt 0 ]; then
+            kld_table "${klr[@]}" || true
+            kld_speed "${klr[@]}"
+        fi
+    fi
+    echo "# memory (the launcher's split) and the lowest MemAvailable of each row"
+    for f in "$out".*-quality1.log "$out".*-64k1.log; do
+        [ -f "$f" ] || continue
+        l=${f#"$out".}
+        echo "    ${l%.log}: $( { grep -h "flashnext: NVMe mode for" "$f" || true; } | head -n 1 | sed 's/.*: \([0-9.]* GiB weights\)/\1/' | cut -c1-120), lowest $( { grep -ho "lowest MemAvailable seen [0-9]* MiB" "$f" || echo "? ?"; } | tail -n 1 | sed 's/.*seen //')"
+    done
+    python3 "$here/fn-quant-tasks.py" report "$out" "omko=${q_names[0]}" "ista=${q_names[1]}" || true
+    ;;
 flashnext)
     printf 'label\trun\tpp_tok_s\tpp_n\ttg_tok_s\ttg_n\n' > "$out"
     # rev 7 defaults: O_DIRECT reads, prompt batch 2048 for fast and balanced (rev 6: +42% on a ~1400-token prompt)
